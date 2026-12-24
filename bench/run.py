@@ -38,6 +38,7 @@ NAMES = {
     'join': 'Join by primary key, per row',
     'group': 'GROUP BY into 1000 groups, per row',
     'sort': 'ORDER BY with LIMIT 1, per row',
+    'sort all': 'ORDER BY of all rows, per row',
     'update': 'Update a row by primary key',
     'delete': 'Delete every other row, per row',
     'commit': 'Durable commit of one update',

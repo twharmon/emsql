@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"unsafe"
 	"time"
 )
 
@@ -360,4 +361,43 @@ pub fn is_utf8(s str) bool {
 		i += size
 	}
 	return true
+}
+
+// Returns a number that sorts like the start of v, which is not NULL: if
+// `compare(a, b) < 0`, the number of a is not above that of b.
+pub fn sort_prefix(v Value) u64 {
+	var bits u64
+	switch v {
+	case .integer(n):
+		bits = real_prefix(f64(n))
+	case .real(r):
+		bits = real_prefix(r)
+	case .timestamp(n):
+		bits = u64(n) ^ 0x8000000000000000
+	case .boolean(b):
+		if b {
+			bits = 0xffffffffffffffff
+		}
+	case .text(s):
+		for i := 0; i < 8 && i < len(s); i++ {
+			bits = bits | u64(s[i]) << u64(56 - 8 * i)
+		}
+	case .blob(b):
+		for i := 0; i < 8 && i < len(b); i++ {
+			bits = bits | u64(b[i]) << u64(56 - 8 * i)
+		}
+	default:
+	}
+	return u64(rank(v)) << 61 | bits >> 3
+}
+
+fn real_prefix(r f64) u64 {
+	bits := unsafe.bit_cast<u64, f64>(r)
+	if r == 0.0 {
+		bits = 0
+	}
+	if bits & 0x8000000000000000 != 0 {
+		return bits ^ 0xffffffffffffffff
+	}
+	return bits | 0x8000000000000000
 }

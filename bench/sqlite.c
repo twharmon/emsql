@@ -44,7 +44,7 @@ static sqlite3 *connect(void) {
 	int flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX;
 	check(db, sqlite3_open_v2(path, &db, flags, NULL) == SQLITE_OK);
 	sqlite3_busy_timeout(db, 10000);
-	run(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -65536; PRAGMA foreign_keys = ON");
+	run(db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -65536; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY");
 	return db;
 }
 
@@ -153,6 +153,11 @@ int main(int argc, char **argv) {
 	start = now();
 	number(db, "SELECT id FROM t ORDER BY name, k DESC LIMIT 1", 3);
 	report("sort", 3 * rows, start);
+	char all[100];
+	snprintf(all, sizeof all, "SELECT id FROM t ORDER BY name, k LIMIT 1 OFFSET %ld", rows - 1);
+	start = now();
+	number(db, all, 3);
+	report("sort all", 3 * rows, start);
 
 	s = prepare(db, "UPDATE t SET name = ? WHERE id = ?");
 	start = now();

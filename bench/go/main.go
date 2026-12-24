@@ -62,7 +62,7 @@ func main() {
 	var err error
 	rows, err = strconv.Atoi(os.Args[2])
 	check(err)
-	db, err := sql.Open("sqlite", "file:"+os.Args[1]+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-65536)&_pragma=foreign_keys(ON)")
+	db, err := sql.Open("sqlite", "file:"+os.Args[1]+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-65536)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)")
 	check(err)
 	defer db.Close()
 	c, err := db.Conn(ctx)
@@ -135,6 +135,9 @@ func main() {
 	start = time.Now()
 	number(c, "SELECT id FROM t ORDER BY name, k DESC LIMIT 1", 3)
 	report("sort", 3*rows, start)
+	start = time.Now()
+	number(c, fmt.Sprintf("SELECT id FROM t ORDER BY name, k LIMIT 1 OFFSET %d", rows-1), 3)
+	report("sort all", 3*rows, start)
 
 	s = prepare(c, "UPDATE t SET name = ? WHERE id = ?")
 	start = time.Now()

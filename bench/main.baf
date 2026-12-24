@@ -105,6 +105,12 @@ fn main() error {
 	report("sort", 3 * rows, start)
 
 	start = time.monotonic_now()
+	for range 3 {
+		try number(db, "SELECT id FROM t ORDER BY name, k LIMIT 1 OFFSET " + strconv.itoa(rows - 1))
+	}
+	report("sort all", 3 * rows, start)
+
+	start = time.monotonic_now()
 	try db.write(tx => {
 		for i := range rows {
 			try tx.exec("UPDATE t SET name = $1 WHERE id = $2", "another name", spread(i, rows))

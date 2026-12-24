@@ -24,10 +24,12 @@ pub type Tx struct {
 	next       *Tx
 
 	dirty      map[u32]*Dirty
-	// Pages are copied before their first change in a statement, so it can be undone.
+	// A page is copied before its first change in a statement, so it can be undone.
 	statement  i64
 	undo       []Undo
 	saved_meta Meta
+	// Copies that are no longer needed, for the next statements.
+	spare      [][]u8
 }
 
 type Dirty struct {
@@ -38,7 +40,10 @@ type Dirty struct {
 type Undo struct {
 	no   u32
 	prev *Dirty // nil if the page was not changed before
+	copy []u8 // what prev had if it was changed in place, or else nil
 }
+
+const max_spare i64 = 64
 
 fn expired_error() error {
 	return dberr.new(.timeout, "the read transaction was ended because it was old and kept the log from shrinking")
@@ -118,6 +123,7 @@ fn (tx *Tx) finish() void {
 	if tx.is_writable {
 		tx.dirty = nil
 		tx.undo = nil
+		tx.spare = nil
 		tx.pager.gate.release()
 		return
 	}
@@ -182,6 +188,11 @@ fn (tx *Tx) first_page() ([]u8, error) {
 // Marks the start of a statement, the unit that `undo_statement` reverts.
 pub fn (tx *Tx) begin_statement() void {
 	tx.statement++
+	for _, u := range tx.undo {
+		if u.copy != nil && len(tx.spare) < max_spare {
+			tx.spare = append(tx.spare, u.copy)
+		}
+	}
 	tx.undo = tx.undo[:0]
 	tx.saved_meta = tx.meta
 }
@@ -193,6 +204,9 @@ pub fn (tx *Tx) undo_statement() void {
 		if u.prev == nil {
 			delete(tx.dirty, u.no)
 		} else {
+			if u.copy != nil {
+				u.prev.data = u.copy
+			}
 			tx.dirty[u.no] = u.prev
 		}
 	}
@@ -201,7 +215,8 @@ pub fn (tx *Tx) undo_statement() void {
 	tx.statement++
 }
 
-// Returns a page for reading.
+// Returns a page for reading. A page of a write transaction can change with the
+// next `get_mut`.
 fn (tx *Tx) get(no u32) ([]u8, error) {
 	if tx.is_writable {
 		if tx.is_done {
@@ -231,14 +246,31 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 		return nil, dberr.new(.read_only, "a read transaction cannot change the database")
 	}
 	d := tx.dirty[no] or nil
-	if d != nil && d.statement == tx.statement {
+	if d != nil {
+		if d.statement != tx.statement {
+			tx.undo = append(tx.undo, Undo{no: no, prev: d, copy: tx.copy_page(d.data)})
+			d.statement = tx.statement
+		}
 		return d.data, nil
 	}
+	// Others may be reading the committed page.
 	old := try tx.get(no)
 	page := make([]u8, len(old))
 	copy(page, old)
-	tx.set_dirty(no, d, page)
+	tx.set_dirty(no, nil, page)
 	return page, nil
+}
+
+fn (tx *Tx) copy_page(page []u8) []u8 {
+	var out []u8
+	if n := len(tx.spare); n > 0 {
+		out = tx.spare[n - 1]
+		tx.spare = tx.spare[:n - 1]
+	} else {
+		out = make([]u8, len(page))
+	}
+	copy(out, page)
+	return out
 }
 
 fn (tx *Tx) set_dirty(no u32, prev *Dirty, page []u8) void {

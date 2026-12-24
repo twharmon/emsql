@@ -1,0 +1,97 @@
+import (
+	"emsql/types"
+	"strings"
+	"testing"
+)
+
+const sort_rows i64 = 700
+
+// Few different values, so that there are many equal rows.
+fn sort_setup(t *testing.T) *DB {
+	db := memory(t, "CREATE TABLE s (id INTEGER PRIMARY KEY, a ANY, n INTEGER, r REAL, x TEXT, f BOOLEAN, b BLOB, at TIMESTAMP)")
+	words := []str{"", "a", "abcdefgh", "abcdefghi", "abcdefghz", "abcdefg", "b", "\xc3\xa9"}
+	ok(t, db.write(tx => {
+		for i := range sort_rows {
+			w := words[i * 7 % len(words)]
+			n := i * 13 % 23 - 11
+			var a Value = .null
+			switch i % 5 {
+			case 0:
+				a = .integer(n)
+			case 1:
+				a = .real(f64(n) + 0.5)
+			case 2:
+				a = .text(w)
+			case 3:
+				a = .boolean(i % 2 == 0)
+			default:
+			}
+			var r Value = .real(f64(n) * 1e-300)
+			if i % 6 == 0 {
+				r = .null
+			}
+			// Neighbors that a REAL cannot tell apart.
+			big := 9007199254740992 + i % 4
+			if i % 2 == 0 {
+				big = n
+			}
+			try tx.exec("INSERT INTO s VALUES ($1, $2, $3, $4, $5, $6, $7, $8)", i * 37 % 10007, a, big, r, w, i % 3 == 0, []u8(w), Value.timestamp(n * 5))
+		}
+		return nil
+	}))
+	return db
+}
+
+fn column(t *testing.T, db *DB, query str) []str {
+	lines := []str{}
+	ok(t, db.read(tx => collect(tx, query, &lines)))
+	return lines
+}
+
+// With a limit, rows that cannot be in the result are dropped early. It must
+// be the same as the start of the whole result.
+fn test_limits_cut_the_sorted_rows(t *testing.T) void {
+	db := sort_setup(t)
+	for _, order := range []str{"a", "a DESC", "a NULLS LAST", "a DESC NULLS FIRST", "n", "n DESC", "r", "r DESC NULLS LAST", "x", "x DESC", "f, x", "b DESC, n", "at", "length(x), r DESC", "lower(x) DESC"} {
+		all := column(t, db, "SELECT id FROM s ORDER BY " + order)
+		same(t, len(all), sort_rows)
+		for _, cut := range [][]i64{{1, 0}, {3, 0}, {16, 1}, {40, 17}, {300, 100}, {699, 0}, {5, 698}} {
+			got := column(t, db, "SELECT id FROM s ORDER BY " + order + " LIMIT " + types.Value.integer(cut[0]).string() + " OFFSET " + types.Value.integer(cut[1]).string())
+			end := cut[0] + cut[1]
+			if end > sort_rows {
+				end = sort_rows
+			}
+			t.assert(strings.join(got, " ") == strings.join(all[cut[1]:end], " "), "ORDER BY " + order + " with a limit")
+		}
+	}
+	distinct := column(t, db, "SELECT DISTINCT x FROM s ORDER BY x DESC")
+	same(t, len(distinct), 8)
+	same(t, strings.join(column(t, db, "SELECT DISTINCT x FROM s ORDER BY x DESC LIMIT 3"), "|"), strings.join(distinct[:3], "|"))
+	union := column(t, db, "SELECT n FROM s UNION SELECT id FROM s ORDER BY 1")
+	same(t, strings.join(column(t, db, "SELECT n FROM s UNION SELECT id FROM s ORDER BY 1 LIMIT 50"), "|"), strings.join(union[:50], "|"))
+	ok(t, db.close())
+}
+
+// The number that stands for the first sort key must agree with the full comparison.
+fn test_sort_prefix_agrees_with_compare(t *testing.T) void {
+	min := -9223372036854775807 - 1
+	values := []Value{
+		.boolean(false), .boolean(true), .integer(min), .integer(min + 1), .integer(-9007199254740993), .integer(-1), .integer(0), .integer(1),
+		.integer(9007199254740992), .integer(9007199254740993), .integer(9223372036854775807), .real(-1e308), .real(-1.5), .real(-1e-310),
+		.real(0.0), .real(-0.0), .real(5e-324), .real(0.5), .real(1.0), .real(9007199254740992.0), .real(9223372036854775807.0), .real(1e308),
+		.timestamp(min), .timestamp(-1), .timestamp(0), .timestamp(7), .timestamp(8), .timestamp(9223372036854775807),
+		.text(""), .text("\0"), .text("\0\0"), .text("a"), .text("a\0"), .text("ab"), .text("abcdefgh"), .text("abcdefgh\0"), .text("abcdefgi"), .text("\xff"),
+		.blob([]u8("")), .blob([]u8{0}), .blob([]u8{255, 255, 255, 255, 255, 255, 255, 255, 255}), .blob([]u8{255}),
+	}
+	for _, a := range values {
+		for _, b := range values {
+			order := types.compare(a, b)
+			if order < 0 {
+				t.assert(types.sort_prefix(a) <= types.sort_prefix(b), a.sql() + " comes before " + b.sql())
+			} else if order == 0 {
+				t.assert(types.sort_prefix(a) == types.sort_prefix(b), a.sql() + " equals " + b.sql())
+			}
+
+		}
+	}
+}

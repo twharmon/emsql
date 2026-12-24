@@ -305,6 +305,22 @@ type RowChange struct {
 	row []types.Value
 }
 
+// Whether both rows have the same entry in an index. May say no if they do.
+// Values of one column that are equal also have the same key, because columns
+// of type ANY, where 1 = 1.0, cannot be in an index.
+fn (c *RowChange) keeps_entry(t *Table, index *Index) bool {
+	return index.where == nil && is_same_in(c.old, c.row, index.columns) && is_same_in(c.old, c.row, t.primary_key)
+}
+
+fn is_same_in(a []types.Value, b []types.Value, columns []i64) bool {
+	for _, c := range columns {
+		if types.compare(a[c], b[c]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Replaces rows. All old entries go before new ones are added, so that
 // `SET id = id + 1` does not conflict with itself.
 fn (r *Run) update_rows(t *Table, changes []RowChange) error {
@@ -312,31 +328,28 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 		try r.check_row(t, c.row)
 	}
 	for _, c := range changes {
-		old_key := t.row_key(c.old)
-		new_key := t.row_key(c.row)
-		is_moved := bytes.compare(old_key, new_key) != 0
 		for _, index := range t.indexes {
-			if !(try index.covers_row(r, c.old)) {
+			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.old)) {
 				continue
 			}
+			old_key := t.row_key(c.old)
 			before := entry_key(index, c.old, old_key)
-			if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, new_key)) == 0 {
+			if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
 				continue
 			}
 			_ = try storage.remove(r.tx, index.root, before)
 		}
-		if is_moved {
-			_ = try storage.remove(r.tx, t.root, old_key)
+		if !is_same_in(c.old, c.row, t.primary_key) {
+			_ = try storage.remove(r.tx, t.root, t.row_key(c.old))
 		}
 	}
 	for _, c := range changes {
 		new_key := t.row_key(c.row)
-		is_moved := bytes.compare(t.row_key(c.old), new_key) != 0
-		if is_moved && (try r.find_same(t, nil, c.row)) != nil {
+		if !is_same_in(c.old, c.row, t.primary_key) && (try r.find_same(t, nil, c.row)) != nil {
 			return unique_error(t, nil, c.row)
 		}
 		for _, index := range t.indexes {
-			if !(try index.covers_row(r, c.row)) {
+			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.row)) {
 				continue
 			}
 			entry := entry_key(index, c.row, new_key)

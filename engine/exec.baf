@@ -90,12 +90,6 @@ fn (s *LevelState) open_ranges() error {
 	if a.index != nil {
 		path = a.index.columns
 	}
-	column := (i i64) i64 => {
-		if i < len(path) {
-			return path[i]
-		}
-		return t.primary_key[i - len(path)]
-	}
 	s.ranges = s.ranges[:0]
 	s.at = 0
 	s.in_range = false
@@ -108,7 +102,7 @@ fn (s *LevelState) open_ranges() error {
 				return nil
 			}
 		} else {
-			converted, is_exact := try convert_bound(v, t.columns[column(i)].kind)
+			converted, is_exact := try convert_bound(v, t.columns[path_column(t, path, i)].kind)
 			if !is_exact {
 				return nil
 			}
@@ -128,7 +122,7 @@ fn (s *LevelState) open_ranges() error {
 			if v.is_null() {
 				continue
 			}
-			converted, is_exact := try convert_bound(v, t.columns[column(len(a.equal))].kind)
+			converted, is_exact := try convert_bound(v, t.columns[path_column(t, path, len(a.equal))].kind)
 			if is_exact {
 				keys = append(keys, append_bound(prefix, converted))
 			}
@@ -150,7 +144,7 @@ fn (s *LevelState) open_ranges() error {
 		r.end = after(prefix)
 	}
 	if a.low != nil || a.high != nil {
-		kind := t.columns[column(len(a.equal))].kind
+		kind := t.columns[path_column(t, path, len(a.equal))].kind
 		// NULL sorts first and is never inside a range.
 		r.start = after_null(prefix)
 		if a.low != nil {
@@ -182,6 +176,15 @@ fn (s *LevelState) open_ranges() error {
 
 fn after_null(prefix []u8) []u8 {
 	return after(types.append_key(append([]u8{}, ...prefix), .null))
+}
+
+// Returns column i of the key of an index or a table. The key of an index goes on
+// with the primary key.
+fn path_column(t *Table, path []i64, i i64) i64 {
+	if i < len(path) {
+		return path[i]
+	}
+	return t.primary_key[i - len(path)]
 }
 
 // Prepares to read the rows that go with the current rows of the levels before.
@@ -478,6 +481,9 @@ type CoreRun struct {
 	at          i64
 	seen        map[str]bool // for DISTINCT
 	next_values i64
+	// With reuses_row, every row is this one, and is lost with the next.
+	reuses_row  bool
+	row         []types.Value
 }
 
 type Group struct {
@@ -576,7 +582,13 @@ fn (x *CoreRun) next() ([]types.Value, error) {
 }
 
 fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
-	row := make([]types.Value, len(nodes))
+	row := x.row
+	if row == nil {
+		row = make([]types.Value, len(nodes))
+		if x.reuses_row {
+			x.row = row
+		}
+	}
 	for i, n := range nodes {
 		row[i] = try eval(n, x.frame)
 	}
@@ -771,14 +783,8 @@ type SelectRun struct {
 	seen        map[str]bool // for UNION without ALL
 	skip        i64
 	left        i64 // rows until the limit, or -1
-	sorted      []*SortedRow
+	sorter      *Sorter
 	next_sorted i64
-	is_sorted   bool
-}
-
-type SortedRow struct {
-	row  []types.Value
-	keys []types.Value
 }
 
 fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
@@ -829,12 +835,13 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 	for {
 		var row []types.Value
 		if len(order) > 0 {
-			if !x.is_sorted {
+			if x.sorter == nil {
 				try x.sort(order)
 			}
-			if x.next_sorted < len(x.sorted) {
-				row = x.sorted[x.next_sorted].row
-				x.sorted[x.next_sorted] = nil
+			s := x.sorter
+			if x.next_sorted < len(s.rows) {
+				row = s.rows[x.next_sorted].row.values[:s.width]
+				s.rows[x.next_sorted].row = nil
 				x.next_sorted++
 			}
 		} else {
@@ -858,6 +865,7 @@ fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 	for x.at < len(x.plan.cores) {
 		if x.core == nil {
 			x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
+			x.core.reuses_row = x.sorter != nil
 		}
 		row := try x.core.next()
 		if row == nil {
@@ -891,56 +899,192 @@ fn (x *SelectRun) last_distinct() i64 {
 	return -1
 }
 
-fn compare_sorted(a *SortedRow, b *SortedRow, order []SortKey) i64 {
-	for i, k := range order {
-		x := a.keys[i]
-		y := b.keys[i]
-		if x.is_null() || y.is_null() {
-			if x.is_null() && y.is_null() {
-				continue
-			}
-			if x.is_null() == k.nulls_first {
-				return -1
-			}
-			return 1
+// Sorter collects rows and sorts them. With a limit, it holds only a little more
+// than the first keep rows, and drops others without allocating anything.
+type Sorter struct {
+	order []SortKey
+	at    []i64 // where the value of each key is
+	width i64 // columns of a row, without the sort keys that follow them
+	size  i64 // with them
+	keep  i64 // or -1
+	rows  []SortEntry
+	next  *SortedRow // for the next row
+	free  []*SortedRow // for the rows after that
+	worst SortEntry // the last row that is worth keeping, once there are enough
+}
+
+type SortedRow struct {
+	values []types.Value
+}
+
+type SortEntry struct {
+	// The start of a sort key as a number, the first one until all rows are there.
+	// If it differs, it decides.
+	prefix u64
+	row    *SortedRow
+}
+
+const rows_per_block i64 = 64
+
+fn new_sorter(order []SortKey, width i64, keep i64) *Sorter {
+	s := &Sorter{order: order, width: width, size: width, keep: keep}
+	for _, k := range order {
+		if k.column >= 0 {
+			s.at = append(s.at, k.column)
+		} else {
+			s.at = append(s.at, s.size)
+			s.size++
 		}
-		c := types.compare(x, y)
-		if c != 0 {
-			if k.descending {
-				return -c
+	}
+	s.take_next()
+	return s
+}
+
+// Finds memory for the next row.
+fn (s *Sorter) take_next() void {
+	if len(s.free) == 0 {
+		rows := make([]SortedRow, rows_per_block)
+		values := make([]types.Value, s.size * rows_per_block)
+		for i := range rows_per_block {
+			rows[i].values = values[i * s.size:(i + 1) * s.size]
+			s.free = append(s.free, &rows[i])
+		}
+	}
+	s.next = s.free[len(s.free) - 1]
+	s.free = s.free[:len(s.free) - 1]
+}
+
+// Takes the row in next.
+fn (s *Sorter) add() void {
+	entry := SortEntry{prefix: s.prefix(s.next, 0), row: s.next}
+	if s.worst.row != nil && s.compare(entry, s.worst) >= 0 {
+		// Of equal rows, the first come first.
+		return
+	}
+	s.rows = append(s.rows, entry)
+	if s.keep >= 0 && len(s.rows) >= 2 * s.keep + 32 {
+		slices.sort_stable_func(s.rows, (a, b SortEntry) => s.compare(a, b))
+		for _, dropped := range s.rows[s.keep:] {
+			s.free = append(s.free, dropped.row)
+		}
+		s.rows = s.rows[:s.keep]
+		s.worst = s.rows[s.keep - 1]
+	}
+	s.take_next()
+}
+
+fn (s *Sorter) prefix(row *SortedRow, key i64) u64 {
+	k := s.order[key]
+	v := row.values[s.at[key]]
+	if v.is_null() {
+		if k.nulls_first {
+			return 0
+		}
+		return 0xffffffffffffffff
+	}
+	if k.descending {
+		return types.sort_prefix(v) ^ 0xffffffffffffffff
+	}
+	return types.sort_prefix(v)
+}
+
+// Sorts rows that are equal in the keys before this one, and have its prefix.
+// Going key by key, most comparisons need only the prefix, and not the row,
+// which is likely not in the cache of the processor.
+fn (s *Sorter) sort_by(rows []SortEntry, key i64) void {
+	slices.sort_stable_func(rows, (a, b SortEntry) i64 => {
+		if a.prefix == b.prefix {
+			return 0
+		}
+		if a.prefix < b.prefix {
+			return -1
+		}
+		return 1
+	})
+	for start := 0; start < len(rows); {
+		end := start + 1
+		is_same := true
+		for end < len(rows) && rows[end].prefix == rows[start].prefix {
+			is_same = is_same && s.compare_key(rows[start], rows[end], key) == 0
+			end++
+		}
+		same := rows[start:end]
+		start = end
+		if len(same) == 1 {
+			continue
+		}
+		if !is_same {
+			slices.sort_stable_func(same, (a, b SortEntry) => s.compare_from(a, b, key))
+		} else if key + 1 < len(s.order) {
+			for i := range len(same) {
+				same[i].prefix = s.prefix(same[i].row, key + 1)
 			}
+			s.sort_by(same, key + 1)
+		}
+	}
+}
+
+fn (s *Sorter) compare(a SortEntry, b SortEntry) i64 {
+	if a.prefix != b.prefix {
+		if a.prefix < b.prefix {
+			return -1
+		}
+		return 1
+	}
+	return s.compare_from(a, b, 0)
+}
+
+fn (s *Sorter) compare_from(a SortEntry, b SortEntry, key i64) i64 {
+	for i := key; i < len(s.order); i++ {
+		c := s.compare_key(a, b, i)
+		if c != 0 {
 			return c
 		}
 	}
 	return 0
 }
 
+fn (s *Sorter) compare_key(a SortEntry, b SortEntry, key i64) i64 {
+	k := s.order[key]
+	x := a.row.values[s.at[key]]
+	y := b.row.values[s.at[key]]
+	if x.is_null() || y.is_null() {
+		if x.is_null() && y.is_null() {
+			return 0
+		}
+		if x.is_null() == k.nulls_first {
+			return -1
+		}
+		return 1
+	}
+	c := types.compare(x, y)
+	if k.descending {
+		return -c
+	}
+	return c
+}
+
 fn (x *SelectRun) sort(order []SortKey) error {
-	x.is_sorted = true
 	// With a limit only so many rows have to be kept.
 	keep := -1
 	if x.left >= 0 && x.left < 100000 && x.skip < 100000 {
 		keep = x.left + x.skip
 	}
+	s := new_sorter(order, len(x.plan.columns), keep)
+	x.sorter = s
 	for {
 		row := try x.next_unsorted()
 		if row == nil {
 			break
 		}
-		keys := make([]types.Value, len(order))
+		copy(s.next.values, row)
 		for i, k := range order {
-			if k.column >= 0 {
-				keys[i] = row[k.column]
-			} else {
-				keys[i] = try eval(k.node, x.core.frame)
+			if k.column < 0 {
+				s.next.values[s.at[i]] = try eval(k.node, x.core.frame)
 			}
 		}
-		x.sorted = append(x.sorted, &SortedRow{row: row, keys: keys})
-		if keep >= 0 && len(x.sorted) >= 2 * keep + 1000 {
-			slices.sort_stable_func(x.sorted, (a, b *SortedRow) => compare_sorted(a, b, order))
-			x.sorted = x.sorted[:keep]
-		}
+		s.add()
 	}
-	slices.sort_stable_func(x.sorted, (a, b *SortedRow) => compare_sorted(a, b, order))
+	s.sort_by(s.rows, 0)
 	return nil
 }

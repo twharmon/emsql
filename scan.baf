@@ -41,7 +41,7 @@ fn to_params(p *engine.Prepared, args []any) ([]Value, error) {
 				return nil, dberr.new(.misuse, "the statement has no named parameters")
 			default:
 			}
-			out[i] = try to_value(a, "$" + strconv.itoa(i + 1))
+			out[i] = try to_value(a, i, "")
 		}
 		return out, nil
 	}
@@ -66,20 +66,28 @@ fn to_params(p *engine.Prepared, args []any) ([]Value, error) {
 			return nil, dberr.new(.misuse, "the parameter :" + arg.name + " is given twice")
 		}
 		is_set[at] = true
-		out[at] = try to_value(arg.value, ":" + arg.name)
+		out[at] = try to_value(arg.value, at, arg.name)
 	}
 	return out, nil
 }
 
-fn check_value(v Value, name str) (Value, error) {
+// Returns how a statement refers to a parameter. Those without a name have a number.
+fn param_name(at i64, name str) str {
+	if name == "" {
+		return "$" + strconv.itoa(at + 1)
+	}
+	return ":" + name
+}
+
+fn check_value(v Value, at i64, name str) (Value, error) {
 	switch v {
 	case .text(s):
 		if !types.is_utf8(s) {
-			return .null, dberr.new(.type_mismatch, "parameter " + name + " is not valid UTF-8; pass a []u8 for a BLOB")
+			return .null, dberr.new(.type_mismatch, "parameter " + param_name(at, name) + " is not valid UTF-8; pass a []u8 for a BLOB")
 		}
 	case .real(f):
 		if f - f != 0.0 {
-			return .null, dberr.new(.out_of_range, "parameter " + name + " is not a finite number")
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + " is not a finite number")
 		}
 		if f == 0.0 {
 			return .real(0.0), nil
@@ -90,18 +98,18 @@ fn check_value(v Value, name str) (Value, error) {
 }
 
 // Converts an argument. Pointers stand for values that can be NULL.
-fn to_value(a any, name str) (Value, error) {
+fn to_value(a any, at i64, name str) (Value, error) {
 	switch type v := a {
 	case nil:
 		return .null, nil
 	case i64:
 		return .integer(v), nil
 	case str:
-		return check_value(.text(v), name)
+		return check_value(.text(v), at, name)
 	case bool:
 		return .boolean(v), nil
 	case f64:
-		return check_value(.real(v), name)
+		return check_value(.real(v), at, name)
 	case []u8:
 		if v == nil {
 			return .null, nil
@@ -112,11 +120,11 @@ fn to_value(a any, name str) (Value, error) {
 	case time.Time:
 		ns := v.unix_nano()
 		if v.unix() > 9223372035 || v.unix() < -9223372035 {
-			return .null, dberr.new(.out_of_range, "parameter " + name + " is outside the range of TIMESTAMP")
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + " is outside the range of TIMESTAMP")
 		}
 		return .timestamp(ns), nil
 	case Value:
-		return check_value(v, name)
+		return check_value(v, at, name)
 	case i32:
 		return .integer(i64(v)), nil
 	case i16:
@@ -131,39 +139,39 @@ fn to_value(a any, name str) (Value, error) {
 		return .integer(i64(v)), nil
 	case u64:
 		if v > 9223372036854775807 {
-			return .null, dberr.new(.out_of_range, "parameter " + name + " does not fit in INTEGER")
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + " does not fit in INTEGER")
 		}
 		return .integer(i64(v)), nil
 	case f32:
-		return check_value(.real(f64(v)), name)
+		return check_value(.real(f64(v)), at, name)
 	case *i64:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *str:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *bool:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *f64:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *time.Time:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *i32:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *u32:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case *u64:
-		return from_pointer(v, name)
+		return from_pointer(v, at, name)
 	case NamedArg:
 		return .null, dberr.new(.misuse, "the statement has no named parameters")
 	default:
-		return .null, dberr.new(.type_mismatch, "parameter " + name + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
+		return .null, dberr.new(.type_mismatch, "parameter " + param_name(at, name) + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
 	}
 }
 
-fn from_pointer<T>(p *T, name str) (Value, error) {
+fn from_pointer<T>(p *T, at i64, name str) (Value, error) {
 	if p == nil {
 		return .null, nil
 	}
-	return to_value(any(*p), name)
+	return to_value(any(*p), at, name)
 }
 
 fn scan_error(v Value, column str, want str) error {

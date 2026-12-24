@@ -125,31 +125,32 @@ The import picks strict types from the declared types and the values, and lists 
 ## Speed
 
 emsql against SQLite 3.54 called from C, and against [modernc.org/sqlite](https://modernc.org/sqlite), which is SQLite
-translated to Go, used through `database/sql`. All have a write-ahead log, full syncs and a cache of 64 MiB. 200,000 rows on
-Linux with btrfs and 8 cores (Ryzen 7 7840HS), Baf 0.0.19, medians of six rounds:
+translated to Go, used through `database/sql`. All have a write-ahead log, full syncs and a cache of 64 MiB, and
+sort in memory. 200,000 rows on Linux with btrfs and 8 cores (Ryzen 7 7840HS), Baf 0.0.19, medians of four rounds:
 
 | | emsql | SQLite, C | SQLite, Go | emsql / SQLite, C | emsql / SQLite, Go |
 |---|---|---|---|---|---|
-| Insert a row with an index | 3.23 µs | 0.78 µs | 1.93 µs | 4.2x | 1.7x |
-| Read a row by primary key | 1.31 µs | 0.30 µs | 1.87 µs | 4.4x | 0.7x |
-| Read a row through an index | 1.65 µs | 0.45 µs | 2.15 µs | 3.7x | 0.8x |
-| Read a range of 100, per row | 0.17 µs | 0.04 µs | 0.13 µs | 4.8x | 1.3x |
-| Scan with LIKE and sum, per row | 0.17 µs | 0.04 µs | 0.08 µs | 4.2x | 2.3x |
-| Join by primary key, per row | 0.66 µs | 0.15 µs | 0.32 µs | 4.6x | 2.1x |
-| GROUP BY into 1000 groups, per row | 0.15 µs | 0.14 µs | 0.22 µs | 1.1x | 0.7x |
-| ORDER BY with LIMIT 1, per row | 0.34 µs | 0.04 µs | 0.09 µs | 8.2x | 3.9x |
-| Update a row by primary key | 4.72 µs | 0.69 µs | 1.69 µs | 6.8x | 2.8x |
-| Delete every other row, per row | 1.76 µs | 0.84 µs | 1.14 µs | 2.1x | 1.6x |
-| Durable commit of one update | 3.3 ms | 3.3 ms | 3.4 ms | 1.0x | 1.0x |
+| Insert a row with an index | 1.89 µs | 0.74 µs | 1.80 µs | 2.6x | 1.0x |
+| Read a row by primary key | 1.03 µs | 0.28 µs | 1.71 µs | 3.7x | 0.6x |
+| Read a row through an index | 1.38 µs | 0.42 µs | 1.97 µs | 3.3x | 0.7x |
+| Read a range of 100, per row | 0.17 µs | 0.03 µs | 0.12 µs | 5.0x | 1.4x |
+| Scan with LIKE and sum, per row | 0.16 µs | 0.04 µs | 0.07 µs | 4.2x | 2.2x |
+| Join by primary key, per row | 0.62 µs | 0.13 µs | 0.29 µs | 4.8x | 2.1x |
+| GROUP BY into 1000 groups, per row | 0.15 µs | 0.17 µs | 0.26 µs | 0.9x | 0.6x |
+| ORDER BY with LIMIT 1, per row | 0.15 µs | 0.04 µs | 0.08 µs | 3.9x | 1.8x |
+| ORDER BY of all rows, per row | 0.33 µs | 0.50 µs | 0.90 µs | 0.7x | 0.4x |
+| Update a row by primary key | 2.73 µs | 0.66 µs | 1.52 µs | 4.1x | 1.8x |
+| Delete every other row, per row | 1.70 µs | 0.79 µs | 1.11 µs | 2.1x | 1.5x |
+| Durable commit of one update | 3.2 ms | 3.2 ms | 3.3 ms | 1.0x | 1.0x |
 | Size of the file | 17.2 MB | 8.2 MB | 8.2 MB | 2.1x | 2.1x |
 
 Reads by primary key in a transaction each, in millions per second. SQLite has a connection for each thread:
 
 | Tasks | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| emsql | 0.63 | 1.29 | 2.12 | 3.12 | 3.47 |
-| SQLite, C | 0.59 | 0.65 | 3.24 | 3.95 | 4.20 |
-| SQLite, Go | 0.24 | 0.49 | 0.59 | 0.74 | 0.70 |
+| emsql | 0.77 | 1.40 | 2.42 | 3.53 | 4.01 |
+| SQLite, C | 0.64 | 0.68 | 3.34 | 3.65 | 4.22 |
+| SQLite, Go | 0.26 | 0.51 | 0.60 | 0.75 | 0.72 |
 
 With one or two threads, most of the time of SQLite in C goes into locking the file here. emsql locks it only once, when it
 opens it.

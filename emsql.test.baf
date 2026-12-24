@@ -113,6 +113,63 @@ fn test_a_failed_write_changes_nothing(t *testing.T) void {
 	ok(t, db.close())
 }
 
+// Statements change pages in place that earlier ones of the transaction changed
+// too. Undoing one must bring back what those left, and not what was committed.
+fn test_a_failed_statement_keeps_the_ones_before(t *testing.T) void {
+	db := memory(t, "CREATE TABLE n (id INTEGER PRIMARY KEY, code INTEGER NOT NULL UNIQUE, round INTEGER NOT NULL); CREATE INDEX by_round ON n (round, code)")
+	const rows = 900
+	all := "SELECT CAST(count(*) AS TEXT) || ' ' || CAST(sum(code) AS TEXT) || ' ' || CAST(min(round) AS TEXT) || ' ' || CAST(max(round) AS TEXT) || ' ' || CAST(max(id) AS TEXT) FROM n"
+	ok(t, db.write(tx => {
+		for i := range rows {
+			try tx.exec("INSERT INTO n VALUES ($1, $1, 0)", i)
+		}
+		return nil
+	}))
+	ok(t, db.write(tx => {
+		for round := range 12 {
+			try tx.exec("UPDATE n SET round = $1", round)
+			before := try query_one<str>(tx, all)
+			// Each fails at one of the last rows, after changing most pages.
+			_, failed := tx.exec("UPDATE n SET round = 99, code = CASE id WHEN 890 THEN 1 ELSE code END")
+			fails(t, failed, err_unique(), "n already has a row")
+			same(t, try query_one<str>(tx, all), before)
+			_, failed = tx.exec("INSERT INTO n SELECT id + 5000 - CASE id WHEN 899 THEN 5000 ELSE 0 END, code + 5000, 99 FROM n")
+			fails(t, failed, err_unique(), "n already has a row")
+			same(t, try query_one<str>(tx, all), before)
+			// Only the index knows these.
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM n WHERE round = $1", round), rows)
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM n WHERE round = 99"), 0)
+		}
+		return nil
+	}))
+	problems, err := db.integrity_check()
+	ok(t, err)
+	same(t, len(problems), 0)
+	ok(t, db.close())
+}
+
+// An index that a change does not touch keeps its entry, and the others move theirs.
+fn test_updates_move_index_entries(t *testing.T) void {
+	db := memory(t, "CREATE TABLE m (a INTEGER, b INTEGER, x INTEGER, y TEXT, PRIMARY KEY (a, b)); CREATE INDEX mx ON m (x); CREATE UNIQUE INDEX my ON m (y); CREATE INDEX part ON m (x) WHERE y > 'm'; INSERT INTO m VALUES (1, 1, 10, 'a'), (1, 2, 20, 'n'), (2, 1, NULL, 'z')")
+	expect(t, db, [][]str{
+		{"UPDATE m SET y = 'q' WHERE a = 1 AND b = 1", ""},
+		{"SELECT x FROM m WHERE x > 0 AND y > 'm' ORDER BY x", "10\n20"},
+		{"UPDATE m SET y = 'b' WHERE y = 'n'", ""},
+		{"SELECT x FROM m WHERE x > 0 AND y > 'm' ORDER BY x", "10"},
+		{"UPDATE m SET b = b + 1", ""},
+		{"SELECT a, b, x FROM m WHERE x = 20", "1|3|20"},
+		{"SELECT a, b, y FROM m WHERE y = 'z'", "2|2|z"},
+		{"UPDATE m SET x = NULL WHERE x = 10", ""},
+		{"SELECT count(*) FROM m WHERE x IS NULL", "2"},
+		{"UPDATE m SET y = 'z' WHERE x = 20", "!already has a row"},
+		{"UPDATE m SET a = 1, b = 3 WHERE y = 'z'", "!already has a row"},
+	})
+	problems, err := db.integrity_check()
+	ok(t, err)
+	same(t, len(problems), 0)
+	ok(t, db.close())
+}
+
 fn test_errors_say_what_is_wrong(t *testing.T) void {
 	db := memory(t, users_table + "; CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), stars INTEGER CHECK (stars BETWEEN 1 AND 5)); INSERT INTO users (email) VALUES ('a')")
 	run := (statement str) error => {
