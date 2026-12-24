@@ -1,6 +1,5 @@
-// The Go part of the benchmark, see run.py. It uses modernc.org/sqlite, which
-// is SQLite translated to Go, so that no C is involved. main.baf and sqlite.c
-// do the same work.
+// The Go part of the benchmark, see run.py. It is built once for each driver:
+// see modernc.go and mattn.go. main.baf and sqlite.c do the same work.
 package main
 
 import (
@@ -12,8 +11,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 var (
@@ -62,7 +59,7 @@ func main() {
 	var err error
 	rows, err = strconv.Atoi(os.Args[2])
 	check(err)
-	db, err := sql.Open("sqlite", "file:"+os.Args[1]+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=cache_size(-65536)&_pragma=foreign_keys(ON)&_pragma=temp_store(MEMORY)")
+	db, err := open(os.Args[1])
 	check(err)
 	defer db.Close()
 	c, err := db.Conn(ctx)

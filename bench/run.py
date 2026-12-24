@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Compares emsql with SQLite called from C, and with SQLite translated to Go.
+"""Compares emsql with SQLite called from C, and from Go with two drivers:
+github.com/mattn/go-sqlite3, which calls the C library through cgo, and
+modernc.org/sqlite, which is SQLite translated to Go.
 
 Usage: bench/run.py [--full]
 
 Without --full, this takes a few seconds and shows large differences only: one
 round with 40,000 rows. With it, there are four rounds with 200,000 rows, in
-which the programs take turns, and the tables have the medians. That takes a minute.
+which the programs take turns, and the tables have the medians. That takes a
+minute and a half. The first run also compiles SQLite for mattn, in half a minute.
 
 The databases are created in the current folder, so its disk is what is measured.
 Needs gcc, Go and the header files of SQLite.
 """
 import concurrent.futures
 import glob
+import math
 import os
 import shutil
 import statistics
@@ -27,7 +31,8 @@ BUILD = f'{HERE}/.build'
 PROGRAMS = {
     'emsql': (['baf', 'build', 'bench'], ROOT, ['baf.toml', '*.baf', '[!.]*/**/*.baf']),
     'SQLite, C': (['gcc', '-O2', 'bench/sqlite.c', '-lsqlite3', '-lpthread'], ROOT, ['bench/sqlite.c']),
-    'SQLite, Go': (['go', 'build'], f'{HERE}/go', ['bench/go/*']),
+    'Go, mattn': (['go', 'build', '-tags', 'mattn'], f'{HERE}/go', ['bench/go/*']),
+    'Go, modernc': (['go', 'build'], f'{HERE}/go', ['bench/go/*']),
 }
 NAMES = {
     'insert': 'Insert a row with an index',
@@ -42,6 +47,11 @@ NAMES = {
     'update': 'Update a row by primary key',
     'delete': 'Delete every other row, per row',
     'commit': 'Durable commit of one update',
+}
+# What each test counts for in the weighted average, in percent: 70 for reading, 30 for writing.
+WEIGHTS = {
+    'read by key': 20, 'read by index': 12, 'parallel 8': 10, 'range': 8, 'scan': 5, 'join': 5, 'group': 4, 'sort': 3, 'sort all': 3,
+    'insert': 12, 'update': 10, 'delete': 4, 'commit': 4,
 }
 
 
@@ -60,8 +70,22 @@ def duration(ns):
     return f'{ns / 1e6:.1f} ms' if ns >= 1e6 else f'{ns / 1000:.2f} µs'
 
 
-def row(*cells):
-    print('| ' + ' | '.join(cells) + ' |')
+def average(values):
+    """Returns the weighted geometric mean of the times, in ns.
+
+    Unlike in a sum, slow operations do not count for more than fast ones, and
+    the ratio of two averages is the average of the ratios."""
+    times = {k: 1e9 / v if k.startswith('parallel') else v for k, v in values.items()}
+    return math.exp(sum(w * math.log(times[k]) for k, w in WEIGHTS.items()) / sum(WEIGHTS.values()))
+
+
+def table(header, rows):
+    """Prints a Markdown table whose columns line up in plain text too."""
+    widths = [max(3, *map(len, column)) for column in zip(header, *rows)]
+    lines = [header, ['-' * widths[0], *('-' * (w - 1) + ':' for w in widths[1:])], *rows]
+    for cells in lines:
+        padded = [cells[0].ljust(widths[0]), *(c.rjust(w) for c, w in zip(cells[1:], widths[1:]))]
+        print('| ' + ' | '.join(padded) + ' |')
 
 
 def main():
@@ -86,17 +110,18 @@ def main():
     r = {name: {k: statistics.median(v) for k, v in values.items()} for name, values in results.items()}
     others = list(PROGRAMS)[1:]
 
-    row('', *r, *(f'emsql / {name}' for name in others))
-    row('---', *['---'] * (len(r) + len(others)))
-    for key, label in [*NAMES.items(), ('size', 'Size of the file')]:
+    for values in r.values():
+        values['average'] = average(values)
+    lines = []
+    for key, label in [*NAMES.items(), ('size', 'Size of the file'), ('average', 'Weighted average of the times')]:
         show = duration if key != 'size' else lambda n: f'{n / 1e6:.1f} MB'
-        row(label, *(show(v[key]) for v in r.values()), *(f"{r['emsql'][key] / r[o][key]:.1f}x" for o in others))
+        lines.append([label, *(show(v[key]) for v in r.values()), *(f"{r['emsql'][key] / r[o][key]:.1f}x" for o in others)])
+    table(['', *r, *(f'emsql / {name}' for name in others)], lines)
+    weights = ', '.join(f"{k.replace('parallel 8', 'parallel reads with 8 tasks')} {w}" for k, w in WEIGHTS.items())
+    print(f'\nThe average is a geometric mean, weighted in percent: {weights}.')
     tasks = [k.split()[1] for k in r['emsql'] if k.startswith('parallel')]
     print('\nReads by primary key in a transaction each, in millions per second:\n')
-    row('Tasks', *tasks)
-    row('---', *['---'] * len(tasks))
-    for name, values in r.items():
-        row(name, *(f"{values['parallel ' + t] / 1e6:.2f}" for t in tasks))
+    table(['Tasks', *tasks], [[name, *(f"{values['parallel ' + t] / 1e6:.2f}" for t in tasks)] for name, values in r.items()])
 
     print(f'\n{rows} rows, {rounds} round{"s" * (rounds > 1)}, {time.time() - start:.0f} s', end='')
     if rounds > 1:
