@@ -32,14 +32,7 @@ fn (r *Report) visit(no u32, what str) ([]u8, bool) {
 	if d := r.tx.dirty[no] or nil; d != nil {
 		return d.data, true
 	}
-	sh := r.tx.pager.shards[no & shard_mask]
-	sh.mu.lock()
-	var frame u32
-	slot := sh.slots[no] or nil
-	if slot != nil {
-		frame, _ = slot.find(r.tx.read_mark)
-	}
-	sh.mu.unlock()
+	frame, _ := r.tx.pager.cache.find(no, r.tx.read_mark)
 	page := make([]u8, r.tx.pager.page_size)
 	r.tx.pager.read_raw(no, frame, page) catch err {
 		r.add(what + ": " + err.error())

@@ -14,13 +14,13 @@ const entry_object i64 = 1
 const entry_sequence i64 = 2
 
 pub type ColumnInfo struct {
-	pub name       str
-	pub kind       types.Type
-	pub not_null   bool
-	pub identity   sql.Identity
-	default_to     *Node // nil without DEFAULT
+	pub name     str
+	pub kind     types.Type
+	pub not_null bool
+	pub identity sql.Identity
+	default_to   *Node // nil without DEFAULT
 	// What rows from before ADD COLUMN have. Rows are only left as they are if the default is constant.
-	missing        types.Value
+	missing      types.Value
 }
 
 pub type Index struct {
@@ -68,7 +68,7 @@ pub type Table struct {
 	foreign_keys    []*ForeignKey
 	referenced_by   []*ForeignKey
 	checks          []CheckInfo
-	pub identity        i64 // column, or -1
+	pub identity    i64 // column, or -1
 	// The table emsql_schema, which shows the catalog.
 	is_system       bool
 }
@@ -135,15 +135,19 @@ fn read_objects(tx *storage.Tx) ([]ObjectRow, error) {
 
 fn integer_of(v types.Value) i64 {
 	switch v {
-	case .integer(n): return n
-	default: return 0
+	case .integer(n):
+		return n
+	default:
+		return 0
 	}
 }
 
 fn is_true_value(v types.Value) bool {
 	switch v {
-	case .boolean(b): return b
-	default: return false
+	case .boolean(b):
+		return b
+	default:
+		return false
 	}
 }
 
@@ -172,7 +176,8 @@ fn load_schema(tx *storage.Tx) (*Schema, error) {
 			t.root = o.root
 			s.tables = append(s.tables, t)
 			s.by_name[strings.to_lower(t.name)] = t
-		default: return nil, damaged_catalog()
+		default:
+			return nil, damaged_catalog()
 		}
 	}
 	for _, o := range objects {
@@ -182,14 +187,17 @@ fn load_schema(tx *storage.Tx) (*Schema, error) {
 		parsed := try sql.parse(o.text)
 		switch parsed.statement {
 		case .create_index(def):
-			t := s.find(def.table) or { return nil, damaged_catalog() }
+			t := s.find(def.table) or {
+				return nil, damaged_catalog()
+			}
 			i := try make_index(def, t)
 			i.id = o.id
 			i.root = o.root
 			i.is_constraint = o.is_constraint
 			t.indexes = append(t.indexes, i)
 			s.indexes[strings.to_lower(i.name)] = i
-		default: return nil, damaged_catalog()
+		default:
+			return nil, damaged_catalog()
 		}
 	}
 	for _, t := range s.tables {

@@ -48,8 +48,10 @@ pub fn make_key(i i64) []u8 {
 pub fn make_value(r *Rng) []u8 {
 	n := r.next(60)
 	switch r.next(30) {
-	case 0: n = r.next(20000)
-	case 1, 2: n = 800 + r.next(600)
+	case 0:
+		n = r.next(20000)
+	case 1, 2:
+		n = 800 + r.next(600)
 	default:
 	}
 	out := make([]u8, n)

@@ -316,7 +316,6 @@ fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
 		path = append(path, Step{no: no, idx: i})
 		no = child_at(page, i)
 	}
-	return nil, false, nil
 }
 
 // Sets the value of key.
@@ -379,7 +378,6 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 		set_child(parent, path[level].idx, right_no)
 		cell = make_interior_cell(step.no, separator)
 	}
-	return nil
 }
 
 // Divides the cells of page and the new one at position idx between page and
@@ -417,11 +415,15 @@ fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
 	last_child := get_u32(old, 16)
 	init_page(page, old[8])
 	for i := range cut {
-		insert_cell(page, i, cells[i]) or { panic("storage: a split page is too full") }
+		insert_cell(page, i, cells[i]) or {
+			panic("storage: a split page is too full")
+		}
 	}
 	if is_leaf {
 		for i := cut; i <= n; i++ {
-			insert_cell(right, i - cut, cells[i]) or { panic("storage: a split page is too full") }
+			insert_cell(right, i - cut, cells[i]) or {
+				panic("storage: a split page is too full")
+			}
 		}
 		return shortest_separator(leaf_cell_key(cells[cut - 1]), leaf_cell_key(cells[cut]))
 	}
@@ -429,7 +431,9 @@ fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
 	put_u32(page, 16, get_u32(cells[cut], 0))
 	put_u32(right, 16, last_child)
 	for i := cut + 1; i <= n; i++ {
-		insert_cell(right, i - cut - 1, cells[i]) or { panic("storage: a split page is too full") }
+		insert_cell(right, i - cut - 1, cells[i]) or {
+			panic("storage: a split page is too full")
+		}
 	}
 	up := cells[cut]
 	out := make([]u8, len(up) - interior_head)
@@ -532,7 +536,6 @@ fn shrink_root(tx *Tx, root u32) error {
 		copy(changed[8:], child[8:])
 		try tx.free(child_no)
 	}
-	return nil
 }
 
 // Removes all keys and keeps the root page.

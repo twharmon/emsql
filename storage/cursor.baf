@@ -6,9 +6,9 @@ type Level struct {
 // Cursor walks over a tree in either direction. It sees the tree as it was
 // when it moved there, so do not change the tree while using one.
 pub type Cursor struct {
-	tx     *Tx
-	root   u32
-	levels []Level
+	tx           *Tx
+	root         u32
+	levels       []Level
 	pub is_valid bool
 }
 
@@ -45,7 +45,6 @@ pub fn (c *Cursor) seek(key []u8) error {
 		top.idx = search_interior(page, key)
 		no = child_at(page, top.idx)
 	}
-	return nil
 }
 
 // Moves to the last key that is below key.
@@ -63,7 +62,6 @@ pub fn (c *Cursor) seek_before(key []u8) error {
 		top.idx = search_interior(page, key)
 		no = child_at(page, top.idx)
 	}
-	return nil
 }
 
 pub fn (c *Cursor) first() error {
@@ -86,7 +84,6 @@ fn (c *Cursor) down_first(no u32) error {
 		}
 		no = child_at(page, 0)
 	}
-	return nil
 }
 
 fn (c *Cursor) down_last(no u32) error {
@@ -101,7 +98,6 @@ fn (c *Cursor) down_last(no u32) error {
 		top.idx = n
 		no = child_at(page, n)
 	}
-	return nil
 }
 
 pub fn (c *Cursor) next() error {
@@ -145,7 +141,6 @@ fn (c *Cursor) settle_forward() error {
 			}
 		}
 	}
-	return nil
 }
 
 fn (c *Cursor) settle_backward() error {
@@ -169,7 +164,6 @@ fn (c *Cursor) settle_backward() error {
 			}
 		}
 	}
-	return nil
 }
 
 // Returns the current key. It shares the page's memory.

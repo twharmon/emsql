@@ -20,25 +20,26 @@ type Flags struct {
 	@flag.option({short: "r", help: "Open the database for reading only"})
 	pub read_only bool
 	@flag.option({help: "Print rows as CSV"})
-	pub csv       bool
+	pub csv bool
 	@flag.option({help: "Print rows as JSON, one object per line"})
-	pub json      bool
+	pub json bool
 }
 
-const help = "SQL statements end with a semicolon. BEGIN, COMMIT and ROLLBACK work here.\n" +
-	"\n" +
-	".tables                List the tables\n" +
-	".schema [TABLE]        Show how tables and indexes were created\n" +
-	".stats                 Show sizes and counters\n" +
-	".check                 Check the whole database for damage\n" +
-	".dump                  Print the database as an SQL script\n" +
-	".backup FILE           Write a copy of the database\n" +
-	".vacuum                Give free space back to the file system\n" +
-	".import-sqlite FILE    Import the output of \"sqlite3 old.db .dump\"\n" +
-	".read FILE             Run the statements in a file\n" +
-	".mode table|csv|json   Choose how rows are printed\n" +
-	".timer on|off          Show how long statements take\n" +
-	".quit                  Leave\n"
+const help = `SQL statements end with a semicolon. BEGIN, COMMIT and ROLLBACK work here.
+
+.tables                List the tables
+.schema [TABLE]        Show how tables and indexes were created
+.stats                 Show sizes and counters
+.check                 Check the whole database for damage
+.dump                  Print the database as an SQL script
+.backup FILE           Write a copy of the database
+.vacuum                Give free space back to the file system
+.import-sqlite FILE    Import the output of "sqlite3 old.db .dump"
+.read FILE             Run the statements in a file
+.mode table|csv|json   Choose how rows are printed
+.timer on|off          Show how long statements take
+.quit                  Leave
+`
 
 type Shell struct {
 	db       *emsql.DB
@@ -138,7 +139,6 @@ fn (s *Shell) interact() error {
 			fmt.println("Error: " + strings.trim_prefix(err.error(), "emsql: "))
 		}
 	}
-	return nil
 }
 
 fn read_line(r *bufio.Reader) (str, error) {
@@ -155,7 +155,6 @@ fn read_line(r *bufio.Reader) (str, error) {
 		}
 		out = append(out, c)
 	}
-	return str(out), nil
 }
 
 // Runs a dot command, or statements separated by semicolons.
@@ -228,9 +227,12 @@ fn (s *Shell) statement(parsed *sql.Parsed) error {
 
 fn plain(v emsql.Value) str {
 	switch v {
-	case .null: return ""
-	case .blob(b): return "x'" + hex.encode_to_string(b) + "'"
-	default: return v.string()
+	case .null:
+		return ""
+	case .blob(b):
+		return "x'" + hex.encode_to_string(b) + "'"
+	default:
+		return v.string()
 	}
 }
 
@@ -240,12 +242,18 @@ fn json_text(s str) str {
 	for i := range len(s) {
 		c := s[i]
 		switch {
-		case c == '"' || c == '\\': out = append(out, '\\', c)
-		case c == '\n': out = append(out, '\\', 'n')
-		case c == '\t': out = append(out, '\\', 't')
-		case c == '\r': out = append(out, '\\', 'r')
-		case c < 0x20: out = append(out, '\\', 'u', '0', '0', digits[c >> 4], digits[c & 15])
-		default: out = append(out, c)
+		case c == '"' || c == '\\':
+			out = append(out, '\\', c)
+		case c == '\n':
+			out = append(out, '\\', 'n')
+		case c == '\t':
+			out = append(out, '\\', 't')
+		case c == '\r':
+			out = append(out, '\\', 'r')
+		case c < 0x20:
+			out = append(out, '\\', 'u', '0', '0', digits[c >> 4], digits[c & 15])
+		default:
+			out = append(out, c)
 		}
 	}
 	return str(append(out, '"'))
@@ -253,10 +261,14 @@ fn json_text(s str) str {
 
 fn json_value(v emsql.Value) str {
 	switch v {
-	case .null: return "null"
-	case .integer, .real, .boolean: return v.string()
-	case .blob(b): return json_text(hex.encode_to_string(b))
-	default: return json_text(v.string())
+	case .null:
+		return "null"
+	case .integer, .real, .boolean:
+		return v.string()
+	case .blob(b):
+		return json_text(hex.encode_to_string(b))
+	default:
+		return json_text(v.string())
 	}
 }
 
@@ -290,8 +302,10 @@ fn (s *Shell) print_rows(tx *emsql.Tx, statement str) error {
 		line := []str{}
 		for i, v := range row.values {
 			switch s.mode {
-			case "csv": line = append(line, csv_text(plain(v)))
-			case "json": line = append(line, json_text(columns[i]) + ":" + json_value(v))
+			case "csv":
+				line = append(line, csv_text(plain(v)))
+			case "json":
+				line = append(line, json_text(columns[i]) + ":" + json_value(v))
 			default:
 				if v.is_null() {
 					line = append(line, "NULL")
@@ -301,9 +315,12 @@ fn (s *Shell) print_rows(tx *emsql.Tx, statement str) error {
 			}
 		}
 		switch s.mode {
-		case "csv": _ = try s.out.write_string(strings.join(line, ",") + "\n")
-		case "json": _ = try s.out.write_string("{" + strings.join(line, ",") + "}\n")
-		default: cells = append(cells, line)
+		case "csv":
+			_ = try s.out.write_string(strings.join(line, ",") + "\n")
+		case "json":
+			_ = try s.out.write_string("{" + strings.join(line, ",") + "}\n")
+		default:
+			cells = append(cells, line)
 		}
 	}
 	if s.mode != "table" {
@@ -385,7 +402,8 @@ fn (s *Shell) command(line str) error {
 		return errors.new(name + " cannot run inside a transaction")
 	}
 	switch name {
-	case ".help": return s.print(strings.trim_suffix(help, "\n"))
+	case ".help":
+		return s.print(strings.trim_suffix(help, "\n"))
 	case ".tables":
 		return s.look(tx => {
 			try for t := range emsql.query<str>(tx, "SELECT name FROM emsql_schema WHERE type = 'table' ORDER BY name") {
@@ -421,11 +439,13 @@ fn (s *Shell) command(line str) error {
 			return errors.new("the database has problems")
 		}
 		return s.print("ok")
-	case ".dump": return s.db.dump(s.out)
+	case ".dump":
+		return s.db.dump(s.out)
 	case ".backup":
 		try needs("a file name")
 		return s.db.backup(arg)
-	case ".vacuum": return s.db.vacuum()
+	case ".vacuum":
+		return s.db.vacuum()
 	case ".import-sqlite":
 		try needs("the file with the output of sqlite3 .dump")
 		for _, note := range try s.db.import_sqlite(str(try os.read_file(arg))) {
@@ -444,7 +464,9 @@ fn (s *Shell) command(line str) error {
 	case ".timer":
 		s.is_timed = arg == "on"
 		return nil
-	case ".quit", ".exit": return nil
-	default: return errors.new("there is no command " + name + "; try .help")
+	case ".quit", ".exit":
+		return nil
+	default:
+		return errors.new("there is no command " + name + "; try .help")
 	}
 }

@@ -57,7 +57,8 @@ pub fn parse_sqlite(dump str) ([]SqliteStatement, error) {
 			} else if rows.table == "sqlite_sequence" {
 				for _, row := range rows.rows {
 					switch row[1] {
-					case .integer(n): out = append(out, .sequence(SqliteSequence{table: row[0].string(), last: n}))
+					case .integer(n):
+						out = append(out, .sequence(SqliteSequence{table: row[0].string(), last: n}))
 					default:
 					}
 				}
@@ -97,7 +98,6 @@ pub fn parse_sqlite(dump str) ([]SqliteStatement, error) {
 		out = append(out, .skipped(p.statement_text(start)))
 		p.skip_statement()
 	}
-	return out, nil
 }
 
 // Returns the first line of the statement whose first token is given.
@@ -155,13 +155,14 @@ fn (p *Parser) sqlite_insert() (SqliteRows, error) {
 			return out, nil
 		}
 	}
-	return out, nil
 }
 
 fn (p *Parser) sqlite_text() (str, error) {
 	switch try p.sqlite_value() {
-	case .text(s): return s, nil
-	default: return "", p.unexpected("a string")
+	case .text(s):
+		return s, nil
+	default:
+		return "", p.unexpected("a string")
 	}
 }
 
@@ -187,7 +188,8 @@ fn (p *Parser) sqlite_value() (types.Value, error) {
 			return .null, p.fail("the number " + sign + t.text + " does not fit in REAL")
 		}
 		return .real(f + 0.0), nil
-	case .text: return .text(t.text), nil
+	case .text:
+		return .text(t.text), nil
 	case .blob:
 		b := make([]u8, len(t.text))
 		copy(b, t.text)
@@ -206,7 +208,8 @@ fn (p *Parser) sqlite_value() (types.Value, error) {
 				v := try p.sqlite_value()
 				try p.want_symbol(")")
 				switch v {
-				case .integer(n): return .text(encode_rune(n)), nil
+				case .integer(n):
+					return .text(encode_rune(n)), nil
 				default:
 				}
 			case "REPLACE":
@@ -237,11 +240,16 @@ fn is_all_digits(s str) bool {
 
 fn encode_rune(n i64) str {
 	switch {
-	case n < 0 || n > 0x10ffff || n >= 0xd800 && n < 0xe000: return str([]u8{0xef, 0xbf, 0xbd})
-	case n < 0x80: return str([]u8{u8(n)})
-	case n < 0x800: return str([]u8{u8(0xc0 | n >> 6), u8(0x80 | n & 63)})
-	case n < 0x10000: return str([]u8{u8(0xe0 | n >> 12), u8(0x80 | n >> 6 & 63), u8(0x80 | n & 63)})
-	default: return str([]u8{u8(0xf0 | n >> 18), u8(0x80 | n >> 12 & 63), u8(0x80 | n >> 6 & 63), u8(0x80 | n & 63)})
+	case n < 0 || n > 0x10ffff || n >= 0xd800 && n < 0xe000:
+		return "\xef\xbf\xbd"
+	case n < 0x80:
+		return str([]u8{u8(n)})
+	case n < 0x800:
+		return str([]u8{u8(0xc0 | n >> 6), u8(0x80 | n & 63)})
+	case n < 0x10000:
+		return str([]u8{u8(0xe0 | n >> 12), u8(0x80 | n >> 6 & 63), u8(0x80 | n & 63)})
+	default:
+		return str([]u8{u8(0xf0 | n >> 18), u8(0x80 | n >> 12 & 63), u8(0x80 | n >> 6 & 63), u8(0x80 | n & 63)})
 	}
 }
 
@@ -290,14 +298,22 @@ fn unescape(s str) (str, error) {
 fn sqlite_type(declared str) types.Type {
 	has := (s str) => strings.contains(declared, s)
 	switch {
-	case declared == "": return .any
-	case has("BOOL"): return .boolean
-	case has("DATE") || has("TIMESTAMP"): return .timestamp
-	case has("INT"): return .integer
-	case has("CHAR") || has("CLOB") || has("TEXT") || has("UUID") || has("JSON") || has("STRING"): return .text
-	case has("BLOB"): return .blob
-	case has("REAL") || has("FLOA") || has("DOUB") || has("NUM") || has("DEC"): return .real
-	default: return .any
+	case declared == "":
+		return .any
+	case has("BOOL"):
+		return .boolean
+	case has("DATE") || has("TIMESTAMP"):
+		return .timestamp
+	case has("INT"):
+		return .integer
+	case has("CHAR") || has("CLOB") || has("TEXT") || has("UUID") || has("JSON") || has("STRING"):
+		return .text
+	case has("BLOB"):
+		return .blob
+	case has("REAL") || has("FLOA") || has("DOUB") || has("NUM") || has("DEC"):
+		return .real
+	default:
+		return .any
 	}
 }
 
@@ -336,7 +352,6 @@ fn (p *Parser) sqlite_columns() ([]str, error) {
 			return out, p.want_symbol(")")
 		}
 	}
-	return out, nil
 }
 
 fn (p *Parser) sqlite_index(is_unique bool) (*CreateIndex, error) {

@@ -1,0 +1,218 @@
+import (
+	"strings"
+	"testing"
+)
+
+// Runs statements in one transaction. Each case is a statement and its result: rows
+// on lines of their own with | between values, or a part of the error after "!".
+fn expect(t *testing.T, db *DB, cases [][]str) void {
+	ok(t, db.write(tx => {
+		for _, c := range cases {
+			lines := []str{}
+			failed := collect(tx, c[0], &lines)
+			if failed != nil {
+				lines = append(lines, "!" + failed.error())
+			}
+			got := strings.join(lines, "\n")
+			is_same := got == c[1]
+			if strings.has_prefix(c[1], "!") {
+				is_same = strings.has_prefix(got, "!") && strings.contains(got, c[1][1:])
+			}
+			t.assert(is_same, c[0] + "\n  gives " + got + "\n  and not " + c[1])
+		}
+		return nil
+	}))
+}
+
+fn collect(tx *Tx, statement str, lines *[]str) error {
+	try for row := range tx.query(statement) {
+		cells := []str{}
+		for _, v := range row.values {
+			cells = append(cells, v.string())
+		}
+		*lines = append(*lines, strings.join(cells, "|"))
+	}
+	return nil
+}
+
+fn test_types_are_strict(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, i INTEGER, r REAL, s TEXT, f BOOLEAN, at TIMESTAMP, x ANY)")
+	expect(t, db, [][]str{
+		{"INSERT INTO a (id, i) VALUES (1, '5')", "!a.i is INTEGER and cannot hold TEXT"},
+		{"INSERT INTO a (id, i) VALUES (1, 1.0)", "!a.i is INTEGER and cannot hold REAL"},
+		{"INSERT INTO a (id, s) VALUES (1, 5)", "!a.s is TEXT and cannot hold INTEGER"},
+		{"INSERT INTO a (id, f) VALUES (1, 1)", "!use TRUE and FALSE"},
+		{"INSERT INTO a (id, at) VALUES (1, '2024-01-01')", "!write a timestamp as TIMESTAMP"},
+		{"INSERT INTO a (id, r) VALUES (1, 9007199254740993)", "!cannot hold 9007199254740993 exactly"},
+		{"INSERT INTO a (id, r, x) VALUES (1, 3, 'x'), (2, 2.5, 7) RETURNING r, x", "3.0|x\n2.5|7"},
+		{"SELECT typeof(x) FROM a ORDER BY id", "text\ninteger"},
+		{"SELECT id FROM a WHERE s = 5", "!TEXT"},
+		{"SELECT id FROM a WHERE i", "!BOOLEAN"},
+		{"SELECT 1 + 'a'", "!TEXT"},
+		{"SELECT CAST('12' AS INTEGER) + 1, CAST(1.9 AS INTEGER), CAST(5 AS TEXT) || 'x'", "13|1|5x"},
+		{"SELECT CAST('12x' AS INTEGER)", "!12x"},
+		{"SELECT 9223372036854775807 + 1", "!overflow"},
+		{"SELECT -9223372036854775808 - 1", "!overflow"},
+		{"SELECT 4611686018427387904 * 2", "!overflow"},
+		{"SELECT sum(v) FROM (VALUES (9223372036854775807), (1)) AS q(v)", "!"},
+		{"SELECT 1e308 * 10.0", "!"},
+		{"SELECT 7 / 2, -7 / 2, 7 % 3, 7.0 / 2", "3|-3|1|3.5"},
+		{"SELECT 1 % 0", "!zero"},
+		{"SELECT 'a' LIKE 'A', 'a' ILIKE 'A'", "false|true"},
+		{"CREATE INDEX n ON a (x)", "!ANY"},
+	})
+	ok(t, db.close())
+}
+
+fn test_timestamps(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (at TIMESTAMP PRIMARY KEY)")
+	expect(t, db, [][]str{
+		{"INSERT INTO a VALUES (TIMESTAMP '2024-02-29 12:00:00+02:00'), (TIMESTAMP '1969-12-31T23:59:59.000000001Z') RETURNING at", "2024-02-29T10:00:00Z\n1969-12-31T23:59:59.000000001Z"},
+		{"SELECT at FROM a ORDER BY at", "1969-12-31T23:59:59.000000001Z\n2024-02-29T10:00:00Z"},
+		{"SELECT count(*) FROM a WHERE at > TIMESTAMP '2000-01-01'", "1"},
+		{"SELECT TIMESTAMP '2023-02-29'", "!2023-02-29"},
+		{"SELECT now() = now(), CURRENT_TIMESTAMP > TIMESTAMP '2024-01-01'", "true|true"},
+	})
+	ok(t, db.close())
+}
+
+fn test_foreign_key_rules(t *testing.T) void {
+	db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY, code TEXT UNIQUE); CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id) ON DELETE CASCADE ON UPDATE CASCADE, code TEXT REFERENCES p(code) ON DELETE SET NULL); CREATE TABLE node (id INTEGER PRIMARY KEY, up INTEGER REFERENCES node(id))")
+	expect(t, db, [][]str{
+		{"INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, NULL)", ""},
+		{"INSERT INTO c VALUES (10, 1, 'b'), (11, 1, NULL), (12, 2, 'a'), (13, NULL, NULL)", ""},
+		{"INSERT INTO c VALUES (14, 9, NULL)", "!c refers to (id) = (9)"},
+		{"UPDATE p SET id = id + 1", ""},
+		{"SELECT id, p FROM c ORDER BY id", "10|2\n11|2\n12|3\n13|NULL"},
+		{"UPDATE p SET code = 'z' WHERE code = 'a'", "!code"},
+		{"DELETE FROM p WHERE id = 2 RETURNING code", "a"},
+		{"SELECT id, p, code FROM c ORDER BY id", "12|3|NULL\n13|NULL|NULL"},
+		// Rows of one statement can refer to each other in any order.
+		{"INSERT INTO node VALUES (1, 2), (2, 3), (3, 1)", ""},
+		{"DELETE FROM node WHERE id = 1", "!node"},
+		{"DELETE FROM node", ""},
+		{"DROP TABLE p", "!rows of table c refer to table p"},
+		{"SET CONSTRAINTS ALL DEFERRED", ""},
+		{"INSERT INTO node VALUES (5, 6)", ""},
+		{"INSERT INTO node VALUES (6, 5)", ""},
+		{"INSERT INTO c VALUES (20, 77, NULL)", ""},
+		{"SET CONSTRAINTS ALL IMMEDIATE", "!(77)"},
+		{"DELETE FROM c WHERE id = 20", ""},
+		{"SET CONSTRAINTS ALL IMMEDIATE", ""},
+	})
+	err := db.write(tx => {
+		try tx.exec("SET CONSTRAINTS ALL DEFERRED")
+		try tx.exec("INSERT INTO node VALUES (7, 8)")
+		return nil
+	})
+	fails(t, err, err_foreign_key(), "(8)")
+	expect(t, db, [][]str{{"SELECT count(*) FROM node", "2"}})
+	ok(t, db.close())
+}
+
+fn test_unique_and_upsert(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT UNIQUE, y TEXT, n INTEGER NOT NULL DEFAULT 1, UNIQUE NULLS NOT DISTINCT (y)); CREATE UNIQUE INDEX live ON a (n) WHERE n > 100")
+	expect(t, db, [][]str{
+		{"INSERT INTO a (id, y) VALUES (1, 'a'), (2, 'b')", ""},
+		{"INSERT INTO a (id, y) VALUES (3, NULL)", ""},
+		{"INSERT INTO a (id, y) VALUES (4, NULL)", "!already has a row with (y) = (NULL)"},
+		{"UPDATE a SET id = id + 1", ""},
+		{"UPDATE a SET id = 9", "!(id) = (9)"},
+		{"UPDATE a SET n = 200 WHERE id = 2", ""},
+		{"UPDATE a SET n = 200 WHERE id = 3", "!(n) = (200)"},
+		{"UPDATE a SET n = 50", ""},
+		{"INSERT INTO a (id, x, y) VALUES (2, 'k', 'q') ON CONFLICT (id) DO UPDATE SET x = excluded.x, n = a.n + excluded.n RETURNING id, x, y, n", "2|k|a|51"},
+		{"INSERT INTO a (id, x, y) VALUES (8, 'k', 'q') ON CONFLICT (x) DO UPDATE SET n = 0 WHERE a.n > 1000 RETURNING id", ""},
+		{"INSERT INTO a (id, x, y) VALUES (8, 'k', 'q') ON CONFLICT DO NOTHING RETURNING id", ""},
+		{"INSERT INTO a (id, x, y) VALUES (8, 'm', 'a') ON CONFLICT (x) DO NOTHING", "!(y) = ('a')"},
+		{"INSERT INTO a (id) VALUES (1) ON CONFLICT (n) DO NOTHING", "!ON CONFLICT needs"},
+		{"SELECT id, n FROM a ORDER BY id", "2|51\n3|50\n4|50"},
+	})
+	ok(t, db.close())
+}
+
+fn test_identity(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v TEXT); CREATE TABLE b (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v TEXT)")
+	expect(t, db, [][]str{
+		{"INSERT INTO a (v) VALUES ('x'), ('y') RETURNING id", "1\n2"},
+		{"INSERT INTO a (id, v) VALUES (10, 'z') RETURNING id", "10"},
+		{"INSERT INTO a DEFAULT VALUES RETURNING id, v", "11|NULL"},
+		{"DELETE FROM a", ""},
+		{"INSERT INTO a (v) VALUES ('w') RETURNING id", "12"},
+		{"UPDATE b SET id = 5", "!GENERATED ALWAYS"},
+		{"INSERT INTO b (id) OVERRIDING SYSTEM VALUE VALUES (4) RETURNING id", "4"},
+		{"INSERT INTO b (v) VALUES ('n') RETURNING id", "5"},
+		{"ALTER TABLE b ALTER COLUMN id RESTART WITH 9223372036854775806", ""},
+		{"INSERT INTO b (v) VALUES ('n') RETURNING id", "9223372036854775806"},
+		{"INSERT INTO b (v) VALUES ('n')", "!no numbers left"},
+	})
+	ok(t, db.close())
+}
+
+fn test_schema_changes(t *testing.T) void {
+	db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE a (id INTEGER PRIMARY KEY, x INTEGER CHECK (x > 0), y TEXT, p INTEGER REFERENCES p(id)); CREATE INDEX some ON a (y) WHERE x > 5; INSERT INTO p VALUES (1); INSERT INTO a VALUES (1, 1, 'one', 1), (2, 9, 'two', NULL)")
+	expect(t, db, [][]str{
+		{"ALTER TABLE a ADD COLUMN z INTEGER NOT NULL DEFAULT 7", ""},
+		{"ALTER TABLE a ADD COLUMN w TEXT DEFAULT upper('q')", ""},
+		{"ALTER TABLE a ADD COLUMN bad INTEGER NOT NULL", "!a.bad cannot be NULL"},
+		{"ALTER TABLE a ADD COLUMN bad INTEGER DEFAULT 1 CHECK (bad > 1)", "!CHECK"},
+		{"ALTER TABLE a ADD COLUMN bad INTEGER DEFAULT 1 UNIQUE", "!already has a row"},
+		{"ALTER TABLE a ADD COLUMN bad INTEGER DEFAULT 5 REFERENCES p(id)", "!(5)"},
+		{"SELECT * FROM a ORDER BY id", "1|1|one|1|7|Q\n2|9|two|NULL|7|Q"},
+		{"INSERT INTO a (id, z) VALUES (3, 8) RETURNING z, w", "8|Q"},
+		{"ALTER TABLE a RENAME COLUMN x TO xx", ""},
+		{"UPDATE a SET xx = 0 WHERE id = 1", "!CHECK (xx > 0)"},
+		{"EXPLAIN QUERY PLAN SELECT id FROM a WHERE y = 'two' AND xx > 5", "SEARCH a USING INDEX some (y=?)"},
+		{"ALTER TABLE p RENAME TO parents", ""},
+		{"ALTER TABLE parents RENAME COLUMN id TO key", ""},
+		{"INSERT INTO a (id, p) VALUES (4, 3)", "!refers to (key) = (3), which is not in parents"},
+		{"ALTER TABLE a DROP COLUMN y", "!index some"},
+		{"DROP INDEX some", ""},
+		{"ALTER TABLE a DROP COLUMN y", ""},
+		{"ALTER TABLE a DROP COLUMN xx", ""},
+		{"ALTER TABLE a DROP COLUMN id", "!PRIMARY KEY"},
+		{"ALTER TABLE a DROP COLUMN p", "!foreign key"},
+		{"SELECT * FROM a ORDER BY id", "1|1|7|Q\n2|NULL|7|Q\n3|NULL|8|Q"},
+		{"CREATE TABLE a (id INTEGER PRIMARY KEY)", "!already a table a"},
+		{"CREATE TABLE IF NOT EXISTS a (id INTEGER PRIMARY KEY)", ""},
+		{"DROP TABLE nope", "!no table nope"},
+		{"DROP TABLE IF EXISTS nope", ""},
+		{"CREATE UNIQUE INDEX u ON a (z)", "!already has a row with (z) = (7)"},
+		{"SELECT count(*) FROM emsql_schema", "2"},
+		{"INTEGRITY CHECK", ""},
+	})
+	stop := db.write(tx => {
+		try tx.exec("DROP TABLE a")
+		try tx.exec("CREATE TABLE a (other TEXT PRIMARY KEY)")
+		try tx.exec("INSERT INTO a VALUES ('x')")
+		return err_no_rows()
+	})
+	t.assert(stop != nil, "the transaction is rolled back")
+	expect(t, db, [][]str{{"SELECT id, z FROM a ORDER BY id", "1|7\n2|7\n3|8"}})
+	ok(t, db.close())
+}
+
+fn test_queries(t *testing.T) void {
+	db := memory(t, "CREATE TABLE dept (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE emp (id INTEGER PRIMARY KEY, dept INTEGER REFERENCES dept(id), name TEXT NOT NULL, pay INTEGER); CREATE INDEX by_dept ON emp (dept, pay); INSERT INTO dept VALUES (1, 'eng'), (2, 'ops'), (3, 'empty'); INSERT INTO emp VALUES (1, 1, 'ann', 30), (2, 1, 'bob', 20), (3, 2, 'cat', 10), (4, NULL, 'dan', NULL)")
+	expect(t, db, [][]str{
+		{"SELECT d.name, count(e.id), sum(e.pay), avg(e.pay) FROM dept d LEFT JOIN emp e ON e.dept = d.id GROUP BY d.name ORDER BY 1", "empty|0|NULL|NULL\neng|2|50|25.0\nops|1|10|10.0"},
+		{"SELECT name FROM emp e WHERE pay = (SELECT max(pay) FROM emp WHERE dept = e.dept) ORDER BY name", "ann\ncat"},
+		{"WITH rich AS (SELECT * FROM emp WHERE pay > 15) SELECT r.name, d.name FROM rich r JOIN dept d ON d.id = r.dept ORDER BY pay", "bob|eng\nann|eng"},
+		{"SELECT pay FROM emp ORDER BY pay", "NULL\n10\n20\n30"},
+		{"SELECT pay FROM emp ORDER BY pay DESC", "30\n20\n10\nNULL"},
+		{"SELECT pay FROM emp ORDER BY pay NULLS LAST LIMIT 2 OFFSET 1", "20\n30"},
+		{"SELECT 1 UNION SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 2", "1\n2\n2"},
+		{"SELECT (SELECT name FROM emp)", "!row"},
+		{"SELECT name, count(*) FROM emp", "!GROUP BY"},
+		{"SELECT id FROM emp JOIN dept ON TRUE", "!id"},
+		{"SELECT name FROM emp WHERE dept NOT IN (1, NULL)", ""},
+		{"VALUES (1, 'a'), (2, 'b')", "1|a\n2|b"},
+		{"EXPLAIN QUERY PLAN SELECT pay FROM emp WHERE dept = 1 ORDER BY pay DESC", "SEARCH emp USING COVERING INDEX by_dept (dept=?) BACKWARD"},
+		{"EXPLAIN QUERY PLAN SELECT * FROM emp WHERE id = 3", "SEARCH emp USING PRIMARY KEY (id=?)"},
+		{"EXPLAIN QUERY PLAN SELECT * FROM emp WHERE name = 'x'", "SCAN emp"},
+		{"WITH RECURSIVE r AS (SELECT 1) SELECT * FROM r", "!not supported"},
+		{"SELECT row_number() OVER (ORDER BY id) FROM emp", "!"},
+		{"SELECT * FROM emp RIGHT JOIN dept ON TRUE", "!not supported"},
+	})
+	ok(t, db.close())
+}

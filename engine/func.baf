@@ -37,27 +37,48 @@ type Signature struct {
 
 fn find_function(name str) (Signature, bool) {
 	switch name {
-	case "abs": return Signature{func: .abs, min_args: 1, max_args: 1}, true
-	case "ceil", "ceiling": return Signature{func: .ceil, min_args: 1, max_args: 1}, true
-	case "coalesce", "ifnull": return Signature{func: .coalesce, min_args: 2, max_args: -1}, true
-	case "floor": return Signature{func: .floor, min_args: 1, max_args: 1}, true
-	case "greatest": return Signature{func: .greatest, min_args: 1, max_args: -1}, true
-	case "hex": return Signature{func: .hex, min_args: 1, max_args: 1}, true
-	case "instr": return Signature{func: .instr, min_args: 2, max_args: 2}, true
-	case "least": return Signature{func: .least, min_args: 1, max_args: -1}, true
-	case "length": return Signature{func: .length, min_args: 1, max_args: 1}, true
-	case "lower": return Signature{func: .lower, min_args: 1, max_args: 1}, true
-	case "ltrim": return Signature{func: .ltrim, min_args: 1, max_args: 2}, true
-	case "now": return Signature{func: .now, min_args: 0, max_args: 0}, true
-	case "nullif": return Signature{func: .nullif, min_args: 2, max_args: 2}, true
-	case "replace": return Signature{func: .replace, min_args: 3, max_args: 3}, true
-	case "round": return Signature{func: .round, min_args: 1, max_args: 2}, true
-	case "rtrim": return Signature{func: .rtrim, min_args: 1, max_args: 2}, true
-	case "substr", "substring": return Signature{func: .substr, min_args: 2, max_args: 3}, true
-	case "trim": return Signature{func: .trim, min_args: 1, max_args: 2}, true
-	case "typeof": return Signature{func: .type_of, min_args: 1, max_args: 1}, true
-	case "upper": return Signature{func: .upper, min_args: 1, max_args: 1}, true
-	default: return Signature{}, false
+	case "abs":
+		return Signature{func: .abs, min_args: 1, max_args: 1}, true
+	case "ceil", "ceiling":
+		return Signature{func: .ceil, min_args: 1, max_args: 1}, true
+	case "coalesce", "ifnull":
+		return Signature{func: .coalesce, min_args: 2, max_args: -1}, true
+	case "floor":
+		return Signature{func: .floor, min_args: 1, max_args: 1}, true
+	case "greatest":
+		return Signature{func: .greatest, min_args: 1, max_args: -1}, true
+	case "hex":
+		return Signature{func: .hex, min_args: 1, max_args: 1}, true
+	case "instr":
+		return Signature{func: .instr, min_args: 2, max_args: 2}, true
+	case "least":
+		return Signature{func: .least, min_args: 1, max_args: -1}, true
+	case "length":
+		return Signature{func: .length, min_args: 1, max_args: 1}, true
+	case "lower":
+		return Signature{func: .lower, min_args: 1, max_args: 1}, true
+	case "ltrim":
+		return Signature{func: .ltrim, min_args: 1, max_args: 2}, true
+	case "now":
+		return Signature{func: .now, min_args: 0, max_args: 0}, true
+	case "nullif":
+		return Signature{func: .nullif, min_args: 2, max_args: 2}, true
+	case "replace":
+		return Signature{func: .replace, min_args: 3, max_args: 3}, true
+	case "round":
+		return Signature{func: .round, min_args: 1, max_args: 2}, true
+	case "rtrim":
+		return Signature{func: .rtrim, min_args: 1, max_args: 2}, true
+	case "substr", "substring":
+		return Signature{func: .substr, min_args: 2, max_args: 3}, true
+	case "trim":
+		return Signature{func: .trim, min_args: 1, max_args: 2}, true
+	case "typeof":
+		return Signature{func: .type_of, min_args: 1, max_args: 1}, true
+	case "upper":
+		return Signature{func: .upper, min_args: 1, max_args: 1}, true
+	default:
+		return Signature{}, false
 	}
 }
 
@@ -66,8 +87,10 @@ fn call_type(name str, func Func, args []*Node) (types.Type, error) {
 	wrong := (i i64, want str) => mismatch("argument " + strconv.itoa(i + 1) + " of " + name + " must be " + want + ", not " + args[i].kind.sql())
 	is_unknown := (t types.Type) => t == .any || t == .null
 	switch func {
-	case .now: return .timestamp, nil
-	case .type_of: return .text, nil
+	case .now:
+		return .timestamp, nil
+	case .type_of:
+		return .text, nil
 	case .coalesce, .greatest, .least:
 		kind := types.Type.null
 		for _, a := range args {
@@ -154,14 +177,17 @@ fn common_type(a types.Type, b types.Type, what str) (types.Type, error) {
 
 fn integer_arg(v types.Value, what str) (i64, error) {
 	switch v {
-	case .integer(n): return n, nil
-	default: return 0, mismatch(what + " needs INTEGER, not " + v.type_of().sql())
+	case .integer(n):
+		return n, nil
+	default:
+		return 0, mismatch(what + " needs INTEGER, not " + v.type_of().sql())
 	}
 }
 
 fn eval_call(c *Call, f *Frame) (types.Value, error) {
 	switch c.func {
-	case .now: return .timestamp(f.run.now), nil
+	case .now:
+		return .timestamp(f.run.now), nil
 	case .coalesce:
 		for _, a := range c.args {
 			v := try eval(a, f)
@@ -219,14 +245,18 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 				return .real(-r), nil
 			}
 			return args[0], nil
-		default: return .null, mismatch("abs needs a number, not " + args[0].type_of().sql())
+		default:
+			return .null, mismatch("abs needs a number, not " + args[0].type_of().sql())
 		}
 	case .round, .ceil, .floor:
 		r := 0.0
 		switch args[0] {
-		case .integer(n): r = f64(n)
-		case .real(x): r = x
-		default: return .null, mismatch(name + " needs a number, not " + args[0].type_of().sql())
+		case .integer(n):
+			r = f64(n)
+		case .real(x):
+			r = x
+		default:
+			return .null, mismatch(name + " needs a number, not " + args[0].type_of().sql())
 		}
 		if c.func == .ceil {
 			return .real(math.ceil(r) + 0.0), nil
@@ -244,13 +274,18 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 		if digits > 17 {
 			return .real(r), nil
 		}
-		out := strconv.parse_f64(strconv.format_f64(r, 'f', digits)) catch { return .real(r), nil }
+		out := strconv.parse_f64(strconv.format_f64(r, 'f', digits)) catch {
+			return .real(r), nil
+		}
 		return .real(out), nil
 	case .length:
 		switch args[0] {
-		case .text(s): return .integer(count_runes(s)), nil
-		case .blob(b): return .integer(len(b)), nil
-		default: return .null, mismatch("length needs TEXT or BLOB, not " + args[0].type_of().sql())
+		case .text(s):
+			return .integer(count_runes(s)), nil
+		case .blob(b):
+			return .integer(len(b)), nil
+		default:
+			return .null, mismatch("length needs TEXT or BLOB, not " + args[0].type_of().sql())
 		}
 	case .hex:
 		switch args[0] {
@@ -258,15 +293,18 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 			s := args[0].string()
 			_ = b
 			return .text(strings.to_upper(s[2:len(s) - 1])), nil
-		default: return .null, mismatch("hex needs BLOB, not " + args[0].type_of().sql())
+		default:
+			return .null, mismatch("hex needs BLOB, not " + args[0].type_of().sql())
 		}
 	default:
 	}
 
 	s := try text_of(args[0], name)
 	switch c.func {
-	case .lower: return .text(strings.to_lower(s)), nil
-	case .upper: return .text(strings.to_upper(s)), nil
+	case .lower:
+		return .text(strings.to_lower(s)), nil
+	case .upper:
+		return .text(strings.to_upper(s)), nil
 	case .trim, .ltrim, .rtrim:
 		chars := " "
 		if len(args) > 1 {
@@ -413,14 +451,17 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 				return .null, mismatch("the BLOB is not valid UTF-8")
 			}
 			return .text(str(b)), nil
-		default: return .text(v.string()), nil
+		default:
+			return .text(v.string()), nil
 		}
 	}
 	switch v {
 	case .integer(n):
 		switch to {
-		case .real: return .real(f64(n)), nil
-		case .timestamp: return .timestamp(n), nil
+		case .real:
+			return .real(f64(n)), nil
+		case .timestamp:
+			return .timestamp(n), nil
 		case .boolean:
 			if n == 0 || n == 1 {
 				return .boolean(n == 1), nil
@@ -449,10 +490,14 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 		t := strings.trim_space(s)
 		switch to {
 		case .integer:
-			n := strconv.parse_i64(t, 10) catch { return .null, cast_error(v, to) }
+			n := strconv.parse_i64(t, 10) catch {
+				return .null, cast_error(v, to)
+			}
 			return .integer(n), nil
 		case .real:
-			r := strconv.parse_f64(t) catch { return .null, cast_error(v, to) }
+			r := strconv.parse_f64(t) catch {
+				return .null, cast_error(v, to)
+			}
 			return finite(r)
 		case .boolean:
 			if strings.equal_fold(t, "true") {
@@ -461,8 +506,10 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 			if strings.equal_fold(t, "false") {
 				return .boolean(false), nil
 			}
-		case .timestamp: return .timestamp(try types.parse_timestamp(s)), nil
-		case .blob: return .blob([]u8(s)), nil
+		case .timestamp:
+			return .timestamp(try types.parse_timestamp(s)), nil
+		case .blob:
+			return .blob([]u8(s)), nil
 		default:
 		}
 	default:

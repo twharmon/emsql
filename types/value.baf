@@ -1,6 +1,7 @@
 //! SQL values and their encodings.
 
 import (
+	"bytes"
 	"emsql/dberr"
 	"encoding/hex"
 	"strconv"
@@ -21,8 +22,8 @@ pub type Value enum {
 
 // Type is the type of a column or expression.
 pub type Type enum {
-	any     // holds values of every type
-	null    // what the literal NULL has; fits everywhere
+	any // holds values of every type
+	null // what the literal NULL has; fits everywhere
 	integer
 	real
 	text
@@ -37,51 +38,69 @@ pub fn (t Type) sql() str {
 
 pub fn (v Value) is_null() bool {
 	switch v {
-	case .null: return true
-	default: return false
+	case .null:
+		return true
+	default:
+		return false
 	}
 }
 
 pub fn (v Value) type_of() Type {
 	switch v {
-	case .null: return .null
-	case .integer: return .integer
-	case .real: return .real
-	case .text: return .text
-	case .blob: return .blob
-	case .boolean: return .boolean
-	case .timestamp: return .timestamp
+	case .null:
+		return .null
+	case .integer:
+		return .integer
+	case .real:
+		return .real
+	case .text:
+		return .text
+	case .blob:
+		return .blob
+	case .boolean:
+		return .boolean
+	case .timestamp:
+		return .timestamp
 	}
 }
 
 // Returns the value as people read it.
 pub fn (v Value) string() str {
 	switch v {
-	case .null: return "NULL"
-	case .integer(n): return strconv.itoa(n)
-	case .real(f): return format_real(f)
-	case .text(s): return s
-	case .blob(b): return "x'" + hex.encode_to_string(b) + "'"
+	case .null:
+		return "NULL"
+	case .integer(n):
+		return strconv.itoa(n)
+	case .real(f):
+		return format_real(f)
+	case .text(s):
+		return s
+	case .blob(b):
+		return "x'" + hex.encode_to_string(b) + "'"
 	case .boolean(b):
 		if b {
 			return "true"
 		}
 		return "false"
-	case .timestamp(ns): return format_timestamp(ns)
+	case .timestamp(ns):
+		return format_timestamp(ns)
 	}
 }
 
 // Returns the value as an SQL literal.
 pub fn (v Value) sql() str {
 	switch v {
-	case .text(s): return quote_text(s)
-	case .timestamp(ns): return "TIMESTAMP '" + format_timestamp(ns) + "'"
+	case .text(s):
+		return quote_text(s)
+	case .timestamp(ns):
+		return "TIMESTAMP '" + format_timestamp(ns) + "'"
 	case .integer(n):
 		if n == min_integer {
 			return "(-9223372036854775807 - 1)"
 		}
 		return strconv.itoa(n)
-	default: return v.string()
+	default:
+		return v.string()
 	}
 }
 
@@ -110,15 +129,6 @@ pub fn format_real(f f64) str {
 
 pub fn format_timestamp(ns i64) str {
 	return time.format_rfc3339(time.unix_nano(ns))
-}
-
-fn is_digits(s str) bool {
-	for i := range len(s) {
-		if s[i] < '0' || s[i] > '9' {
-			return false
-		}
-	}
-	return len(s) > 0
 }
 
 // Reads `2024-05-01`, `2024-05-01 10:30`, `2024-05-01T10:30:15.25Z` and
@@ -155,7 +165,9 @@ pub fn parse_timestamp(text str) (i64, error) {
 		}
 		full += "T" + clock + zone
 	}
-	t := time.parse_rfc3339(full) catch { return 0, bad }
+	t := time.parse_rfc3339(full) catch {
+		return 0, bad
+	}
 	sec := t.unix()
 	if sec > 9223372036 || sec < -9223372036 || sec == 9223372036 && t.unix_nano() < 0 {
 		return 0, dberr.new(.out_of_range, "the timestamp " + quote_text(text) + " is outside 1677-09-21 to 2262-04-11")
@@ -200,12 +212,18 @@ fn order<T ordered>(a T, b T) i64 {
 
 fn rank(v Value) i64 {
 	switch v {
-	case .null: return 0
-	case .boolean: return 1
-	case .integer, .real: return 2
-	case .timestamp: return 3
-	case .text: return 4
-	case .blob: return 5
+	case .null:
+		return 0
+	case .boolean:
+		return 1
+	case .integer, .real:
+		return 2
+	case .timestamp:
+		return 3
+	case .text:
+		return 4
+	case .blob:
+		return 5
 	}
 }
 
@@ -215,29 +233,36 @@ pub fn compare(a Value, b Value) i64 {
 	switch a {
 	case .integer(x):
 		switch b {
-		case .integer(y): return order(x, y)
-		case .real(y): return compare_integer_real(x, y)
+		case .integer(y):
+			return order(x, y)
+		case .real(y):
+			return compare_integer_real(x, y)
 		default:
 		}
 	case .real(x):
 		switch b {
-		case .real(y): return order(x, y)
-		case .integer(y): return -compare_integer_real(y, x)
+		case .real(y):
+			return order(x, y)
+		case .integer(y):
+			return -compare_integer_real(y, x)
 		default:
 		}
 	case .text(x):
 		switch b {
-		case .text(y): return strings.compare(x, y)
+		case .text(y):
+			return strings.compare(x, y)
 		default:
 		}
 	case .timestamp(x):
 		switch b {
-		case .timestamp(y): return order(x, y)
+		case .timestamp(y):
+			return order(x, y)
 		default:
 		}
 	case .blob(x):
 		switch b {
-		case .blob(y): return compare_bytes(x, y)
+		case .blob(y):
+			return bytes.compare(x, y)
 		default:
 		}
 	case .boolean(x):
@@ -273,7 +298,8 @@ pub fn is_numeric(t Type) bool {
 // and only without loss.
 pub fn coerce(v Value, t Type) (Value, bool) {
 	switch v {
-	case .null: return v, true
+	case .null:
+		return v, true
 	case .integer(n):
 		if t == .real {
 			f := f64(n)
@@ -302,7 +328,8 @@ pub fn is_utf8(s str) bool {
 		low := u8(0x80)
 		high := u8(0xbf)
 		switch {
-		case c >= 0xc2 && c <= 0xdf: size = 2
+		case c >= 0xc2 && c <= 0xdf:
+			size = 2
 		case c >= 0xe0 && c <= 0xef:
 			size = 3
 			if c == 0xe0 {
@@ -319,7 +346,8 @@ pub fn is_utf8(s str) bool {
 			if c == 0xf4 {
 				high = 0x8f
 			}
-		default: return false
+		default:
+			return false
 		}
 		if i + size > n || s[i + 1] < low || s[i + 1] > high {
 			return false

@@ -1,4 +1,5 @@
 import (
+	"bytes"
 	"testing"
 )
 
@@ -48,17 +49,17 @@ fn test_keys_sort_like_values_and_decode(t *testing.T) void {
 			t.assert(compare(a, b) == want, a.sql() + " vs " + b.sql())
 			// Only the order within a type has to match.
 			if a.type_of() == b.type_of() {
-				t.assert(compare_bytes(ka, kb) == want, "keys of " + a.sql() + " vs " + b.sql())
+				t.assert(bytes.compare(ka, kb) == want, "keys of " + a.sql() + " vs " + b.sql())
 			}
 		}
 	}
 	reals := []f64{-1e300, -2.5, -1e-300, 0.0, 1e-300, 0.5, 2.5, 1e300}
 	for i, a := range reals {
 		for j, b := range reals {
-			t.assert(compare_bytes(append_key(nil, .real(a)), append_key(nil, .real(b))) == order(i, j), "real keys")
+			t.assert(bytes.compare(append_key(nil, .real(a)), append_key(nil, .real(b))) == order(i, j), "real keys")
 		}
 	}
-	t.assert(compare_bytes(append_key(nil, .real(-0.0)), append_key(nil, .real(0.0))) == 0, "zeros are one key")
+	t.assert(bytes.compare(append_key(nil, .real(-0.0)), append_key(nil, .real(0.0))) == 0, "zeros are one key")
 }
 
 fn test_rows_round_trip(t *testing.T) void {

@@ -19,7 +19,7 @@ type InsertPlan struct {
 	query        *SelectPlan // nil for DEFAULT VALUES
 	overriding   bool
 	has_conflict bool
-	any_target   bool   // ON CONFLICT without columns
+	any_target   bool // ON CONFLICT without columns
 	target       *Index // nil for the primary key
 	is_update    bool
 	set          []SetColumn
@@ -107,6 +107,11 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 	if q.query == nil {
 		p.columns = nil
 	} else {
+		if len(q.query.cores) == 1 && len(q.query.cores[0].values) > 0 {
+			for _, c := range p.columns {
+				b.any_columns = append(b.any_columns, t.columns[c].kind == .any)
+			}
+		}
 		p.query = try b.select(q.query, nil)
 		n := len(p.query.columns)
 		if n != len(p.columns) {
@@ -295,8 +300,8 @@ fn (r *Run) store_row(t *Table, row []types.Value) error {
 }
 
 type RowChange struct {
-	old    []types.Value
-	row    []types.Value
+	old []types.Value
+	row []types.Value
 }
 
 // Replaces rows. All old entries go before new ones are added, so that
@@ -377,9 +382,9 @@ type KeyCheck struct {
 
 // What happens to the children of a parent whose key went away or changed.
 type KeyAction struct {
-	fk       *ForeignKey
-	old      []types.Value
-	fresh    []types.Value // nil when the parent was deleted
+	fk    *ForeignKey
+	old   []types.Value
+	fresh []types.Value // nil when the parent was deleted
 }
 
 fn pick(row []types.Value, columns []i64) []types.Value {

@@ -1,4 +1,5 @@
 import (
+	"atomic"
 	"sync"
 )
 
@@ -6,114 +7,169 @@ import (
 // cache has dropped, and nothing needs to be pinned.
 //
 // The cache is also the index of the log: a slot lists the frames that hold a
-// version of its page. One lock per shard covers both.
+// version of its page.
+//
+// Readers take no locks. What they follow changes in one atomic step at a time:
+// a slot is put in front of its bucket, a version in front of the older ones,
+// and the data of a page comes and goes. Changing something takes the lock of
+// its shard.
+type Cache struct {
+	buckets []atomic.Pointer<Slot> // at least one for each shard
+	shards  []*Shard
+}
+
 const shard_count i64 = 64
-const shard_mask u32 = 63
 
 type Cached struct {
-	data []u8 // nil when dropped
-	used bool
 	no   u32
+	data atomic.Pointer<[]u8> // nil when dropped
+	used atomic.Bool
 }
 
 type Version struct {
 	frame u32
 	page  *Cached
+	older *Version
 }
 
 type Slot struct {
-	versions []Version // oldest first
-	main     *Cached   // what the database file holds, or nil
+	no     u32
+	next   atomic.Pointer<Slot> // in the same bucket
+	newest atomic.Pointer<Version>
+	main   atomic.Pointer<Cached> // what the database file holds, or nil
 }
 
+// Shard guards the changes to a part of the buckets, and limits their pages.
 type Shard struct {
 	mu    sync.Mutex
-	slots map[u32]*Slot
+	cache *Cache
 	ring  []*Cached
 	hand  i64
 	limit i64
 }
 
-fn new_shards(cache_bytes i64, page_size i64) []*Shard {
+fn new_cache(cache_bytes i64, page_size i64) *Cache {
 	limit := cache_bytes / page_size / shard_count
 	if limit < 4 {
 		limit = 4
 	}
-	shards := make([]*Shard, shard_count)
-	for i := range shard_count {
-		shards[i] = &Shard{slots: make(map[u32]*Slot), limit: limit}
+	count := shard_count
+	for count < limit * shard_count {
+		count *= 2
 	}
-	return shards
+	c := &Cache{buckets: make([]atomic.Pointer<Slot>, count), shards: make([]*Shard, shard_count)}
+	for i := range shard_count {
+		c.shards[i] = &Shard{cache: c, limit: limit}
+	}
+	return c
 }
 
-// Returns the newest frame that is at most mark, or 0 when the page is in the database file.
-fn (s *Slot) find(mark u32) (u32, *Cached) {
-	for i := len(s.versions) - 1; i >= 0; i-- {
-		if s.versions[i].frame <= mark {
-			return s.versions[i].frame, s.versions[i].page
+fn (c *Cache) shard(no u32) *Shard {
+	return c.shards[i64(no) & (shard_count - 1)]
+}
+
+fn (c *Cache) bucket(no u32) *atomic.Pointer<Slot> {
+	return &c.buckets[i64(no) & (len(c.buckets) - 1)]
+}
+
+// Returns the slot of a page, or nil.
+fn (c *Cache) slot(no u32) *Slot {
+	s := c.bucket(no).load()
+	for s != nil && s.no != no {
+		s = s.next.load()
+	}
+	return s
+}
+
+// Returns the newest frame that is at most mark, or 0 when the page is in the
+// database file, and the cached page, if there is one.
+fn (c *Cache) find(no u32, mark u32) (u32, *Cached) {
+	s := c.slot(no)
+	if s == nil {
+		return 0, nil
+	}
+	for v := s.newest.load(); v != nil; v = v.older {
+		if v.frame <= mark {
+			return v.frame, v.page
 		}
 	}
-	return 0, s.main
+	return 0, s.main.load()
 }
 
+// The methods of Shard need its lock.
+
 fn (s *Shard) slot(no u32) *Slot {
-	found := s.slots[no] or nil
+	found := s.cache.slot(no)
 	if found == nil {
-		found = &Slot{}
-		s.slots[no] = found
+		found = &Slot{no: no}
+		bucket := s.cache.bucket(no)
+		found.next.store(bucket.load())
+		bucket.store(found)
 	}
 	return found
 }
 
-// Puts c, whose data was just set, on the ring, and drops another page if there are too many.
-fn (s *Shard) admit(c *Cached) void {
+// Removes a slot that has nothing to say. A reader that is just passing through
+// it still finds the rest of the bucket.
+fn (s *Shard) remove(slot *Slot) void {
+	at := s.cache.bucket(slot.no)
+	for at.load() != slot {
+		at = &at.load().next
+	}
+	at.store(slot.next.load())
+}
+
+// Sets the data of c, and drops another page if there are too many.
+fn (s *Shard) admit(c *Cached, data []u8) void {
+	c.data.store(&data)
 	if len(s.ring) < s.limit {
 		s.ring = append(s.ring, c)
 		return
 	}
-	for {
-		victim := s.ring[s.hand]
-		if victim.used && victim.data != nil {
-			victim.used = false
-			s.hand = (s.hand + 1) % len(s.ring)
-			continue
+	// The first page that was not used since the hand last came by.
+	for range len(s.ring) {
+		if !s.ring[s.hand].used.load() {
+			break
 		}
-		s.ring[s.hand] = c
+		s.ring[s.hand].used.store(false)
 		s.hand = (s.hand + 1) % len(s.ring)
-		victim.data = nil
-		old := s.slots[victim.no] or nil
-		if old != nil && old.main == victim {
-			old.main = nil
-			if len(old.versions) == 0 {
-				delete(s.slots, victim.no)
-			}
+	}
+	victim := s.ring[s.hand]
+	s.ring[s.hand] = c
+	s.hand = (s.hand + 1) % len(s.ring)
+	victim.data.store(nil)
+	slot := s.cache.slot(victim.no)
+	if slot != nil && slot.main.load() == victim {
+		slot.main.store(nil)
+		if slot.newest.load() == nil {
+			s.remove(slot)
 		}
-		return
 	}
 }
 
 fn (s *Shard) add_version(no u32, frame u32, data []u8) void {
-	c := &Cached{no: no, data: data}
+	page := &Cached{no: no}
 	slot := s.slot(no)
-	slot.versions = append(slot.versions, Version{frame: frame, page: c})
+	slot.newest.store(&Version{frame: frame, page: page, older: slot.newest.load()})
 	if data != nil {
-		s.admit(c)
+		s.admit(page, data)
 	}
 }
 
 // Forgets all frames after every one of them was copied to the database file.
-fn (s *Shard) clear_versions() void {
-	empty := []u32{}
-	for no, slot := range s.slots {
-		slot.versions = nil
-		if slot.main != nil && slot.main.data == nil {
-			slot.main = nil
+fn (c *Cache) clear_versions() void {
+	for i, shard := range c.shards {
+		shard.mu.lock()
+		for b := i; b < len(c.buckets); b += shard_count {
+			for s := c.buckets[b].load(); s != nil; s = s.next.load() {
+				s.newest.store(nil)
+				main := s.main.load()
+				if main == nil || main.data.load() == nil {
+					s.main.store(nil)
+					shard.remove(s)
+				}
+			}
 		}
-		if slot.main == nil {
-			empty = append(empty, no)
-		}
-	}
-	for _, no := range empty {
-		delete(s.slots, no)
+		shard.mu.unlock()
 	}
 }

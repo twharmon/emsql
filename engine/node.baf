@@ -14,7 +14,7 @@ pub type Node struct {
 
 type Op enum {
 	constant(types.Value)
-	slot(i64)        // a register of the current frame
+	slot(i64) // a register of the current frame
 	outer(*OuterSlot)
 	param(i64)
 	negate(*Node)
@@ -22,7 +22,7 @@ type Op enum {
 	all_of(*Pair)
 	any_of(*Pair)
 	compare(*Compute)
-	same(*Compute)   // IS [NOT] DISTINCT FROM
+	same(*Compute) // IS [NOT] DISTINCT FROM
 	arith(*Compute)
 	concat(*Pair)
 	null_test(*NullTest)
@@ -99,18 +99,18 @@ type Call struct {
 
 // Run is one execution of a statement.
 pub type Run struct {
-	db      *Database
-	tx      *storage.Tx
-	schema  *Schema
-	params  []types.Value
-	now     i64
+	db     *Database
+	tx     *storage.Tx
+	schema *Schema
+	params []types.Value
+	now    i64
 	// Results of subqueries that do not depend on the row.
-	cache   []*SubResult
+	cache  []*SubResult
 
 	// Work of foreign keys that is left for the end of the statement.
-	checks  []KeyCheck
-	checked map[str]bool
-	actions []KeyAction
+	checks       []KeyCheck
+	checked      map[str]bool
+	actions      []KeyAction
 	// The next number of the identity column of the table that an INSERT fills.
 	sequence     i64
 	has_sequence bool
@@ -150,9 +150,12 @@ fn walk(n *Node, f fn(*Node) void) void {
 	f(n)
 	switch n.op {
 	case .constant, .slot, .outer, .param, .exists, .scalar:
-	case .negate(x): walk(x, f)
-	case .invert(x): walk(x, f)
-	case .cast(x): walk(x, f)
+	case .negate(x):
+		walk(x, f)
+	case .invert(x):
+		walk(x, f)
+	case .cast(x):
+		walk(x, f)
 	case .all_of(p):
 		walk(p.left, f)
 		walk(p.right, f)
@@ -171,13 +174,15 @@ fn walk(n *Node, f fn(*Node) void) void {
 	case .arith(c):
 		walk(c.left, f)
 		walk(c.right, f)
-	case .null_test(t): walk(t.value, f)
+	case .null_test(t):
+		walk(t.value, f)
 	case .in_list(l):
 		walk(l.value, f)
 		for _, item := range l.items {
 			walk(item, f)
 		}
-	case .in_query(q): walk(q.value, f)
+	case .in_query(q):
+		walk(q.value, f)
 	case .like(l):
 		walk(l.value, f)
 		walk(l.pattern, f)
@@ -201,7 +206,8 @@ fn is_constant(n *Node) bool {
 	result := true
 	walk(n, x => {
 		switch x.op {
-		case .slot, .outer, .param, .in_query, .exists, .scalar: result = false
+		case .slot, .outer, .param, .in_query, .exists, .scalar:
+			result = false
 		case .call(c):
 			if c.func == .now {
 				result = false
@@ -214,9 +220,12 @@ fn is_constant(n *Node) bool {
 
 fn eval(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {
-	case .slot(i): return f.regs[i], nil
-	case .constant(v): return v, nil
-	case .param(i): return f.run.params[i], nil
+	case .slot(i):
+		return f.regs[i], nil
+	case .constant(v):
+		return v, nil
+	case .param(i):
+		return f.run.params[i], nil
 	case .outer(o):
 		at := f
 		for range o.depth {
@@ -248,7 +257,8 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 			default:
 			}
 			return .null, nil
-		default: return .null, need_boolean(a)
+		default:
+			return .null, need_boolean(a)
 		}
 	case .any_of(p):
 		a := try eval(p.left, f)
@@ -271,21 +281,28 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 			default:
 			}
 			return .null, nil
-		default: return .null, need_boolean(a)
+		default:
+			return .null, need_boolean(a)
 		}
 	case .invert(x):
 		v := try eval(x, f)
 		switch v {
-		case .boolean(b): return .boolean(!b), nil
-		default: return .null, need_boolean(v)
+		case .boolean(b):
+			return .boolean(!b), nil
+		default:
+			return .null, need_boolean(v)
 		}
 	case .negate(x):
 		v := try eval(x, f)
 		switch v {
-		case .null: return v, nil
-		case .integer(i): return subtract(0, i)
-		case .real(r): return .real(-r), nil
-		default: return .null, mismatch("cannot negate " + v.type_of().sql())
+		case .null:
+			return v, nil
+		case .integer(i):
+			return subtract(0, i)
+		case .real(r):
+			return .real(-r), nil
+		default:
+			return .null, mismatch("cannot negate " + v.type_of().sql())
 		}
 	case .same(c):
 		a := try eval(c.left, f)
@@ -329,9 +346,12 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 			return .null, nil
 		}
 		return .boolean(l.is_negated), nil
-	case .in_query(q): return eval_in_query(q, f)
-	case .exists(q): return eval_exists(q, f)
-	case .scalar(q): return eval_scalar(q, f)
+	case .in_query(q):
+		return eval_in_query(q, f)
+	case .exists(q):
+		return eval_exists(q, f)
+	case .scalar(q):
+		return eval_scalar(q, f)
 	case .like(l):
 		v := try eval(l.value, f)
 		p := try eval(l.pattern, f)
@@ -370,8 +390,10 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 			return .null, nil
 		}
 		return eval(c.otherwise, f)
-	case .cast(x): return cast_value(try eval(x, f), n.kind)
-	case .call(c): return eval_call(c, f)
+	case .cast(x):
+		return cast_value(try eval(x, f), n.kind)
+	case .call(c):
+		return eval_call(c, f)
 	}
 }
 
@@ -379,16 +401,21 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 fn is_true(n *Node, f *Frame) (bool, error) {
 	v := try eval(n, f)
 	switch v {
-	case .boolean(b): return b, nil
-	case .null: return false, nil
-	default: return false, need_boolean(v)
+	case .boolean(b):
+		return b, nil
+	case .null:
+		return false, nil
+	default:
+		return false, need_boolean(v)
 	}
 }
 
 fn need_boolean(v types.Value) error {
 	switch v {
-	case .boolean, .null: return nil
-	default: return mismatch("a condition must be BOOLEAN, not " + v.type_of().sql())
+	case .boolean, .null:
+		return nil
+	default:
+		return mismatch("a condition must be BOOLEAN, not " + v.type_of().sql())
 	}
 }
 
@@ -430,13 +457,20 @@ fn compare_values(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, e
 
 fn decide(op sql.BinaryOp, c i64) bool {
 	switch op {
-	case .eq: return c == 0
-	case .ne: return c != 0
-	case .lt: return c < 0
-	case .le: return c <= 0
-	case .gt: return c > 0
-	case .ge: return c >= 0
-	default: return false
+	case .eq:
+		return c == 0
+	case .ne:
+		return c != 0
+	case .lt:
+		return c < 0
+	case .le:
+		return c <= 0
+	case .gt:
+		return c > 0
+	case .ge:
+		return c >= 0
+	default:
+		return false
 	}
 }
 
@@ -487,9 +521,12 @@ fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error
 		switch b {
 		case .integer(y):
 			switch op {
-			case .add: return add(x, y)
-			case .sub: return subtract(x, y)
-			case .mul: return multiply(x, y)
+			case .add:
+				return add(x, y)
+			case .sub:
+				return subtract(x, y)
+			case .mul:
+				return multiply(x, y)
 			case .div:
 				if y == 0 {
 					return .null, division_by_zero()
@@ -507,7 +544,8 @@ fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error
 				}
 				return .integer(x % y), nil
 			}
-		case .real(y): return real_arithmetic(op, f64(x), y)
+		case .real(y):
+			return real_arithmetic(op, f64(x), y)
 		case .timestamp(y):
 			if op == .add {
 				return as_timestamp(try add(x, y)), nil
@@ -516,8 +554,10 @@ fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error
 		}
 	case .real(x):
 		switch b {
-		case .integer(y): return real_arithmetic(op, x, f64(y))
-		case .real(y): return real_arithmetic(op, x, y)
+		case .integer(y):
+			return real_arithmetic(op, x, f64(y))
+		case .real(y):
+			return real_arithmetic(op, x, y)
 		default:
 		}
 	case .timestamp(x):
@@ -546,23 +586,29 @@ fn bad_operands(op sql.BinaryOp, a types.Type, b types.Type) error {
 
 fn as_timestamp(v types.Value) types.Value {
 	switch v {
-	case .integer(n): return .timestamp(n)
-	default: return v
+	case .integer(n):
+		return .timestamp(n)
+	default:
+		return v
 	}
 }
 
 fn real_arithmetic(op sql.BinaryOp, x f64, y f64) (types.Value, error) {
 	r := 0.0
 	switch op {
-	case .add: r = x + y
-	case .sub: r = x - y
-	case .mul: r = x * y
+	case .add:
+		r = x + y
+	case .sub:
+		r = x - y
+	case .mul:
+		r = x * y
 	case .div:
 		if y == 0.0 {
 			return .null, division_by_zero()
 		}
 		r = x / y
-	default: return .null, bad_operands(op, .real, .real)
+	default:
+		return .null, bad_operands(op, .real, .real)
 	}
 	return finite(r)
 }
@@ -577,8 +623,10 @@ fn finite(r f64) (types.Value, error) {
 
 fn text_of(v types.Value, what str) (str, error) {
 	switch v {
-	case .text(s): return s, nil
-	default: return "", mismatch(what + " needs TEXT, not " + v.type_of().sql())
+	case .text(s):
+		return s, nil
+	default:
+		return "", mismatch(what + " needs TEXT, not " + v.type_of().sql())
 	}
 }
 

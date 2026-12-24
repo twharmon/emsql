@@ -1,4 +1,5 @@
 import (
+	"atomic"
 	"emsql/dberr"
 	"emsql/sql"
 	"emsql/storage"
@@ -10,8 +11,8 @@ import (
 // Database is an open database file with the caches that its tasks share.
 pub type Database struct {
 	pager    *storage.Pager
-	mu       sync.Mutex
-	schema   *Schema
+	schema   atomic.Pointer<Schema>
+	mu       sync.Mutex // guards prepared
 	prepared map[str]*Prepared
 }
 
@@ -20,13 +21,13 @@ const max_prepared i64 = 500
 // Prepared is a statement with its plan. It is immutable, and valid for one
 // version of the schema.
 pub type Prepared struct {
-	parsed        *sql.Parsed
-	version       u32
-	pub columns   []OutputColumn
-	pub is_write  bool
+	parsed           *sql.Parsed
+	version          u32
+	pub columns      []OutputColumn
+	pub is_write     bool
 	pub returns_rows bool
-	plan          Plan
-	caches        i64
+	plan             Plan
+	caches           i64
 }
 
 // Returns the names of the parameters in order, or nil if they are numbered.
@@ -72,9 +73,7 @@ pub fn (db *Database) stats() storage.Stats {
 }
 
 fn (db *Database) schema_for(tx *storage.Tx) (*Schema, error) {
-	db.mu.lock()
-	known := db.schema
-	db.mu.unlock()
+	known := db.schema.load()
 	if known != nil && known.version == tx.meta.schema_version {
 		return known, nil
 	}
@@ -86,8 +85,9 @@ fn (db *Database) schema_for(tx *storage.Tx) (*Schema, error) {
 fn (db *Database) publish(s *Schema) void {
 	db.mu.lock()
 	defer db.mu.unlock()
-	if db.schema == nil || db.schema.version < s.version {
-		db.schema = s
+	known := db.schema.load()
+	if known == nil || known.version < s.version {
+		db.schema.store(s)
 		db.prepared = make(map[str]*Prepared)
 	}
 }
@@ -219,7 +219,8 @@ fn (p *Prepared) bind(b *Binder, statement sql.Statement) error {
 		try q.bind(b, inner.statement)
 		lines := []str{}
 		switch q.plan {
-		case .select(s): lines = explain_select(s, "", lines)
+		case .select(s):
+			lines = explain_select(s, "", lines)
 		case .insert(i):
 			lines = append(lines, "INSERT INTO " + i.table.name)
 			if i.query != nil {
@@ -339,21 +340,30 @@ fn (x *Txn) change(p *Prepared, run *Run, out *Rows) error {
 	default:
 	}
 	switch p.parsed.statement {
-	case .create_table(def): return x.create_table(def)
-	case .create_index(def): return x.create_index(def)
-	case .drop_table(d): return x.drop_table(d)
-	case .drop_index(d): return x.drop_index(d)
-	case .alter_table(a): return x.alter_table(a)
-	case .vacuum: return x.vacuum()
+	case .create_table(def):
+		return x.create_table(def)
+	case .create_index(def):
+		return x.create_index(def)
+	case .drop_table(d):
+		return x.drop_table(d)
+	case .drop_index(d):
+		return x.drop_index(d)
+	case .alter_table(a):
+		return x.alter_table(a)
+	case .vacuum:
+		return x.vacuum()
 	case .defer_constraints(is_deferred):
 		x.is_deferred = is_deferred
 		if !is_deferred {
 			return x.check_deferred()
 		}
 		return nil
-	case .begin, .commit, .rollback: return dberr.new(.misuse, "transactions are started and ended by db.read and db.write, not by SQL")
-	case .checkpoint: return dberr.new(.misuse, "CHECKPOINT cannot run inside a transaction")
-	default: return dberr.new(.internal, "the statement has no plan")
+	case .begin, .commit, .rollback:
+		return dberr.new(.misuse, "transactions are started and ended by db.read and db.write, not by SQL")
+	case .checkpoint:
+		return dberr.new(.misuse, "CHECKPOINT cannot run inside a transaction")
+	default:
+		return dberr.new(.internal, "the statement has no plan")
 	}
 }
 

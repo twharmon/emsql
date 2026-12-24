@@ -8,37 +8,65 @@ pub type Error = dberr.Error
 pub type Code = dberr.Code
 
 // Matches any violated constraint, whichever kind. Use these with `errors.is`.
-pub fn err_constraint() error { return dberr.err_constraint() }
+pub fn err_constraint() error {
+	return dberr.err_constraint()
+}
 
-pub fn err_not_null() error { return dberr.err_not_null() }
+pub fn err_not_null() error {
+	return dberr.err_not_null()
+}
 
-pub fn err_unique() error { return dberr.err_unique() }
+pub fn err_unique() error {
+	return dberr.err_unique()
+}
 
-pub fn err_check() error { return dberr.err_check() }
+pub fn err_check() error {
+	return dberr.err_check()
+}
 
-pub fn err_foreign_key() error { return dberr.err_foreign_key() }
+pub fn err_foreign_key() error {
+	return dberr.err_foreign_key()
+}
 
-pub fn err_type_mismatch() error { return dberr.err_type_mismatch() }
+pub fn err_type_mismatch() error {
+	return dberr.err_type_mismatch()
+}
 
 // Matches integer overflow, division by zero and numbers that do not fit.
-pub fn err_out_of_range() error { return dberr.err_out_of_range() }
+pub fn err_out_of_range() error {
+	return dberr.err_out_of_range()
+}
 
 // Matches damaged files, such as a page with a wrong checksum.
-pub fn err_corrupt() error { return dberr.err_corrupt() }
+pub fn err_corrupt() error {
+	return dberr.err_corrupt()
+}
 
 // Matches a write transaction that waited too long for its turn, and a read
 // transaction that was ended because it kept the log from shrinking.
-pub fn err_timeout() error { return dberr.err_timeout() }
+pub fn err_timeout() error {
+	return dberr.err_timeout()
+}
 
 // Matches a database that another process has open.
-pub fn err_locked() error { return dberr.err_locked() }
+pub fn err_locked() error {
+	return dberr.err_locked()
+}
 
-pub fn err_read_only() error { return dberr.err_read_only() }
+pub fn err_read_only() error {
+	return dberr.err_read_only()
+}
 
 // Matches `query_one` without a row.
-pub fn err_no_rows() error { return dberr.err_no_rows() }
+pub fn err_no_rows() error {
+	return dberr.err_no_rows()
+}
 
-pub fn err_syntax() error { return dberr.err_syntax() }
+pub fn err_syntax() error {
+	return dberr.err_syntax()
+}
 
 // Matches statements that do not fit the tables, such as an unknown column.
-pub fn err_schema() error { return dberr.err_schema() }
+pub fn err_schema() error {
+	return dberr.err_schema()
+}

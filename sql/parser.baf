@@ -12,12 +12,12 @@ const reserved str = " ALL AND AS ASC BETWEEN BY CASE CAST CHECK CONSTRAINT CREA
 const max_nesting i64 = 200
 
 type Parser struct {
-	source   str
-	tokens   []Token
-	at       i64
-	depth    i64
-	params   i64
-	names    []str
+	source str
+	tokens []Token
+	at     i64
+	depth  i64
+	params i64
+	names  []str
 }
 
 fn new_parser(source str) (*Parser, error) {
@@ -56,7 +56,6 @@ fn parse_statements(p *Parser) ([]*Parsed, error) {
 			return nil, p.unexpected("a semicolon")
 		}
 	}
-	return out, nil
 }
 
 // Parses an expression, as the catalog stores it.
@@ -191,11 +190,16 @@ fn (p *Parser) statement() (Statement, error) {
 		return .vacuum, p.unexpected("a statement")
 	}
 	switch t.text {
-	case "SELECT", "VALUES", "WITH": return .select(try p.select()), nil
-	case "INSERT": return .insert(try p.insert()), nil
-	case "UPDATE": return .update(try p.update()), nil
-	case "DELETE": return .delete(try p.delete()), nil
-	case "CREATE": return p.create()
+	case "SELECT", "VALUES", "WITH":
+		return .select(try p.select()), nil
+	case "INSERT":
+		return .insert(try p.insert()), nil
+	case "UPDATE":
+		return .update(try p.update()), nil
+	case "DELETE":
+		return .delete(try p.delete()), nil
+	case "CREATE":
+		return p.create()
 	case "DROP":
 		p.at++
 		is_table := p.word("TABLE")
@@ -209,14 +213,16 @@ fn (p *Parser) statement() (Statement, error) {
 			return .drop_table(d), nil
 		}
 		return .drop_index(d), nil
-	case "ALTER": return .alter_table(try p.alter()), nil
+	case "ALTER":
+		return .alter_table(try p.alter()), nil
 	case "EXPLAIN":
 		p.at++
 		_ = p.word("QUERY", "PLAN")
 		inner := try p.statement()
 		switch inner {
 		case .select, .insert, .update, .delete:
-		default: return .vacuum, dberr.new(.unsupported, "EXPLAIN works with SELECT, INSERT, UPDATE and DELETE")
+		default:
+			return .vacuum, dberr.new(.unsupported, "EXPLAIN works with SELECT, INSERT, UPDATE and DELETE")
 		}
 		return .explain(&Parsed{statement: inner, param_count: p.params, param_names: p.names}), nil
 	case "VACUUM":
@@ -253,8 +259,10 @@ fn (p *Parser) statement() (Statement, error) {
 		}
 		try p.want("IMMEDIATE")
 		return .defer_constraints(false), nil
-	case "PRAGMA": return .vacuum, dberr.new(.unsupported, "there are no PRAGMAs; WAL, foreign keys and checksums are always on, and the rest is in the open options")
-	default: return .vacuum, p.unexpected("a statement")
+	case "PRAGMA":
+		return .vacuum, dberr.new(.unsupported, "there are no PRAGMAs; WAL, foreign keys and checksums are always on, and the rest is in the open options")
+	default:
+		return .vacuum, p.unexpected("a statement")
 	}
 }
 
@@ -436,7 +444,6 @@ fn (p *Parser) items() ([]Item, error) {
 			return out, nil
 		}
 	}
-	return out, nil
 }
 
 fn (p *Parser) sources() ([]Source, error) {
@@ -445,8 +452,7 @@ fn (p *Parser) sources() ([]Source, error) {
 		join := Join.inner
 		if p.symbol(",") || p.word("CROSS", "JOIN") {
 			join = .cross
-		} else if p.word("JOIN") || p.word("INNER", "JOIN") {
-		} else if p.word("LEFT", "JOIN") || p.word("LEFT", "OUTER", "JOIN") {
+		} else if p.word("JOIN") || p.word("INNER", "JOIN") {} else if p.word("LEFT", "JOIN") || p.word("LEFT", "OUTER", "JOIN") {
 			join = .left
 		} else if p.is_word("RIGHT") || p.is_word("FULL") || p.is_word("NATURAL") {
 			return nil, unsupported(p.peek().text + " JOIN")
@@ -465,7 +471,6 @@ fn (p *Parser) sources() ([]Source, error) {
 		}
 		out = append(out, s)
 	}
-	return out, nil
 }
 
 fn (p *Parser) source_item() (Source, error) {
@@ -559,12 +564,18 @@ fn (p *Parser) comparison() (Expr, error) {
 			op := BinaryOp.eq
 			switch t.text {
 			case "=", "==":
-			case "<>", "!=": op = .ne
-			case "<": op = .lt
-			case "<=": op = .le
-			case ">": op = .gt
-			case ">=": op = .ge
-			default: return left, nil
+			case "<>", "!=":
+				op = .ne
+			case "<":
+				op = .lt
+			case "<=":
+				op = .le
+			case ">":
+				op = .gt
+			case ">=":
+				op = .ge
+			default:
+				return left, nil
 			}
 			p.at++
 			left = binary(op, left, try p.sum())
@@ -618,7 +629,6 @@ fn (p *Parser) comparison() (Expr, error) {
 			return left, nil
 		}
 	}
-	return left, nil
 }
 
 fn (p *Parser) in_tail(left Expr, is_negated bool) (Expr, error) {
@@ -655,7 +665,6 @@ fn (p *Parser) sum() (Expr, error) {
 			return left, nil
 		}
 	}
-	return left, nil
 }
 
 fn (p *Parser) product() (Expr, error) {
@@ -674,7 +683,6 @@ fn (p *Parser) product() (Expr, error) {
 			return left, nil
 		}
 	}
-	return left, nil
 }
 
 fn (p *Parser) joined() (Expr, error) {
@@ -738,7 +746,9 @@ fn (p *Parser) primary() (Expr, error) {
 		p.at++
 		return .literal(.blob([]u8(t.text))), nil
 	case .param:
-		n := strconv.parse_i64(t.text, 10) catch { return .literal(.null), p.fail("a parameter number is too large") }
+		n := strconv.parse_i64(t.text, 10) catch {
+			return .literal(.null), p.fail("a parameter number is too large")
+		}
 		if n < 1 || n > 32766 {
 			return .literal(.null), p.fail("parameters are numbered from $1 to $32766")
 		}
@@ -889,19 +899,31 @@ fn (p *Parser) type_name() (types.Type, error) {
 	kind := types.Type.any
 	hint := ""
 	switch t.text {
-	case "INTEGER", "INT", "BIGINT": kind = .integer
-	case "REAL": kind = .real
-	case "TEXT": kind = .text
-	case "BLOB": kind = .blob
-	case "BOOLEAN", "BOOL": kind = .boolean
-	case "TIMESTAMP": kind = .timestamp
+	case "INTEGER", "INT", "BIGINT":
+		kind = .integer
+	case "REAL":
+		kind = .real
+	case "TEXT":
+		kind = .text
+	case "BLOB":
+		kind = .blob
+	case "BOOLEAN", "BOOL":
+		kind = .boolean
+	case "TIMESTAMP":
+		kind = .timestamp
 	case "ANY":
-	case "VARCHAR", "CHAR", "CHARACTER", "STRING", "CLOB", "UUID": hint = "TEXT"
-	case "DOUBLE", "FLOAT", "NUMERIC", "DECIMAL": hint = "REAL"
-	case "SMALLINT", "TINYINT", "SERIAL": hint = "INTEGER"
-	case "DATETIME", "DATE", "TIMESTAMPTZ": hint = "TIMESTAMP"
-	case "BYTEA": hint = "BLOB"
-	default: hint = "INTEGER, REAL, TEXT, BLOB, BOOLEAN, TIMESTAMP or ANY"
+	case "VARCHAR", "CHAR", "CHARACTER", "STRING", "CLOB", "UUID":
+		hint = "TEXT"
+	case "DOUBLE", "FLOAT", "NUMERIC", "DECIMAL":
+		hint = "REAL"
+	case "SMALLINT", "TINYINT", "SERIAL":
+		hint = "INTEGER"
+	case "DATETIME", "DATE", "TIMESTAMPTZ":
+		hint = "TIMESTAMP"
+	case "BYTEA":
+		hint = "BLOB"
+	default:
+		hint = "INTEGER, REAL, TEXT, BLOB, BOOLEAN, TIMESTAMP or ANY"
 	}
 	if hint != "" {
 		return .any, p.fail("there is no type " + t.raw + "; use " + hint)
@@ -922,7 +944,6 @@ fn (p *Parser) assignments() ([]Assignment, error) {
 			return out, nil
 		}
 	}
-	return out, nil
 }
 
 fn (p *Parser) returning() ([]Item, error) {
@@ -1148,8 +1169,7 @@ fn (p *Parser) column_def(t *CreateTable) error {
 		}
 		if p.word("NOT", "NULL") {
 			c.not_null = true
-		} else if p.word("NULL") {
-		} else if p.word("DEFAULT") {
+		} else if p.word("NULL") {} else if p.word("DEFAULT") {
 			c.default_to = try p.default_value()
 		} else if p.word("PRIMARY", "KEY") {
 			try p.set_primary_key(t, []str{c.name})
@@ -1261,7 +1281,9 @@ fn (p *Parser) alter() (*AlterTable, error) {
 		if p.peek().kind != .number {
 			return nil, p.unexpected("a number")
 		}
-		a.number = strconv.atoi(sign + p.peek().text) catch { return nil, p.unexpected("an integer") }
+		a.number = strconv.atoi(sign + p.peek().text) catch {
+			return nil, p.unexpected("an integer")
+		}
 		p.at++
 		return a, nil
 	}
@@ -1271,7 +1293,9 @@ fn (p *Parser) alter() (*AlterTable, error) {
 // Reports whether text ends with a semicolon that ends a statement, and not
 // inside a string or comment.
 pub fn is_complete(text str) bool {
-	tokens := tokenize(text, false) catch err { return !strings.contains(err.error(), "is not closed") }
+	tokens := tokenize(text, false) catch err {
+		return !strings.contains(err.error(), "is not closed")
+	}
 	n := len(tokens)
 	return n > 1 && tokens[n - 2].kind == .symbol && tokens[n - 2].text == ";"
 }

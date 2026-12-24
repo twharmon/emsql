@@ -50,10 +50,13 @@ fn test_create_table_round_trips(t *testing.T) void {
 			return
 		}
 		switch again.statement {
-		case .create_table(c2): t.equal(print_create_table(c2), text, "round trip")
-		default: t.error("not a table")
+		case .create_table(c2):
+			t.equal(print_create_table(c2), text, "round trip")
+		default:
+			t.error("not a table")
 		}
-	default: t.error("not a table")
+	default:
+		t.error("not a table")
 	}
 }
 

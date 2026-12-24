@@ -46,7 +46,9 @@ pub fn (e *Error) unwrap() error {
 
 // Makes `errors.is(err, err_unique())` and its siblings work.
 pub fn (e *Error) is(target error) bool {
-	s := unbox<*Sentinel>(target) or { return false }
+	s := unbox<*Sentinel>(target) or {
+		return false
+	}
 	return e.code == s.code || s.code == .constraint && is_constraint(e.code)
 }
 
@@ -80,33 +82,61 @@ var syntax_sentinel = Sentinel{code: .syntax, text: "syntax error"}
 var schema_sentinel = Sentinel{code: .schema, text: "schema error"}
 
 // Matches every violated constraint: NOT NULL, UNIQUE, CHECK and FOREIGN KEY.
-pub fn err_constraint() error { return &constraint_sentinel }
+pub fn err_constraint() error {
+	return &constraint_sentinel
+}
 
-pub fn err_not_null() error { return &not_null_sentinel }
+pub fn err_not_null() error {
+	return &not_null_sentinel
+}
 
-pub fn err_unique() error { return &unique_sentinel }
+pub fn err_unique() error {
+	return &unique_sentinel
+}
 
-pub fn err_check() error { return &check_sentinel }
+pub fn err_check() error {
+	return &check_sentinel
+}
 
-pub fn err_foreign_key() error { return &foreign_key_sentinel }
+pub fn err_foreign_key() error {
+	return &foreign_key_sentinel
+}
 
-pub fn err_type_mismatch() error { return &type_sentinel }
+pub fn err_type_mismatch() error {
+	return &type_sentinel
+}
 
-pub fn err_out_of_range() error { return &range_sentinel }
+pub fn err_out_of_range() error {
+	return &range_sentinel
+}
 
-pub fn err_corrupt() error { return &corrupt_sentinel }
+pub fn err_corrupt() error {
+	return &corrupt_sentinel
+}
 
-pub fn err_timeout() error { return &timeout_sentinel }
+pub fn err_timeout() error {
+	return &timeout_sentinel
+}
 
-pub fn err_locked() error { return &locked_sentinel }
+pub fn err_locked() error {
+	return &locked_sentinel
+}
 
-pub fn err_read_only() error { return &read_only_sentinel }
+pub fn err_read_only() error {
+	return &read_only_sentinel
+}
 
-pub fn err_no_rows() error { return &no_rows_sentinel }
+pub fn err_no_rows() error {
+	return &no_rows_sentinel
+}
 
-pub fn err_syntax() error { return &syntax_sentinel }
+pub fn err_syntax() error {
+	return &syntax_sentinel
+}
 
-pub fn err_schema() error { return &schema_sentinel }
+pub fn err_schema() error {
+	return &schema_sentinel
+}
 
 pub fn new(code Code, message str) error {
 	return &Error{code: code, message: message}

@@ -228,16 +228,20 @@ fn (x *Txn) drop_table(d *sql.Drop) error {
 fn copy_table_def(t *Table) (*sql.CreateTable, error) {
 	parsed := try sql.parse(sql.print_create_table(t.def))
 	switch parsed.statement {
-	case .create_table(def): return def, nil
-	default: return nil, damaged_catalog()
+	case .create_table(def):
+		return def, nil
+	default:
+		return nil, damaged_catalog()
 	}
 }
 
 fn copy_index_def(i *Index) (*sql.CreateIndex, error) {
 	parsed := try sql.parse(sql.print_create_index(i.def))
 	switch parsed.statement {
-	case .create_index(def): return def, nil
-	default: return nil, damaged_catalog()
+	case .create_index(def):
+		return def, nil
+	default:
+		return nil, damaged_catalog()
 	}
 }
 
@@ -253,7 +257,8 @@ fn uses_column(e sql.Expr, name str) bool {
 	found := false
 	sql.walk(e, x => {
 		switch x {
-		case .column(c): found = found || strings.equal_fold(c.name, name)
+		case .column(c):
+			found = found || strings.equal_fold(c.name, name)
 		default:
 		}
 	})
@@ -272,7 +277,8 @@ fn rename_in(list []str, old str, name str) void {
 fn rename_columns(e sql.Expr, change fn(*sql.Column) void) void {
 	sql.walk(e, x => {
 		switch x {
-		case .column(c): change(c)
+		case .column(c):
+			change(c)
 		default:
 		}
 	})
@@ -285,10 +291,14 @@ fn (x *Txn) alter_table(a *sql.AlterTable) error {
 	}
 	def := try copy_table_def(t)
 	switch a.kind {
-	case .rename_table: return x.rename_table(t, def, a.new_name)
-	case .rename_column: return x.rename_column(t, def, a.column, a.new_name)
-	case .drop_column: return x.drop_column(t, def, a.column)
-	case .add_column: return x.add_column(t, def, a.addition)
+	case .rename_table:
+		return x.rename_table(t, def, a.new_name)
+	case .rename_column:
+		return x.rename_column(t, def, a.column, a.new_name)
+	case .drop_column:
+		return x.drop_column(t, def, a.column)
+	case .add_column:
+		return x.add_column(t, def, a.addition)
 	case .restart_identity:
 		at := try t.need_column(a.column)
 		if at != t.identity {
@@ -592,7 +602,9 @@ fn (x *Txn) integrity_check() ([]str, error) {
 		return report.problems, nil
 	}
 	for _, t := range x.schema.tables {
-		x.check_table(t, report) catch err { report.add("table " + t.name + ": " + err.error()) }
+		x.check_table(t, report) catch err {
+			report.add("table " + t.name + ": " + err.error())
+		}
 	}
 	return report.problems, nil
 }
@@ -614,7 +626,9 @@ fn (x *Txn) check_table(t *Table, report *storage.Report) error {
 				report.add("column " + t.name + "." + t.columns[i].name + " holds " + v.type_of().sql())
 			}
 		}
-		run.check_row(t, row) catch err { report.add(err.error()) }
+		run.check_row(t, row) catch err {
+			report.add(err.error())
+		}
 		for i, index := range t.indexes {
 			if !(try index.covers_row(run, row)) {
 				continue
@@ -627,7 +641,9 @@ fn (x *Txn) check_table(t *Table, report *storage.Report) error {
 		}
 		for _, fk := range t.foreign_keys {
 			if !has_null(row, fk.columns) {
-				run.verify_key(KeyCheck{fk: fk, values: pick(row, fk.columns)}) catch err { report.add(err.error()) }
+				run.verify_key(KeyCheck{fk: fk, values: pick(row, fk.columns)}) catch err {
+					report.add(err.error())
+				}
 			}
 		}
 		try c.next()

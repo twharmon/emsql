@@ -1,0 +1,523 @@
+import (
+	"emsql/storage/simfs"
+	"errors"
+	"os"
+	"strconv"
+	"atomic"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+type User struct {
+	pub id i64
+	@col("email")
+	pub address    str
+	pub is_admin   bool
+	pub score      *f64
+	pub created_at time.Time
+	@col("-")
+	pub note str
+}
+
+const users_table = "CREATE TABLE users (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, is_admin BOOLEAN NOT NULL DEFAULT FALSE, score REAL, created_at TIMESTAMP NOT NULL DEFAULT now())"
+
+fn memory(t *testing.T, script str) *DB {
+	db := open(":memory:") catch err {
+		t.error(err.error())
+		panic("no database")
+	}
+	db.write(tx => tx.exec_script(script)) catch err {
+		t.error(err.error())
+	}
+	return db
+}
+
+fn same<T comparable>(t *testing.T, got T, want T) void {
+	t.equal(got, want, "result")
+}
+
+// Reports err unless it is nil.
+fn ok(t *testing.T, err error) void {
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn fails(t *testing.T, err error, want error, text str) void {
+	if err == nil {
+		t.error("expected an error: " + text)
+		return
+	}
+	t.assert(errors.is(err, want), "wrong kind of error: " + err.error())
+	t.assert(strings.contains(err.error(), text), err.error() + " does not contain " + text)
+}
+
+fn test_the_example_of_the_specification(t *testing.T) void {
+	path := t.temp_dir() + "/app.emsql"
+	run := () error => {
+		db := try open(path)
+		try db.exec(users_table)
+		now := time.unix(1700000000, 123456789)
+		try db.write(tx => {
+			try tx.exec("INSERT INTO users (email, is_admin, created_at) VALUES ($1, $2, $3)", "alice@example.com", true, now)
+			try tx.exec("INSERT INTO users (email, score) VALUES (:email, :score) ON CONFLICT (email) DO NOTHING", named("score", 1.5), named("email", "bob@example.com"))
+			return nil
+		})
+		// Everything must survive closing the file.
+		try db.close()
+		db = try open(path)
+		names := []str{}
+		try db.read(tx => {
+			try for u := range query<User>(tx, "SELECT * FROM users ORDER BY id") {
+				names = append(names, u.address)
+				if u.id == 1 {
+					t.assert(u.is_admin && u.score == nil && u.note == "", "alice")
+					same(t, u.created_at.unix_nano(), now.unix_nano())
+				} else {
+					t.assert(u.score != nil && *u.score == 1.5, "bob")
+				}
+			}
+			return nil
+		})
+		same(t, strings.join(names, " "), "alice@example.com bob@example.com")
+		return db.close()
+	}
+	ok(t, run())
+	t.assert(!os.exists(path + "-wal"), "closing leaves one file")
+}
+
+fn test_a_failed_write_changes_nothing(t *testing.T) void {
+	db := memory(t, users_table)
+	stop := errors.new("stop")
+	err := db.write(tx => {
+		try tx.exec("INSERT INTO users (email) VALUES ('a')")
+		return stop
+	})
+	t.assert(errors.is(err, stop), "the error comes back")
+	err = db.write(tx => {
+		try tx.exec("INSERT INTO users (email) VALUES ('a'), ('b')")
+		_, failed := tx.exec("INSERT INTO users (email) VALUES ('c'), ('a')")
+		fails(t, failed, err_unique(), "users already has a row with (email) = ('a')")
+		// Only the statement is undone.
+		n := try query_one<i64>(tx, "SELECT count(*) FROM users")
+		same(t, n, 2)
+		return nil
+	})
+	ok(t, err)
+	ok(t, db.read(tx => {
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM users"), 2)
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+fn test_errors_say_what_is_wrong(t *testing.T) void {
+	db := memory(t, users_table + "; CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), stars INTEGER CHECK (stars BETWEEN 1 AND 5)); INSERT INTO users (email) VALUES ('a')")
+	run := (statement str) error => {
+		_, err := db.exec(statement)
+		return err
+	}
+	fails(t, run("INSERT INTO posts VALUES (1, 7, 3)"), err_foreign_key(), "a row of posts refers to (id) = (7), which is not in users")
+	fails(t, run("INSERT INTO posts VALUES (1, 1, 9)"), err_check(), "violates CHECK")
+	fails(t, run("INSERT INTO posts VALUES (1, NULL, 1)"), err_not_null(), "column posts.author cannot be NULL")
+	fails(t, run("INSERT INTO posts VALUES (1, 'x', 1)"), err_type_mismatch(), "column posts.author is INTEGER and cannot hold TEXT")
+	fails(t, run("INSERT INTO users (id, email) VALUES (9, 'x')"), err_constraint(), "GENERATED ALWAYS")
+	fails(t, run("SELECT 9223372036854775807 + 1"), err_out_of_range(), "")
+	fails(t, run("SELECT 1 / 0"), err_out_of_range(), "")
+	fails(t, run("SELECT nope FROM users"), err_schema(), "nope")
+	fails(t, run("SELEC 1"), err_syntax(), "line 1, column 1")
+	fails(t, run("SELECT 1 = 'a'"), err_type_mismatch(), "")
+	fails(t, run("CREATE TABLE x (a INTEGER)"), err_schema(), "PRIMARY KEY")
+	for _, statement := range []str{"INSERT INTO posts VALUES (1, 1, 9)", "INSERT INTO posts VALUES (1, 7, 3)"} {
+		t.assert(errors.is(run(statement), err_constraint()), "all of them are constraints")
+	}
+	e, found := errors.as<*Error>(run("INSERT INTO users (email) VALUES ('a')"))
+	t.assert(found && e.table == "users" && e.column == "email" && e.constraint == "users_email_key", "details")
+	ok(t, db.close())
+}
+
+fn test_parameters_and_scanning(t *testing.T) void {
+	db := memory(t, "CREATE TABLE v (id INTEGER PRIMARY KEY, i INTEGER, r REAL, t TEXT, b BLOB, f BOOLEAN, at TIMESTAMP, x ANY)")
+	at := time.unix(-5, 7)
+	var none *i64
+	five := i64(5)
+	ok(t, db.write(tx => {
+		insert := "INSERT INTO v VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+		try tx.exec(insert, 1, u8(200), f32(0.5), "é", []u8{0, 255}, true, at, "any")
+		try tx.exec(insert, 2, none, nil, nil, nil, nil, nil, 4)
+		try tx.exec(insert, 3, &five, 2, "", []u8{}, false, at, Value.blob([]u8{1}))
+		same(t, try query_one<u8>(tx, "SELECT i FROM v WHERE id = 1"), u8(200))
+		same(t, try query_one<f64>(tx, "SELECT r FROM v WHERE id = $1", 1), 0.5)
+		same(t, try query_one<str>(tx, "SELECT t FROM v WHERE id = 1"), "é")
+		same(t, len(try query_one<[]u8>(tx, "SELECT b FROM v WHERE id = 1")), 2)
+		t.assert((try query_one<[]u8>(tx, "SELECT b FROM v WHERE id = 3")) != nil, "an empty blob is not NULL")
+		same(t, (try query_one<time.Time>(tx, "SELECT at FROM v WHERE id = 1")).unix_nano(), at.unix_nano())
+		t.assert((try query_one<*i64>(tx, "SELECT i FROM v WHERE id = 2")) == nil, "NULL is a nil pointer")
+		same(t, *(try query_one<*i64>(tx, "SELECT i FROM v WHERE id = 3")), 5)
+		same(t, (try query_one<Value>(tx, "SELECT x FROM v WHERE id = 2")).string(), "4")
+		same(t, len(try query_all<i64>(tx, "SELECT id FROM v WHERE t = $1 OR i = $2", "é", 5)), 2)
+
+		_, err := query_one<i64>(tx, "SELECT i FROM v WHERE id = 2")
+		fails(t, err, err_type_mismatch(), "column i is NULL")
+		_, small := query_one<i8>(tx, "SELECT i FROM v WHERE id = 1")
+		fails(t, small, err_out_of_range(), "200")
+		_, wrong := query_one<str>(tx, "SELECT i FROM v WHERE id = 1")
+		fails(t, wrong, err_type_mismatch(), "INTEGER")
+		_, empty := query_one<i64>(tx, "SELECT id FROM v WHERE id = 99")
+		fails(t, empty, err_no_rows(), "")
+		_, missing := query_one<User>(tx, "SELECT id FROM v")
+		fails(t, missing, err_schema(), "no column email")
+		_, few := tx.exec("DELETE FROM v WHERE id = $1 OR id = $2", 1)
+		t.assert(few != nil, "a missing value")
+		_, bad := tx.exec("DELETE FROM v WHERE t = $1", "\xff")
+		fails(t, bad, err_type_mismatch(), "UTF-8")
+		_, nan := tx.exec("INSERT INTO v (id, r) VALUES (9, $1)", 1e300 * 1e300)
+		fails(t, nan, err_out_of_range(), "finite")
+		_, unknown := tx.exec("DELETE FROM v WHERE id = :id", named("ID2", 1))
+		t.assert(unknown != nil && strings.contains(unknown.error(), "no parameter :ID2"), "an unknown name")
+		return nil
+	}))
+	ok(t, db.read(tx => {
+		n := 0
+		try for row := range tx.query("SELECT id, t AS label FROM v ORDER BY id") {
+			n++
+			same(t, try row.get<i64>("id"), n)
+			same(t, (try row.get<*str>("label")) == nil, n == 2)
+		}
+		same(t, n, 3)
+		// Leaving the loop early is fine.
+		try for id := range query<i64>(tx, "SELECT id FROM v") {
+			same(t, id, 1)
+			break
+		}
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+fn test_misuse(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY)")
+	err := db.write(tx => db.write(inner => nil))
+	t.assert(err != nil && strings.contains(err.error(), "would wait for itself"), "nested writes")
+	ok(t, db.read(tx => {
+		_, failed := tx.exec("INSERT INTO a VALUES (1)")
+		fails(t, failed, err_read_only(), "read transaction")
+		return nil
+	}))
+	var kept *Tx
+	ok(t, db.read(tx => {
+		kept = tx
+		return nil
+	}))
+	_, late := kept.exec("SELECT 1")
+	t.assert(late != nil, "the transaction has ended")
+	_, vacuum := db.exec("VACUUM")
+	ok(t, vacuum)
+	_, begin := db.exec("BEGIN")
+	t.assert(begin != nil, "BEGIN is for the shell")
+	ok(t, db.close())
+	t.assert(db.read(tx => nil) != nil, "the database is closed")
+}
+
+fn test_readers_see_a_snapshot(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER NOT NULL); INSERT INTO a VALUES (1, 0), (2, 0)")
+	ok(t, db.read(tx => {
+		before := try query_one<i64>(tx, "SELECT sum(v) FROM a")
+		try db.exec("UPDATE a SET v = 5")
+		try db.exec("ALTER TABLE a RENAME COLUMN v TO w")
+		same(t, try query_one<i64>(tx, "SELECT sum(v) FROM a"), before)
+		return nil
+	}))
+	ok(t, db.read(tx => {
+		same(t, try query_one<i64>(tx, "SELECT sum(w) FROM a"), 10)
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+// Money moves between accounts while readers check that none is lost.
+fn test_many_tasks(t *testing.T) void {
+	db := open(t.temp_dir() + "/bank.emsql") catch err {
+		t.error(err.error())
+		return
+	}
+	ok(t, db.write(tx => tx.exec_script("CREATE TABLE accounts (id INTEGER PRIMARY KEY, amount INTEGER NOT NULL CHECK (amount >= 0)); INSERT INTO accounts VALUES (0, 100), (1, 100), (2, 100), (3, 100); CREATE INDEX by_amount ON accounts (amount)")))
+	var done atomic.I64
+	var reads atomic.I64
+	task.scope(s => {
+		for w := range 8 {
+			s.spawn(() => {
+				for i := range 40 {
+					err := db.write(tx => {
+						from := (w + i) % 4
+						have := try query_one<i64>(tx, "SELECT amount FROM accounts WHERE id = $1", from)
+						if have < 10 {
+							return nil
+						}
+						try tx.exec("UPDATE accounts SET amount = amount - 10 WHERE id = $1", from)
+						try tx.exec("UPDATE accounts SET amount = amount + 10 WHERE id = $1", (from + 1 + w % 3) % 4)
+						return nil
+					})
+					ok(t, err)
+				}
+				_ = done.add(1)
+				return nil
+			})
+		}
+		for range 6 {
+			s.spawn(() => {
+				for done.load() < 8 {
+					err := db.read(tx => {
+						same(t, try query_one<i64>(tx, "SELECT sum(amount) FROM accounts"), 400)
+						same(t, try query_one<i64>(tx, "SELECT count(*) FROM accounts WHERE amount >= 0"), 4)
+						return nil
+					})
+					ok(t, err)
+					_ = reads.add(1)
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+	t.assert(reads.load() > 0, "readers ran")
+	problems, err := db.integrity_check()
+	ok(t, err)
+	same(t, len(problems), 0)
+	ok(t, db.close())
+}
+
+fn test_a_writer_that_waits_too_long(t *testing.T) void {
+	db := open_with(":memory:", Options{write_timeout: time.milliseconds(30)}) catch err {
+		t.error(err.error())
+		return
+	}
+	tx := db.begin_write() catch err {
+		t.error(err.error())
+		return
+	}
+	fails(t, db.write(inner => nil), err_timeout(), "")
+	tx.rollback()
+	ok(t, db.write(inner => nil))
+	ok(t, db.close())
+}
+
+fn test_canceled_tasks_stop(t *testing.T) void {
+	db := memory(t, "CREATE TABLE n (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, v INTEGER); INSERT INTO n (v) VALUES (1), (2), (3), (4), (5), (6), (7), (8), (9), (10); INSERT INTO n (v) SELECT a.v FROM n a, n b, n c")
+	start := time.now()
+	err := task.with_timeout(time.milliseconds(50), _ => db.read(tx => {
+		_, failed := query_one<i64>(tx, "SELECT count(*) FROM n a JOIN n b ON a.v < b.v JOIN n c ON b.v < c.v JOIN n d ON c.v < d.v")
+		return failed
+	}))
+	t.assert(err != nil, "the query ends early")
+	t.assert(time.since(start).seconds() < 5.0, "the query ends soon")
+	ok(t, db.close())
+}
+
+fn test_backup_dump_and_vacuum(t *testing.T) void {
+	dir := t.temp_dir()
+	run := () error => {
+		db := try open(dir + "/a.emsql")
+		try db.write(tx => {
+			try tx.exec_script("CREATE TABLE p (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, \"odd name\" TEXT, parent INTEGER REFERENCES p(id) ON DELETE CASCADE, b BLOB, at TIMESTAMP, r REAL, UNIQUE NULLS NOT DISTINCT (\"odd name\")); CREATE INDEX some ON p (parent) WHERE parent IS NOT NULL")
+			for i := range 3000 {
+				var parent *i64
+				if i > 0 {
+					up := i / 2 + 1
+					parent = &up
+				}
+				try tx.exec("INSERT INTO p (\"odd name\", parent, b, at, r) VALUES ($1, $2, $3, $4, $5)", "it's " + strings.repeat("x", i % 90) + strconv.itoa(i), parent, []u8{u8(i)}, time.unix(i, i), f64(i) / 7.0)
+			}
+			return nil
+		})
+		try db.exec("DELETE FROM p WHERE id > 2990")
+		try db.backup(dir + "/b.emsql")
+		var out strings.Builder
+		try db.dump(&out)
+		copy_of := try open(":memory:")
+		script := strings.trim_suffix(strings.trim_prefix(out.string(), "BEGIN;\n"), "COMMIT;\n")
+		try copy_of.write(tx => tx.exec_script(script))
+
+		try db.exec("DELETE FROM p WHERE id % 10 <> 1 AND id > 5")
+		before := db.stats().page_count
+		try db.vacuum()
+		t.assert(db.stats().page_count < before / 3, "VACUUM shrinks the file")
+		same(t, db.stats().free_pages, 0)
+		same(t, len(try db.integrity_check()), 0)
+		try db.close()
+
+		b := try open(dir + "/b.emsql")
+		var again strings.Builder
+		try b.dump(&again)
+		t.assert(again.string() == out.string(), "a backup is the same")
+		var third strings.Builder
+		try copy_of.dump(&third)
+		t.assert(third.string() == out.string(), "a dump that was read back is the same")
+		for _, d := range []*DB{b, copy_of} {
+			same(t, len(try d.integrity_check()), 0)
+			// Numbers of deleted rows are not used again.
+			try d.write(tx => {
+				same(t, try query_one<i64>(tx, "INSERT INTO p (\"odd name\") VALUES ('new') RETURNING id"), 3001)
+				return nil
+			})
+			try d.close()
+		}
+		return nil
+	}
+	ok(t, run())
+}
+
+fn test_import_from_sqlite(t *testing.T) void {
+	dump := `PRAGMA foreign_keys=OFF;
+BEGIN TRANSACTION;
+CREATE TABLE u(id integer primary key autoincrement, name varchar(20) not null collate nocase default 'x', ok boolean default 0, at datetime default current_timestamp, price decimal(10,2), b blob, unique(name));
+INSERT INTO u VALUES(1,'a''b',1,'2026-12-24 15:06:57',1.5,x'00ff');
+INSERT INTO u VALUES(2,unistr('line\u000atwo'),0,NULL,2,NULL);
+CREATE TABLE IF NOT EXISTS "o x"(u_id int references u(id) on delete cascade, [k] text, primary key(u_id,k)) without rowid;
+INSERT INTO "o x" VALUES(1,'q');
+CREATE TABLE nopk(a, b real, c datetime);
+INSERT INTO nopk VALUES(1,2,'soon');
+INSERT INTO nopk VALUES('t',1e+300,NULL);
+CREATE TABLE sqlite_sequence(name,seq);
+DELETE FROM sqlite_sequence;
+INSERT INTO sqlite_sequence VALUES('u',7);
+CREATE VIEW v as select 1;
+CREATE TRIGGER tr after insert on u begin select case when 1 then 2 end; select 2; end;
+CREATE INDEX i on u(name desc);
+COMMIT;
+`
+	run := () error => {
+		db := try open(":memory:")
+		notes := strings.join(try db.import_sqlite(dump), "\n")
+		for _, want := range []str{"CREATE VIEW", "CREATE TRIGGER", "nopk: added a primary key rowid", "COLLATE nocase of name", "nopk.c became TEXT"} {
+			t.assert(strings.contains(notes, want), want + " is not in " + notes)
+		}
+		try db.write(tx => {
+			same(t, try query_one<str>(tx, "SELECT name FROM u WHERE id = 2"), "line\ntwo")
+			same(t, (try query_one<time.Time>(tx, "SELECT at FROM u WHERE ok")).unix(), 1798124817)
+			same(t, try query_one<f64>(tx, "SELECT max(price) FROM u"), 2.0)
+			same(t, try query_one<i64>(tx, "INSERT INTO u (name) VALUES ('new') RETURNING id"), 8)
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM nopk WHERE typeof(a) = 'text'"), 1)
+			try tx.exec("DELETE FROM u WHERE id = 1")
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM \"o x\""), 0)
+			return nil
+		})
+		same(t, len(try db.integrity_check()), 0)
+		return db.close()
+	}
+	ok(t, run())
+}
+
+fn test_one_process_at_a_time(t *testing.T) void {
+	path := t.temp_dir() + "/l.emsql"
+	run := () error => {
+		short := Options{lock_timeout: time.milliseconds(20)}
+		db := try open_with(path, short)
+		try db.exec("CREATE TABLE a (id INTEGER PRIMARY KEY)")
+		// Locks belong to the open file, so a second handle is like another process.
+		_, err := open_with(path, short)
+		fails(t, err, err_locked(), "")
+		try db.close()
+		short.read_only = true
+		first := try open_with(path, short)
+		second := try open_with(path, short)
+		_, write := first.exec("INSERT INTO a VALUES (1)")
+		fails(t, write, err_read_only(), "")
+		try first.close()
+		return second.close()
+	}
+	ok(t, run())
+}
+
+// Loses power at every step of a workload. Afterwards each transaction must be
+// there completely or not at all, and all that were committed must be there.
+fn crash(seed u64, fail_at i64) (bool, error) {
+	fs := simfs.create(seed)
+	opts := Options{vfs: fs, checkpoint_pages: 12, cache_bytes: 1 << 16}
+	db := try open_with("c", opts)
+	try db.write(tx => tx.exec_script("CREATE TABLE a (id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, batch INTEGER NOT NULL, pad TEXT); CREATE TABLE log (batch INTEGER PRIMARY KEY, rows INTEGER NOT NULL); CREATE INDEX by_batch ON a (batch)"))
+	fs.fail_at = fail_at
+	committed := 0
+	failed := false
+	for batch := 1; batch <= 14 && !failed; batch++ {
+		err := db.write(tx => {
+			n := 1 + (batch * 7 + i64(seed)) % 25
+			for i := range n {
+				try tx.exec("INSERT INTO a (batch, pad) VALUES ($1, $2)", batch, strings.repeat("p", (i * 37) % 300))
+			}
+			if batch % 3 == 0 {
+				try tx.exec("DELETE FROM a WHERE batch = $1", batch - 2)
+				try tx.exec("UPDATE log SET rows = 0 WHERE batch = $1", batch - 2)
+			}
+			if batch == 5 {
+				try tx.exec("ALTER TABLE log ADD COLUMN extra INTEGER UNIQUE")
+			}
+			if batch == 9 {
+				try tx.exec("DROP INDEX by_batch")
+			}
+			try tx.exec("INSERT INTO log (batch, rows) VALUES ($1, $2)", batch, n)
+			return nil
+		})
+		if err == nil && batch == 7 {
+			err = db.vacuum()
+			if err != nil {
+				committed = batch
+			}
+		}
+		if err != nil {
+			failed = true
+		} else {
+			committed = batch
+		}
+	}
+	opts.vfs = fs.crash()
+	db = try open_with("c", opts)
+	try db.read(tx => {
+		last := (try query_one<*i64>(tx, "SELECT max(batch) FROM log")) or {
+			return nil
+		}
+		if *last < committed || *last > committed + 1 {
+			return errors.new("batch " + strconv.itoa(committed) + " was committed, but the log ends at " + strconv.itoa(*last))
+		}
+		wrong := try query_all<i64>(tx, "SELECT batch FROM log WHERE rows <> (SELECT count(*) FROM a WHERE a.batch = log.batch)")
+		if len(wrong) > 0 {
+			return errors.new("batch " + strconv.itoa(wrong[0]) + " is incomplete")
+		}
+		return nil
+	})
+	problems := try db.integrity_check()
+	if len(problems) > 0 {
+		return failed, errors.new(problems[0])
+	}
+	try db.exec("INSERT INTO a (batch) VALUES (0)")
+	return failed, db.close()
+}
+
+fn test_crashes_keep_transactions_whole(t *testing.T) void {
+	task.scope(s => {
+		for part := range 8 {
+			s.spawn(() => {
+				fail_at := 1 + part
+				for {
+					failed, err := crash(u64(fail_at * 31), fail_at)
+					if err != nil {
+						return errors.new("power lost at step " + strconv.itoa(fail_at) + ": " + err.error())
+					}
+					if !failed {
+						t.assert(fail_at > 60, "the workload has many steps")
+						return nil
+					}
+					fail_at += 8
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+}

@@ -1,0 +1,156 @@
+# emsql
+
+An embedded SQL database in pure Baf. A database is one file, or lives in memory. There is no server and no C.
+
+```baf
+import (
+	"emsql"
+	"fmt"
+)
+
+type User struct {
+	pub id      i64
+	@emsql.col("email")
+	pub address str
+	pub score   *f64 // nil for NULL
+}
+
+fn main() error {
+	db := try emsql.open("app.emsql") // or ":memory:"
+	defer db.close()
+
+	try db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL)")
+	try db.write(tx => {
+		try tx.exec("INSERT INTO users (email, score) VALUES ($1, $2) ON CONFLICT (email) DO NOTHING", "ada@example.com", 9.5)
+		return nil
+	})
+	return db.read(tx => {
+		try for u := range emsql.query<User>(tx, "SELECT * FROM users WHERE id > $1", 0) {
+			fmt.println(u.address)
+		}
+		return nil
+	})
+}
+```
+
+[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.18.
+
+## Using it
+
+| Call | Does |
+|---|---|
+| `emsql.open(path)`, `emsql.open_with(path, options)` | opens or creates a database |
+| `db.read(f)` | runs `f` in a read transaction, which sees one snapshot and never waits |
+| `db.write(f)` | runs `f` in the write transaction; commits if it returns `nil`, else rolls back |
+| `db.exec(sql, args...)` | runs one statement in a write transaction of its own |
+| `tx.exec(sql, args...)` | runs a statement and returns `rows_affected` |
+| `tx.exec_script(sql)` | runs statements separated by semicolons |
+| `emsql.query<T>(tx, sql, args...)` | returns an `iter.TrySeq<T>`; also `query_one<T>` and `query_all<T>` |
+| `tx.query(sql, args...)` | returns rows whose columns are only known at run time |
+| `db.backup(path)` | writes a copy while others go on reading and writing |
+| `db.dump(writer)`, `db.import_sqlite(script)` | writes an SQL script; reads the output of `sqlite3 old.db .dump` |
+| `db.integrity_check()`, `db.vacuum()`, `db.checkpoint()`, `db.stats()` | maintenance |
+
+Share one `*DB` between all tasks. Any number of them can read at once. One writes at a time, and the others wait in
+line, for 10 seconds at most. A failed statement is undone on its own, and the transaction can go on.
+
+Parameters are `$1`, `$2`, or `:name` with `emsql.named("name", value)`. `T` is a struct, with columns found by field name
+or `@emsql.col`, or a single value. Use a pointer or `emsql.Value` for a column that can be NULL.
+
+Test errors with `errors.is(err, emsql.err_unique())`, and with `err_constraint`, `err_foreign_key`, `err_check`,
+`err_not_null`, `err_type_mismatch`, `err_out_of_range`, `err_timeout`, `err_corrupt`, `err_locked` and others.
+`errors.as<*emsql.Error>(err)` gives the table, column and constraint.
+
+## SQL
+
+- **Types:** `INTEGER` (i64), `REAL`, `TEXT` (valid UTF-8), `BLOB`, `BOOLEAN`, `TIMESTAMP` (UTC, in nanoseconds), and `ANY`
+- **Tables:** `PRIMARY KEY`, identity columns, `UNIQUE [NULLS NOT DISTINCT]`, `CHECK`, `DEFAULT`, `FOREIGN KEY` with
+  `CASCADE`, `RESTRICT` and `SET NULL`, `SET CONSTRAINTS ALL DEFERRED`
+- **Schema changes:** `CREATE` and `DROP` of tables and indexes, partial indexes, and `ALTER TABLE` to add, drop and rename
+  columns and to rename tables. All of them are transactional.
+- **Queries:** `INNER` and `LEFT JOIN`, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION [ALL]`, `ORDER BY` with `NULLS FIRST/LAST`,
+  `LIMIT`, `WITH`, subqueries, `EXPLAIN QUERY PLAN`
+- **Changes:** `INSERT` with `ON CONFLICT`, `UPDATE` and `DELETE`, all with `RETURNING`
+
+Not there yet: recursive `WITH`, window functions, `RIGHT` and `FULL JOIN`, views, triggers, full-text search, JSON
+functions, and changing the type of a column.
+
+### Different from SQLite
+
+- Types are strict. `'5'` is not an integer, `1` is not `TRUE`, and a timestamp is written `TIMESTAMP '2024-05-01 10:30:00'`.
+- Every table needs a `PRIMARY KEY`, and its columns are never NULL.
+- Integer overflow and division by zero are errors.
+- Foreign keys are always checked, at the end of each statement. So is uniqueness in an `UPDATE`, and `SET id = id + 1` works.
+- `LIKE` is case-sensitive. `ILIKE` is not.
+- A scalar subquery that returns two rows is an error.
+- `REAL` has no infinity or NaN.
+
+As in SQLite, NULL sorts before everything else.
+
+## The files
+
+The format is emsql's own. SQLite cannot open the files, and emsql cannot open those of SQLite; move data with SQL scripts.
+
+A commit is on the disk when `write` returns. It goes to a log, `app.emsql-wal`, and from there to `app.emsql` at a
+checkpoint, which happens every 1000 pages and on closing. Every page and every entry of the log has a CRC-32C, which is
+checked when it is read. The next `open` recovers after a crash.
+
+While the log is above 256 MiB, read transactions older than a minute are ended with `err_timeout`, so that it can start
+over. `Options` changes these numbers.
+
+## Limits
+
+- **One process can have a database open for writing**, and then no other process can open it. Several processes can have it
+  open with `read_only: true`. Use one `*DB` for all tasks of a process.
+- Keep the file on a local disk, because locks do not work on every network file system.
+- The changes of a transaction stay in memory until it commits, and `VACUUM` holds a copy of the database. Sorting,
+  grouping and hash joins happen in memory as well.
+- An index key can have about 1000 bytes with pages of 4 KiB, and more with larger pages.
+- There are no statistics about the data, so the planner uses fixed guesses.
+- A `WITH` query that is used twice runs twice.
+
+## The shell
+
+```
+baf build cmd/emsql -o emsql
+./emsql app.emsql                          # interactive
+./emsql app.emsql "SELECT * FROM users"    # one statement; also --csv and --json
+./emsql app.emsql .schema .check .stats
+./emsql app.emsql ".backup copy.emsql"
+sqlite3 old.db .dump > old.sql && ./emsql new.emsql ".import-sqlite old.sql"
+```
+
+The import picks strict types from the declared types and the values, and lists what it could not take over.
+
+## Speed
+
+200,000 rows, one task, on one Linux machine with a btrfs disk. SQLite was called from Python, which adds to its times.
+
+| | emsql | SQLite |
+|---|---|---|
+| read a row by primary key | 1.4 µs | 1.4 µs |
+| read a row through an index | 1.8 µs | 3.3 µs |
+| insert a row with an index, in one transaction | 3.3 µs | 1.2 µs |
+| scan a row | 0.18 µs | 0.04 µs |
+| join a row | 0.67 µs | 0.16 µs |
+| durable commit | 3.3 ms | 3.3 ms |
+
+The file was about twice as large as SQLite's.
+
+Reads do not wait for each other. Reads of one row by primary key per second, in millions, on 8 cores:
+
+| Tasks | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| a transaction for each | 0.7 | 1.5 | 2.4 | 3.6 | 4.1 |
+| all in one transaction per task | 0.9 | 1.8 | 3.1 | 4.3 | 4.7 |
+
+## Tests
+
+`baf test .` runs all of them, including simulated power loss at every step of a workload, and tasks
+that read while another writes and the cache is far too small. To compare random SQL with
+SQLite, which needs Python 3:
+
+```
+baf build tests/sqlite/driver -o driver
+tests/sqlite/compare.py ./driver
+```

@@ -12,15 +12,21 @@ import (
 )
 
 fn quote(s str) str {
-	return str(json.marshal<str>(&s) catch { return "\"?\"" })
+	return str(json.marshal<str>(&s) catch {
+		return "\"?\""
+	})
 }
 
 fn encode(v emsql.Value) str {
 	switch v {
-	case .null: return "null"
-	case .integer, .real, .boolean: return v.string()
-	case .blob(b): return quote("x" + hex.encode_to_string(b))
-	default: return quote(v.string())
+	case .null:
+		return "null"
+	case .integer, .real, .boolean:
+		return v.string()
+	case .blob(b):
+		return quote("x" + hex.encode_to_string(b))
+	default:
+		return quote(v.string())
 	}
 }
 

@@ -8,27 +8,26 @@ import (
 // Tx is a snapshot of the database. A write transaction also holds the pages it
 // changed, which nobody else sees before the commit. One task can use a Tx at a time.
 pub type Tx struct {
-	pager       *Pager
+	pager           *Pager
 	pub is_writable bool
-	pub meta    Meta
+	pub meta        Meta
 
-	// The snapshot has the frames up to mark of this generation of the log.
-	mark        u32
-	generation  u64
-	// What to look up in the log: mark, or 0 if the database file had all of it.
-	read_mark   u32
-	started     i64
-	is_expired  atomic.Bool
-	is_done     bool
-	prev        *Tx
-	next        *Tx
+	state      *State
+	// What to look up in the log: all frames of state, or 0 if the database file had all of them.
+	read_mark  u32
+	started    i64
+	is_expired atomic.Bool
+	is_done    bool
+	// The list of open read transactions that this one is in.
+	list       *Readers
+	prev       *Tx
+	next       *Tx
 
-	dirty       map[u32]*Dirty
-	first_meta  Meta
+	dirty      map[u32]*Dirty
 	// Pages are copied before their first change in a statement, so it can be undone.
-	statement   i64
-	undo        []Undo
-	saved_meta  Meta
+	statement  i64
+	undo       []Undo
+	saved_meta Meta
 }
 
 type Dirty struct {
@@ -52,27 +51,29 @@ fn done_error() error {
 // Starts a read transaction. It never waits for writers, nor they for it.
 pub fn (p *Pager) begin_read() (*Tx, error) {
 	tx := &Tx{pager: p, started: time.monotonic_now()}
-	p.mu.lock()
-	defer p.mu.unlock()
+	// The last bits of the time are as good as random.
+	list := p.readers[tx.started & (reader_lists - 1)]
+	list.mu.lock()
+	defer list.mu.unlock()
 	if p.is_closed {
 		return nil, closed_error()
 	}
 	tx.take_snapshot()
-	tx.next = p.readers
-	if p.readers != nil {
-		p.readers.prev = tx
+	tx.list = list
+	tx.next = list.first
+	if tx.next != nil {
+		tx.next.prev = tx
 	}
-	p.readers = tx
+	list.first = tx
 	return tx, nil
 }
 
 fn (tx *Tx) take_snapshot() void {
-	p := tx.pager
-	tx.meta = p.meta
-	tx.mark = p.frames
-	tx.generation = p.generation
-	if p.frames != p.backfilled {
-		tx.read_mark = p.frames
+	s := tx.pager.state.load()
+	tx.state = s
+	tx.meta = s.meta
+	if s.frames != s.backfilled {
+		tx.read_mark = s.frames
 	}
 }
 
@@ -91,10 +92,7 @@ pub fn (p *Pager) begin_write() (*Tx, error) {
 		return nil, p.broken
 	}
 	tx := &Tx{pager: p, is_writable: true, dirty: make(map[u32]*Dirty), started: time.monotonic_now(), statement: 1}
-	p.mu.lock()
 	tx.take_snapshot()
-	p.mu.unlock()
-	tx.first_meta = tx.meta
 	tx.saved_meta = tx.meta
 	return tx, nil
 }
@@ -117,25 +115,24 @@ pub fn (tx *Tx) rollback() void {
 
 fn (tx *Tx) finish() void {
 	tx.is_done = true
-	p := tx.pager
 	if tx.is_writable {
 		tx.dirty = nil
 		tx.undo = nil
-		p.gate.release()
+		tx.pager.gate.release()
 		return
 	}
-	p.mu.lock()
+	tx.list.mu.lock()
 	if tx.prev != nil {
 		tx.prev.next = tx.next
 	} else {
-		p.readers = tx.next
+		tx.list.first = tx.next
 	}
 	if tx.next != nil {
 		tx.next.prev = tx.prev
 	}
 	tx.prev = nil
 	tx.next = nil
-	p.mu.unlock()
+	tx.list.mu.unlock()
 }
 
 // Makes the changes durable and visible to later transactions. The transaction
@@ -145,7 +142,7 @@ pub fn (tx *Tx) commit() error {
 		return done_error()
 	}
 	defer tx.finish()
-	if !tx.is_writable || len(tx.dirty) == 0 && !tx.has_changed_meta() {
+	if !tx.is_writable || len(tx.dirty) == 0 && tx.meta == tx.state.meta {
 		return nil
 	}
 	p := tx.pager
@@ -163,22 +160,18 @@ pub fn (tx *Tx) commit() error {
 	slices.sort(numbers)
 	pages := make([][]u8, len(numbers))
 	for i, no := range numbers {
-		d := tx.dirty[no] or { panic("storage: lost a page") }
+		d := tx.dirty[no] or {
+			panic("storage: lost a page")
+		}
 		seal_page(p.crc, d.data, no)
 		pages[i] = d.data
 	}
 	return p.append_commit(numbers, pages, tx.meta)
 }
 
-fn (tx *Tx) has_changed_meta() bool {
-	a := tx.meta
-	b := tx.first_meta
-	return a.page_count != b.page_count || a.free_head != b.free_head || a.free_count != b.free_count || a.schema_version != b.schema_version || a.next_id != b.next_id
-}
-
 // Returns a changeable copy of page 1, which does not exist yet in a new database.
 fn (tx *Tx) first_page() ([]u8, error) {
-	if tx.first_meta.page_count == 0 {
+	if tx.state.meta.page_count == 0 {
 		page := make([]u8, tx.pager.page_size)
 		tx.dirty[1] = &Dirty{data: page, statement: tx.statement}
 		return page, nil

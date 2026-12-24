@@ -172,7 +172,8 @@ pub fn (db *DB) exec(statement str, args ...any) (Result, error) {
 	case .checkpoint:
 		_ = try db.checkpoint()
 		return result, nil
-	case .vacuum: return result, db.vacuum()
+	case .vacuum:
+		return result, db.vacuum()
 	default:
 	}
 	try db.write(tx => {
@@ -249,8 +250,12 @@ pub fn (tx *Tx) exec(statement str, args ...any) (Result, error) {
 // Runs statements separated by semicolons, without parameters.
 pub fn (tx *Tx) exec_script(script str) error {
 	for _, parsed := range try sql.parse_all(script) {
-		p := tx.txn.plan(parsed) catch err { return in_statement(err, parsed.text) }
-		tx.txn.execute(p, nil) catch err { return in_statement(err, parsed.text) }
+		p := tx.txn.plan(parsed) catch err {
+			return in_statement(err, parsed.text)
+		}
+		tx.txn.execute(p, nil) catch err {
+			return in_statement(err, parsed.text)
+		}
 	}
 	return nil
 }
@@ -265,7 +270,8 @@ fn in_statement(err error, text str) error {
 		copy_of := *e
 		copy_of.message += ", in: " + short
 		return &copy_of
-	default: return err
+	default:
+		return err
 	}
 }
 

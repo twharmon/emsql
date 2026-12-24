@@ -15,7 +15,9 @@ pub fn (tx *Tx) backup(vfs Vfs, path str) error {
 		}
 		no = get_u32(trunk, 16)
 	}
-	f := vfs.open(path, .read_write) catch err { return io_error(err, "create " + path) }
+	f := vfs.open(path, .read_write) catch err {
+		return io_error(err, "create " + path)
+	}
 	err := tx.copy_pages(f, free)
 	if err == nil {
 		err = f.datasync()
@@ -45,7 +47,9 @@ fn (tx *Tx) copy_pages(f File, free map[u32]bool) error {
 			buf = append(buf, ...(try tx.get(no)))
 		}
 		if len(buf) == batch * size || no == tx.meta.page_count {
-			f.write_at(buf, start) catch err { return io_error(err, "write the backup") }
+			f.write_at(buf, start) catch err {
+				return io_error(err, "write the backup")
+			}
 			start += len(buf)
 			buf = buf[:0]
 		}

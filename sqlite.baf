@@ -35,9 +35,12 @@ pub fn (db *DB) import_sqlite(dump str) ([]str, error) {
 				return nil, dberr.new(.schema, "the dump has rows for " + r.table + " before its CREATE TABLE")
 			}
 			i.rows = append(i.rows, r)
-		case .index(i): indexes = append(indexes, i)
-		case .sequence(s): sequences = append(sequences, s)
-		case .skipped(text): notes = append(notes, "left out: " + text)
+		case .index(i):
+			indexes = append(indexes, i)
+		case .sequence(s):
+			sequences = append(sequences, s)
+		case .skipped(text):
+			notes = append(notes, "left out: " + text)
 		}
 	}
 	try db.write(tx => {

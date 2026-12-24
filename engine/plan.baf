@@ -25,17 +25,19 @@ type Access struct {
 
 // Level is one source of a join, nested inside those before it.
 type Level struct {
-	source        *Source
-	access        Access
-	is_left       bool
-	// Conditions for a match in a LEFT JOIN.
-	on            []*Node
+	source       *Source
+	access       Access
+	is_left      bool
+	// Conditions for a match in a LEFT JOIN. Those that need no row of the source
+	// come first, as they decide whether to read it at all.
+	on_before    []*Node
+	on           []*Node
 	// Conditions for the joined row.
-	filters       []*Node
+	filters      []*Node
 	// With a hash join, the source is read once into a map from its keys.
-	hash_outer    []*Node
-	hash_inner    []*Node
-	hash_filters  []*Node
+	hash_outer   []*Node
+	hash_inner   []*Node
+	hash_filters []*Node
 }
 
 // A condition like column = value that a tree can help with.
@@ -66,9 +68,12 @@ fn node_mask(n *Node, sources []*Source) u64 {
 					mask = mask | u64(1) << u64(i)
 				}
 			}
-		case .in_query(q): mask = mask | q.mask
-		case .exists(q): mask = mask | q.mask
-		case .scalar(q): mask = mask | q.mask
+		case .in_query(q):
+			mask = mask | q.mask
+		case .exists(q):
+			mask = mask | q.mask
+		case .scalar(q):
+			mask = mask | q.mask
 		default:
 		}
 	})
@@ -87,11 +92,16 @@ fn conditions_of(nodes []*Node, sources []*Source) []Condition {
 
 fn flip(op sql.BinaryOp) sql.BinaryOp {
 	switch op {
-	case .lt: return .gt
-	case .le: return .ge
-	case .gt: return .lt
-	case .ge: return .le
-	default: return op
+	case .lt:
+		return .gt
+	case .le:
+		return .ge
+	case .gt:
+		return .lt
+	case .ge:
+		return .le
+	default:
+		return op
 	}
 }
 
@@ -238,7 +248,9 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 	}
 	fixed := 0
 	for fixed < len(path) {
-		term := find_equal(terms, path[fixed]) or { break }
+		term := find_equal(terms, path[fixed]) or {
+			break
+		}
 		a.equal = append(a.equal, term.value)
 		a.null_ok = append(a.null_ok, term.op == .is_same)
 		rows *= guess_equal
@@ -453,7 +465,11 @@ fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 		if level.is_left {
 			usable = conditions_of(src.on, sources)
 			for _, c := range usable {
-				level.on = append(level.on, c.node)
+				if c.mask & me == 0 {
+					level.on_before = append(level.on_before, c.node)
+				} else {
+					level.on = append(level.on, c.node)
+				}
 			}
 		}
 		var wanted []SortKey
@@ -583,9 +599,12 @@ fn explain_nodes(nodes []*Node, indent str, out []str) []str {
 	for _, n := range nodes {
 		walk(n, x => {
 			switch x.op {
-			case .in_query(q): lines = explain_subquery(q, indent, lines)
-			case .exists(q): lines = explain_subquery(q, indent, lines)
-			case .scalar(q): lines = explain_subquery(q, indent, lines)
+			case .in_query(q):
+				lines = explain_subquery(q, indent, lines)
+			case .exists(q):
+				lines = explain_subquery(q, indent, lines)
+			case .scalar(q):
+				lines = explain_subquery(q, indent, lines)
 			default:
 			}
 		})
@@ -628,6 +647,7 @@ fn explain_select(p *SelectPlan, indent str, out []str) []str {
 			if l.source.plan != nil {
 				out = explain_select(l.source.plan, inner + "  ", out)
 			}
+			out = explain_nodes(l.on_before, inner, out)
 			out = explain_nodes(l.on, inner, out)
 			out = explain_nodes(l.filters, inner, out)
 		}

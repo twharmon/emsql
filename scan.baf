@@ -37,7 +37,8 @@ fn to_params(p *engine.Prepared, args []any) ([]Value, error) {
 	if len(names) == 0 {
 		for i, a := range args {
 			switch type a {
-			case NamedArg: return nil, dberr.new(.misuse, "the statement has no named parameters")
+			case NamedArg:
+				return nil, dberr.new(.misuse, "the statement has no named parameters")
 			default:
 			}
 			out[i] = try to_value(a, "$" + strconv.itoa(i + 1))
@@ -91,11 +92,16 @@ fn check_value(v Value, name str) (Value, error) {
 // Converts an argument. Pointers stand for values that can be NULL.
 fn to_value(a any, name str) (Value, error) {
 	switch type v := a {
-	case nil: return .null, nil
-	case i64: return .integer(v), nil
-	case str: return check_value(.text(v), name)
-	case bool: return .boolean(v), nil
-	case f64: return check_value(.real(v), name)
+	case nil:
+		return .null, nil
+	case i64:
+		return .integer(v), nil
+	case str:
+		return check_value(.text(v), name)
+	case bool:
+		return .boolean(v), nil
+	case f64:
+		return check_value(.real(v), name)
 	case []u8:
 		if v == nil {
 			return .null, nil
@@ -109,29 +115,47 @@ fn to_value(a any, name str) (Value, error) {
 			return .null, dberr.new(.out_of_range, "parameter " + name + " is outside the range of TIMESTAMP")
 		}
 		return .timestamp(ns), nil
-	case Value: return check_value(v, name)
-	case i32: return .integer(i64(v)), nil
-	case i16: return .integer(i64(v)), nil
-	case i8: return .integer(i64(v)), nil
-	case u8: return .integer(i64(v)), nil
-	case u16: return .integer(i64(v)), nil
-	case u32: return .integer(i64(v)), nil
+	case Value:
+		return check_value(v, name)
+	case i32:
+		return .integer(i64(v)), nil
+	case i16:
+		return .integer(i64(v)), nil
+	case i8:
+		return .integer(i64(v)), nil
+	case u8:
+		return .integer(i64(v)), nil
+	case u16:
+		return .integer(i64(v)), nil
+	case u32:
+		return .integer(i64(v)), nil
 	case u64:
 		if v > 9223372036854775807 {
 			return .null, dberr.new(.out_of_range, "parameter " + name + " does not fit in INTEGER")
 		}
 		return .integer(i64(v)), nil
-	case f32: return check_value(.real(f64(v)), name)
-	case *i64: return from_pointer(v, name)
-	case *str: return from_pointer(v, name)
-	case *bool: return from_pointer(v, name)
-	case *f64: return from_pointer(v, name)
-	case *time.Time: return from_pointer(v, name)
-	case *i32: return from_pointer(v, name)
-	case *u32: return from_pointer(v, name)
-	case *u64: return from_pointer(v, name)
-	case NamedArg: return .null, dberr.new(.misuse, "the statement has no named parameters")
-	default: return .null, dberr.new(.type_mismatch, "parameter " + name + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
+	case f32:
+		return check_value(.real(f64(v)), name)
+	case *i64:
+		return from_pointer(v, name)
+	case *str:
+		return from_pointer(v, name)
+	case *bool:
+		return from_pointer(v, name)
+	case *f64:
+		return from_pointer(v, name)
+	case *time.Time:
+		return from_pointer(v, name)
+	case *i32:
+		return from_pointer(v, name)
+	case *u32:
+		return from_pointer(v, name)
+	case *u64:
+		return from_pointer(v, name)
+	case NamedArg:
+		return .null, dberr.new(.misuse, "the statement has no named parameters")
+	default:
+		return .null, dberr.new(.type_mismatch, "parameter " + name + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
 	}
 }
 
@@ -152,79 +176,91 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 		*dst = v
 		return nil
 	} else {
-	comptime if is_ptr<T>() {
-		if v.is_null() {
-			*dst = nil
-			return nil
-		}
-		p := new(elem_of<T>)
-		try scan_value(p, v, column)
-		*dst = p
-		return nil
-	} else {
-	if v.is_null() {
-		return &dberr.Error{code: .type_mismatch, message: "column " + column + " is NULL; use a pointer or emsql.Value for it", column: column}
-	}
-	comptime if is_same<T, str>() {
-		switch v {
-		case .text(s):
-			*dst = s
-			return nil
-		default: return scan_error(v, column, "str")
-		}
-	} else {
-	comptime if is_bool<T>() {
-		switch v {
-		case .boolean(b):
-			*dst = b
-			return nil
-		default: return scan_error(v, column, "bool")
-		}
-	} else {
-	comptime if is_int<T>() {
-		switch v {
-		case .integer(n):
-			out := T(n)
-			if i64(out) != n || n < 0 && out > T(0) {
-				return dberr.new(.out_of_range, "column " + column + " holds " + strconv.itoa(n) + ", which does not fit the integer type")
-			}
-			*dst = out
-			return nil
-		default: return scan_error(v, column, "an integer")
-		}
-	} else {
-	comptime if is_float<T>() {
-		switch v {
-		case .real(f):
-			*dst = T(f)
-			return nil
-		case .integer(n):
-			if types.compare_integer_real(n, f64(n)) == 0 {
-				*dst = T(n)
+		comptime if is_ptr<T>() {
+			if v.is_null() {
+				*dst = nil
 				return nil
 			}
-		default:
-		}
-		return scan_error(v, column, "a float")
-	} else {
-	comptime if is_same<T, time.Time>() {
-		switch v {
-		case .timestamp(ns):
-			*dst = time.unix_nano(ns)
+			p := new(elem_of<T>)
+			try scan_value(p, v, column)
+			*dst = p
 			return nil
-		default: return scan_error(v, column, "time.Time")
+		} else {
+			if v.is_null() {
+				return &dberr.Error{code: .type_mismatch, message: "column " + column + " is NULL; use a pointer or emsql.Value for it", column: column}
+			}
+			comptime if is_same<T, str>() {
+				switch v {
+				case .text(s):
+					*dst = s
+					return nil
+				default:
+					return scan_error(v, column, "str")
+				}
+			} else {
+				comptime if is_bool<T>() {
+					switch v {
+					case .boolean(b):
+						*dst = b
+						return nil
+					default:
+						return scan_error(v, column, "bool")
+					}
+				} else {
+					comptime if is_int<T>() {
+						switch v {
+						case .integer(n):
+							out := T(n)
+							if i64(out) != n || n < 0 && out > T(0) {
+								return dberr.new(.out_of_range, "column " + column + " holds " + strconv.itoa(n) + ", which does not fit the integer type")
+							}
+							*dst = out
+							return nil
+						default:
+							return scan_error(v, column, "an integer")
+						}
+					} else {
+						comptime if is_float<T>() {
+							switch v {
+							case .real(f):
+								*dst = T(f)
+								return nil
+							case .integer(n):
+								if types.compare_integer_real(n, f64(n)) == 0 {
+									*dst = T(n)
+									return nil
+								}
+							default:
+							}
+							return scan_error(v, column, "a float")
+						} else {
+							comptime if is_same<T, time.Time>() {
+								switch v {
+								case .timestamp(ns):
+									*dst = time.unix_nano(ns)
+									return nil
+								default:
+									return scan_error(v, column, "time.Time")
+								}
+							} else {
+								comptime if is_same<T, []u8>() {
+									switch v {
+									case .blob(b):
+										*dst = b
+										return nil
+									default:
+										return scan_error(v, column, "[]u8")
+									}
+								} else {
+									return dberr.new(.type_mismatch, "column " + column + " cannot be read into a field of this type")
+								}
+							}
+						}
+					}
+				}
+			}
 		}
-	} else {
-	comptime if is_same<T, []u8>() {
-		switch v {
-		case .blob(b):
-			*dst = b
-			return nil
-		default: return scan_error(v, column, "[]u8")
-		}
-	} else {
-		return dberr.new(.type_mismatch, "column " + column + " cannot be read into a field of this type")
-	} } } } } } } }
+	}
 }
 
 // Reads rows into values of type T.

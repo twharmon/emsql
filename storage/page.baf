@@ -1,8 +1,8 @@
 import (
+	"strings"
 	"emsql/dberr"
 	"hash/crc32"
 	"strconv"
-	"strings"
 	"unsafe"
 )
 
@@ -71,7 +71,8 @@ fn put_u64(b []u8, at i64, v u64) void {
 	unsafe.slice_ptr(b).add(at).cast<u64>().store_unaligned(v)
 }
 
-// Orders keys by unsigned bytes.
+// Orders keys by unsigned bytes. `bytes.compare` is slower for the usual short
+// keys, which shows in every lookup.
 pub fn compare_keys(a []u8, b []u8) i64 {
 	return strings.compare(unsafe.str_from_bytes(a), unsafe.str_from_bytes(b))
 }

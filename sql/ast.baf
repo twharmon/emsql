@@ -29,7 +29,9 @@ pub type Column struct {
 	pub index  i64
 }
 
-pub type UnaryOp enum { neg, not }
+pub type UnaryOp enum {
+	neg, not
+}
 
 pub type Unary struct {
 	pub op    UnaryOp
@@ -38,29 +40,45 @@ pub type Unary struct {
 
 pub type BinaryOp enum {
 	any_of, all_of, eq, ne, lt, le, gt, ge
-	is_same      // IS NOT DISTINCT FROM
+	is_same // IS NOT DISTINCT FROM
 	is_different // IS DISTINCT FROM
 	add, sub, mul, div, mod, concat
 }
 
 pub fn (op BinaryOp) sql() str {
 	switch op {
-	case .any_of: return "OR"
-	case .all_of: return "AND"
-	case .eq: return "="
-	case .ne: return "<>"
-	case .lt: return "<"
-	case .le: return "<="
-	case .gt: return ">"
-	case .ge: return ">="
-	case .is_same: return "IS NOT DISTINCT FROM"
-	case .is_different: return "IS DISTINCT FROM"
-	case .add: return "+"
-	case .sub: return "-"
-	case .mul: return "*"
-	case .div: return "/"
-	case .mod: return "%"
-	case .concat: return "||"
+	case .any_of:
+		return "OR"
+	case .all_of:
+		return "AND"
+	case .eq:
+		return "="
+	case .ne:
+		return "<>"
+	case .lt:
+		return "<"
+	case .le:
+		return "<="
+	case .gt:
+		return ">"
+	case .ge:
+		return ">="
+	case .is_same:
+		return "IS NOT DISTINCT FROM"
+	case .is_different:
+		return "IS DISTINCT FROM"
+	case .add:
+		return "+"
+	case .sub:
+		return "-"
+	case .mul:
+		return "*"
+	case .div:
+		return "/"
+	case .mod:
+		return "%"
+	case .concat:
+		return "||"
 	}
 }
 
@@ -127,16 +145,18 @@ pub type Call struct {
 }
 
 pub type Item struct {
-	pub value    Expr
-	pub alias    str
+	pub value   Expr
+	pub alias   str
 	// * or table.*
-	pub is_star  bool
-	pub table    str
+	pub is_star bool
+	pub table   str
 	// The expression as written, which names the column when there is no alias.
-	pub text     str
+	pub text    str
 }
 
-pub type Join enum { cross, inner, left }
+pub type Join enum {
+	cross, inner, left
+}
 
 pub type Source struct {
 	pub table str // or a query
@@ -159,7 +179,9 @@ pub type Core struct {
 	pub values      [][]Expr
 }
 
-pub type Nulls enum { standard, first, last }
+pub type Nulls enum {
+	standard, first, last
+}
 
 pub type OrderTerm struct {
 	pub value      Expr
@@ -174,13 +196,13 @@ pub type Cte struct {
 }
 
 pub type Select struct {
-	pub ctes     []Cte
-	pub cores    []Core
+	pub ctes      []Cte
+	pub cores     []Core
 	// union_all[i] says how cores[i + 1] is added.
 	pub union_all []bool
-	pub order_by []OrderTerm
-	pub limit    *Expr
-	pub offset   *Expr
+	pub order_by  []OrderTerm
+	pub limit     *Expr
+	pub offset    *Expr
 }
 
 pub type Assignment struct {
@@ -221,7 +243,9 @@ pub type Delete struct {
 	pub returning []Item
 }
 
-pub type Identity enum { none, always, by_default }
+pub type Identity enum {
+	none, always, by_default
+}
 
 pub type ColumnDef struct {
 	pub name       str
@@ -231,14 +255,20 @@ pub type ColumnDef struct {
 	pub identity   Identity
 }
 
-pub type Action enum { no_action, restrict, cascade, set_null }
+pub type Action enum {
+	no_action, restrict, cascade, set_null
+}
 
 pub fn (a Action) sql() str {
 	switch a {
-	case .no_action: return "NO ACTION"
-	case .restrict: return "RESTRICT"
-	case .cascade: return "CASCADE"
-	case .set_null: return "SET NULL"
+	case .no_action:
+		return "NO ACTION"
+	case .restrict:
+		return "RESTRICT"
+	case .cascade:
+		return "CASCADE"
+	case .set_null:
+		return "SET NULL"
 	}
 }
 
@@ -249,12 +279,12 @@ pub type UniqueDef struct {
 }
 
 pub type ForeignKey struct {
-	pub name      str
-	pub columns   []str
-	pub parent    str
+	pub name           str
+	pub columns        []str
+	pub parent         str
 	pub parent_columns []str // empty for the primary key
-	pub on_delete Action
-	pub on_update Action
+	pub on_delete      Action
+	pub on_update      Action
 }
 
 pub type CheckDef struct {
@@ -287,7 +317,9 @@ pub type Drop struct {
 	pub if_exists bool
 }
 
-pub type AlterKind enum { add_column, drop_column, rename_column, rename_table, restart_identity }
+pub type AlterKind enum {
+	add_column, drop_column, rename_column, rename_table, restart_identity
+}
 
 pub type AlterTable struct {
 	pub table    str

@@ -9,13 +9,13 @@ import (
 
 type Kind enum {
 	end
-	word     // a keyword or name
-	name     // "quoted name"
+	word // a keyword or name
+	name // "quoted name"
 	number
 	text
 	blob
-	param    // $1
-	named    // :name
+	param // $1
+	named // :name
 	symbol
 }
 
@@ -58,7 +58,8 @@ fn tokenize(s str, is_sqlite bool) ([]Token, error) {
 		c := s[i]
 		start := i
 		switch {
-		case c == ' ', c == '\t', c == '\n', c == '\r': i++
+		case c == ' ', c == '\t', c == '\n', c == '\r':
+			i++
 		case c == '-' && i + 1 < n && s[i + 1] == '-':
 			for i < n && s[i] != '\n' {
 				i++

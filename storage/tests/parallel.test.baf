@@ -1,0 +1,168 @@
+import (
+	"atomic"
+	"emsql/dberr"
+	"emsql/storage"
+	"errors"
+	"fmt"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+const groups i64 = 2
+const group_keys i64 = 400
+
+fn group_key(group i64, i i64) []u8 {
+	return []u8(fmt.sprintf("%04d %d", i, group))
+}
+
+// One task writes while others read, with a cache far smaller than the data and
+// a log that starts over all the time. A commit gives all keys of a group the
+// same number, so a page of another version shows as a number that differs.
+fn read_while_writing(max_reader_age_ns i64, max_wal_bytes i64, pause_ns i64) (i64, i64, error) {
+	p := try storage.open("a", storage.Options{
+		page_size: 4096,
+		cache_bytes: 1,
+		checkpoint_pages: 20,
+		max_wal_bytes: max_wal_bytes,
+		max_reader_age_ns: max_reader_age_ns,
+		write_timeout_ns: 10000000000,
+		vfs: storage.new_mem_vfs(),
+	})
+	filler := strings.repeat("x", 900)
+	var root u32
+	committed := make([]atomic.I64, groups)
+	write := (group i64, number i64) error => {
+		tx := try p.begin_write()
+		defer tx.rollback()
+		if root == 0 {
+			root = try storage.create_tree(tx)
+		}
+		for i := range group_keys {
+			try storage.put(tx, root, group_key(group, i), []u8(fmt.sprintf("%08d%s", number, filler)))
+		}
+		try tx.commit()
+		committed[group].store(number)
+		return nil
+	}
+	for group := range groups {
+		try write(group, 1)
+	}
+	var is_over atomic.Bool
+	var reads atomic.I64
+	var expired atomic.I64
+	read := (w i64, round i64) error => {
+		group := (w + round) % groups
+		least := committed[group].load()
+		tx := try p.begin_read()
+		defer tx.rollback()
+		first := ""
+		for i := range group_keys {
+			if round % 3 == 0 && i % 50 == 25 {
+				task.sleep(time.nanoseconds(pause_ns))
+			}
+			b, _ := try storage.get(tx, root, group_key(group, i))
+			number := str(b[:8])
+			if first == "" {
+				first = number
+				if number < fmt.sprintf("%08d", least) {
+					return errors.new("a transaction does not see an earlier commit")
+				}
+			}
+			if number != first {
+				return errors.new("a snapshot has " + first + " and " + number)
+			}
+		}
+		reads.add(1)
+		return nil
+	}
+	try task.scope(s => {
+		for w := range 6 {
+			s.spawn(() error => {
+				for round := 0; !is_over.load(); round++ {
+					read(w, round) catch err {
+						if errors.is(err, dberr.err_timeout()) {
+							expired.add(1)
+							continue
+						}
+						is_over.store(true)
+						return err
+					}
+				}
+				return nil
+			})
+		}
+		s.spawn(() error => {
+			defer is_over.store(true)
+			end := time.monotonic_now() + 700000000
+			for number := 2; time.monotonic_now() < end && !is_over.load(); number++ {
+				try write(number % groups, number)
+			}
+			return nil
+		})
+		return nil
+	})
+	try p.close()
+	return reads.load(), expired.load(), nil
+}
+
+fn test_readers_see_one_snapshot(t *testing.T) void {
+	reads, expired := read_while_writing(1 << 60, 1 << 40, 2000000) catch err {
+		t.error(err.error())
+		return
+	}
+	t.assert(reads > 100, fmt.sprintf("only %d reads", reads))
+	t.equal(expired, 0, "ended transactions")
+}
+
+// Old readers are ended, and must get an error and never a wrong page.
+fn test_old_readers_are_ended(t *testing.T) void {
+	reads, expired := read_while_writing(1000000, 1 << 20, 4000000) catch err {
+		t.error(err.error())
+		return
+	}
+	t.assert(reads > 100 && expired > 10, fmt.sprintf("%d reads, %d ended", reads, expired))
+}
+
+// A reader that started before the log was copied still looks in the log, so
+// the log must not start over until it ends.
+fn test_log_waits_for_its_reader(t *testing.T) void {
+	run := () error => {
+		p := try storage.open("a", storage.Options{
+			page_size: 4096,
+			cache_bytes: 1,
+			checkpoint_pages: 1 << 30,
+			max_wal_bytes: 1 << 40,
+			max_reader_age_ns: 1 << 60,
+			write_timeout_ns: 1000000000,
+			vfs: storage.new_mem_vfs(),
+		})
+		var root u32
+		write := (value str) error => {
+			tx := try p.begin_write()
+			defer tx.rollback()
+			if root == 0 {
+				root = try storage.create_tree(tx)
+			}
+			try storage.put(tx, root, []u8("key"), []u8(value))
+			return tx.commit()
+		}
+		try write("old")
+		reader := try p.begin_read()
+		defer reader.rollback()
+		t.assert(try p.checkpoint(), "the reader has the newest state, so everything can be copied")
+		for range 3 {
+			try write("new")
+			b, _ := try storage.get(reader, root, []u8("key"))
+			t.equal(str(b), "old", "what the reader sees")
+		}
+		reader.rollback()
+		try write("last")
+		t.assert(try p.checkpoint(), "nothing is left in the way")
+		return p.close()
+	}
+	run() catch err {
+		t.error(err.error())
+	}
+}

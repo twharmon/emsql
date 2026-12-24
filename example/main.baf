@@ -1,0 +1,51 @@
+//! Creates a small database, changes it and reads it.
+
+import (
+	"emsql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+type User struct {
+	pub id i64
+	@emsql.col("email")
+	pub address    str
+	pub score      *f64 // nil for NULL
+	pub created_at time.Time
+}
+
+fn main() error {
+	db := try emsql.open("example.emsql")
+	defer db.close()
+
+	try db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE, score REAL CHECK (score >= 0), created_at TIMESTAMP NOT NULL DEFAULT now())")
+
+	try db.write(tx => {
+		upsert := "INSERT INTO users (email, score) VALUES (:email, :score) ON CONFLICT (email) DO UPDATE SET score = excluded.score"
+		try tx.exec(upsert, emsql.named("email", "ada@example.com"), emsql.named("score", 9.5))
+		try tx.exec(upsert, emsql.named("email", "bob@example.com"), emsql.named("score", nil))
+		return nil
+	})
+
+	// The whole transaction is rolled back when it returns an error.
+	err := db.write(tx => {
+		try tx.exec("DELETE FROM users")
+		try tx.exec("INSERT INTO users (email, score) VALUES ($1, $2)", "eve@example.com", -1.0)
+		return nil
+	})
+	if errors.is(err, emsql.err_check()) {
+		fmt.println(err.error())
+	}
+
+	return db.read(tx => {
+		try for u := range emsql.query<User>(tx, "SELECT * FROM users WHERE email LIKE $1 ORDER BY id", "%@example.com") {
+			if u.score == nil {
+				fmt.printf("%d %s has no score\n", u.id, u.address)
+			} else {
+				fmt.printf("%d %s scored %.1f\n", u.id, u.address, *u.score)
+			}
+		}
+		return nil
+	})
+}

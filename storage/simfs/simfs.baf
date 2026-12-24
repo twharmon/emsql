@@ -25,18 +25,18 @@ type Node struct {
 }
 
 pub type SimFs struct {
-	mu        sync.Mutex
-	files     map[str]*Node
-	removed   map[str]*Node // files whose removal is not durable
-	rng       u64
+	mu                  sync.Mutex
+	files               map[str]*Node
+	removed             map[str]*Node // files whose removal is not durable
+	rng                 u64
 	// Fails every operation from this one on, like a machine that has lost power. 0 means never.
-	pub fail_at i64
-	pub ops     i64
+	pub fail_at         i64
+	pub ops             i64
 	// Makes the next sync fail once and drop what it should have written.
 	pub fail_next_sync  bool
 	// Makes the next write fail once, after writing half of the data.
 	pub fail_next_write bool
-	pub syncs   i64
+	pub syncs           i64
 }
 
 pub fn create(seed u64) *SimFs {
@@ -125,7 +125,9 @@ fn (fs *SimFs) survive(node *Node) *Node {
 
 // Flips one bit of a file, as a failing disk might.
 pub fn (fs *SimFs) flip_bit(path str, offset i64) void {
-	node := fs.files[path] or { panic("simfs: no file " + path) }
+	node := fs.files[path] or {
+		panic("simfs: no file " + path)
+	}
 	node.live[offset] = node.live[offset] ^ 16
 }
 
@@ -162,7 +164,9 @@ pub fn (fs *SimFs) remove(path str) error {
 	fs.mu.lock()
 	defer fs.mu.unlock()
 	try fs.step()
-	node := fs.files[path] or { return errors.new("no such file: " + path) }
+	node := fs.files[path] or {
+		return errors.new("no such file: " + path)
+	}
 	if node.is_linked {
 		fs.removed[path] = node
 	}

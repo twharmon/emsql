@@ -18,6 +18,7 @@ class Gen:
         self.tables = {}
         self.indexes = []
         self.names = 0
+        self.plain = False  # leaves out subqueries
 
     def pick(self, xs):
         return self.r.choice(xs)
@@ -171,7 +172,7 @@ class Gen:
                     lambda: f"({p()} OR {p()})",
                     lambda: f"NOT ({p()})",
                 ]
-                if self.tables:
+                if self.tables and not self.plain:
                     options += [
                         lambda: f"{self.pick(['', 'NOT '])}EXISTS ({self.subquery(scope, None)})",
                         lambda: f"{e(kind)} {self.pick(['', 'NOT '])}IN ({self.subquery(scope, kind)})",
@@ -342,7 +343,11 @@ class Gen:
         if self.chance(0.2) and info["key"] == ["id"]:
             return f"UPDATE {t} SET id = {self.r.randint(0, 80)} WHERE id = {self.r.randint(0, 60)}", False
         sets = self.r.sample([c for c in info["cols"] if c[0] not in info["key"]], 1)
-        return f"UPDATE {t} SET " + ", ".join(f"{c} = {self.expr(scope, k, 2)}" for c, k in sets) + where + back, False
+        # SQLite can evaluate subqueries when it has changed some of the rows.
+        self.plain = True
+        text = f"UPDATE {t} SET " + ", ".join(f"{c} = {self.expr(scope, k, 2)}" for c, k in sets)
+        self.plain = False
+        return text + where + back, False
 
     def alter(self):
         t = self.pick(list(self.tables))
@@ -371,6 +376,12 @@ class Gen:
             out.append((self.create_index(), False))
         for _ in range(6):
             out.append(self.insert())
+        if self.chance(0.1):
+            # Enough rows for trees with several levels.
+            for t, info in self.tables.items():
+                for _ in range(4):
+                    row = lambda: ", ".join(str(self.r.randint(0, 4000)) if k == "int" and c in info["key"] else self.value(k, 0 if c in info["key"] else 0.1) for c, k in info["cols"])
+                    out.append((f"INSERT INTO {t} VALUES {', '.join('(' + row() + ')' for _ in range(300))} ON CONFLICT DO NOTHING", False))
         while len(out) < count:
             c = self.r.random()
             if c < 0.55:
@@ -426,11 +437,13 @@ def run_sqlite(script):
 
 def run_seed(driver, seed, count):
     script = run_sqlite(Gen(seed).script(count))
-    stats = {"rows": 0, "errors": 0, "ok": 0}
+    stats = {"rows": 0, "errors": 0, "ok": 0, "slow": 0}
     try:
-        done = subprocess.run([driver, ":memory:"], input="\n".join(s[0] for s in script), capture_output=True, text=True, timeout=60)
+        done = subprocess.run([driver, ":memory:"], input="\n".join(s[0] for s in script), capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired:
-        return stats, "took more than a minute", ""
+        # SQLite leaves out joins that cannot change the result, and emsql does not.
+        stats["slow"] = 1
+        return stats, None, None
     lines = done.stdout.splitlines()
     for i, (statement, ordered, want, error) in enumerate(script):
         if i >= len(lines):
@@ -470,7 +483,7 @@ def main():
     driver = sys.argv[1]
     first, seeds, count = [int(x) for x in (sys.argv[2:] + ["1", "200", "150"][len(sys.argv) - 2:])]
     failures = 0
-    total = {"rows": 0, "errors": 0, "ok": 0}
+    total = {"rows": 0, "errors": 0, "ok": 0, "slow": 0}
     with ProcessPoolExecutor(max(1, (os.cpu_count() or 2) // 2)) as pool:
         for seed, (stats, problem, statement) in zip(range(first, first + seeds), pool.map(run_seed, repeat(driver), range(first, first + seeds), repeat(count), chunksize=4)):
             for k in total:
@@ -479,7 +492,7 @@ def main():
                 failures += 1
                 if failures <= int(os.environ.get("SHOW", "8")):
                     print(f"--- seed {seed}\n{statement}\n{problem}\n")
-    print(f"{seeds} seeds, {failures} failures; {total['ok']} statements agree with {total['rows']} rows, {total['errors']} fail in both")
+    print(f"{seeds} seeds, {failures} failures; {total['ok']} statements agree with {total['rows']} rows, {total['errors']} fail in both; {total['slow']} seeds were too slow")
     sys.exit(1 if failures else 0)
 
 

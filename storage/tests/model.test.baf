@@ -145,7 +145,9 @@ fn test_random_operations_match_a_model(t *testing.T) void {
 			s.spawn(() => errors.wrap(random_ops(u64(seed) + 1), "seed " + strconv.itoa(seed)))
 		}
 		return nil
-	}) catch err { t.error(err.error()) }
+	}) catch err {
+		t.error(err.error())
+	}
 }
 
 // Runs commits until the power fails at operation fail_at. Whatever is on the
@@ -245,7 +247,9 @@ fn test_every_crash_point_recovers(t *testing.T) void {
 			})
 		}
 		return nil
-	}) catch err { t.error(err.error()) }
+	}) catch err {
+		t.error(err.error())
+	}
 }
 
 fn put_all(db *storage.Pager, root u32, tag str, n i64) error {
@@ -311,7 +315,9 @@ fn snapshots() error {
 }
 
 fn test_readers_keep_their_snapshot(t *testing.T) void {
-	snapshots() catch err { t.error(err.error()) }
+	snapshots() catch err {
+		t.error(err.error())
+	}
 }
 
 fn old_reader() error {
@@ -340,7 +346,9 @@ fn old_reader() error {
 }
 
 fn test_old_readers_do_not_stop_checkpoints(t *testing.T) void {
-	old_reader() catch err { t.error(err.error()) }
+	old_reader() catch err {
+		t.error(err.error())
+	}
 }
 
 fn concurrent() error {
@@ -379,7 +387,9 @@ fn concurrent() error {
 }
 
 fn test_concurrent_readers_and_writers(t *testing.T) void {
-	concurrent() catch err { t.error(err.error()) }
+	concurrent() catch err {
+		t.error(err.error())
+	}
 }
 
 fn fifo() error {
@@ -422,7 +432,9 @@ fn fifo() error {
 }
 
 fn test_writers_queue_in_order(t *testing.T) void {
-	fifo() catch err { t.error(err.error()) }
+	fifo() catch err {
+		t.error(err.error())
+	}
 }
 
 fn faults() error {
@@ -456,7 +468,9 @@ fn faults() error {
 }
 
 fn test_failed_writes_and_syncs(t *testing.T) void {
-	faults() catch err { t.error(err.error()) }
+	faults() catch err {
+		t.error(err.error())
+	}
 }
 
 fn bit_rot() error {
@@ -485,5 +499,7 @@ fn bit_rot() error {
 }
 
 fn test_every_flipped_bit_is_found(t *testing.T) void {
-	bit_rot() catch err { t.error(err.error()) }
+	bit_rot() catch err {
+		t.error(err.error())
+	}
 }
