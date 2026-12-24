@@ -15,7 +15,12 @@ pub type Database struct {
 	schema   atomic.Pointer<Schema>
 	mu       sync.Mutex // guards prepared
 	prepared map[str]*Prepared
+	// What transactions leave for later ones. Each looks in one place only: those
+	// that write in the last, and the others in one that is likely to be free.
+	kept     [lanes + 1]atomic.Pointer<Kept>
 }
+
+const lanes i64 = 32
 
 const max_prepared i64 = 500
 
@@ -30,6 +35,7 @@ pub type Prepared struct {
 	plan             Plan
 	caches           i64
 	names            []str // of the columns
+	source           str // empty if it is not in the cache
 }
 
 // Returns the names of the parameters in order, or nil if they are numbered.
@@ -102,8 +108,16 @@ pub type Txn struct {
 	is_schema_changed bool
 	is_deferred       bool
 	deferred          []KeyCheck
-	// Of statements that ran before. Those that run again need little new memory.
-	idle              []*Run
+	kept              *Kept // nil after the end
+}
+
+// Kept is memory for statements that ran before, in this transaction or an
+// earlier one, so that they need little new memory when they run again.
+type Kept struct {
+	runs   []*Run
+	// For statements that end before the next one starts.
+	params []types.Value
+	rows   Rows
 }
 
 const max_idle i64 = 8
@@ -119,11 +133,72 @@ pub fn (db *Database) begin(is_write bool) (*Txn, error) {
 		tx.rollback()
 		return nil, err
 	}
-	return &Txn{db: db, tx: tx, schema: s}, nil
+	kept := db.kept_by(tx).swap(nil)
+	if kept == nil {
+		kept = &Kept{}
+	}
+	return &Txn{db: db, tx: tx, schema: s, kept: kept}, nil
+}
+
+fn (db *Database) kept_by(tx *storage.Tx) *atomic.Pointer<Kept> {
+	if tx.is_writable {
+		return &db.kept[lanes]
+	}
+	return &db.kept[tx.lane(lanes)]
 }
 
 pub fn (x *Txn) rollback() void {
+	x.leave_kept()
 	x.tx.rollback()
+}
+
+// Leaves the memory of statements to later transactions. Plans for a schema that
+// this transaction changed are of no use to them, or even wrong.
+fn (x *Txn) leave_kept() void {
+	k := x.kept
+	x.kept = nil
+	if k == nil || x.is_schema_changed {
+		return
+	}
+	k.rows = Rows{}
+	for i := range len(k.params) {
+		k.params[i] = .null
+	}
+	for _, r := range k.runs {
+		r.set_tx(nil)
+	}
+	x.db.kept_by(x.tx).store(k)
+}
+
+fn (r *Run) set_tx(tx *storage.Tx) void {
+	r.tx = tx
+	if r.core == nil {
+		return
+	}
+	for i := range len(r.core.levels) {
+		if c := r.core.levels[i].cursor; c != nil {
+			c.set_tx(tx)
+		}
+	}
+}
+
+// Returns memory for n parameters of a statement that ends before the next starts.
+pub fn (x *Txn) short_params(n i64) []types.Value {
+	if x.kept == nil {
+		return make([]types.Value, n)
+	}
+	if len(x.kept.params) < n {
+		x.kept.params = make([]types.Value, n)
+	}
+	return x.kept.params[:n]
+}
+
+// Returns a result for a statement that ends before the next starts.
+pub fn (x *Txn) short_rows() *Rows {
+	if x.kept == nil {
+		return &Rows{}
+	}
+	return &x.kept.rows
 }
 
 pub fn (x *Txn) commit() error {
@@ -133,6 +208,7 @@ pub fn (x *Txn) commit() error {
 			return err
 		}
 	}
+	x.leave_kept()
 	try x.tx.commit()
 	if x.is_schema_changed {
 		x.db.publish(x.schema)
@@ -164,10 +240,14 @@ fn (x *Txn) new_run(params []types.Value) *Run {
 
 // Returns a Run for a statement, if possible the one from the last time.
 fn (x *Txn) take_run(p *Prepared, params []types.Value) *Run {
-	for i, r := range x.idle {
+	k := x.kept
+	for i, r := range k.runs {
 		if r.prepared == p {
-			x.idle[i] = x.idle[len(x.idle) - 1]
-			x.idle = x.idle[:len(x.idle) - 1]
+			k.runs[i] = k.runs[len(k.runs) - 1]
+			k.runs = k.runs[:len(k.runs) - 1]
+			if r.tx == nil {
+				r.set_tx(x.tx)
+			}
 			r.params = params
 			r.schema = x.schema
 			r.now = time.now().unix_nano()
@@ -184,6 +264,10 @@ fn (x *Txn) take_run(p *Prepared, params []types.Value) *Run {
 
 // Keeps the Run of a statement that is done, without its results.
 fn (x *Txn) give_back(r *Run) void {
+	k := x.kept
+	if k == nil {
+		return
+	}
 	for i := range len(r.cache) {
 		r.cache[i] = nil
 	}
@@ -193,17 +277,27 @@ fn (x *Txn) give_back(r *Run) void {
 	if cap(r.encoded) > 1 << 16 {
 		r.encoded = nil
 	}
-	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, changes: r.changes, cache: r.cache}
-	if len(x.idle) == max_idle {
-		x.idle = slices.delete(x.idle, 0, 1)
+	for i := range len(r.row) {
+		r.row[i] = .null
 	}
-	x.idle = append(x.idle, r)
+	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, changes: r.changes, cache: r.cache, key: r.key, entry: r.entry, row: r.row}
+	if len(k.runs) == max_idle {
+		k.runs = slices.delete(k.runs, 0, 1)
+	}
+	k.runs = append(k.runs, r)
 }
 
 // Returns the plan for a statement, from the cache if possible.
 pub fn (x *Txn) prepare(source str) (*Prepared, error) {
 	db := x.db
 	if !x.is_schema_changed {
+		if x.kept != nil {
+			for _, r := range x.kept.runs {
+				if r.prepared.source == source && r.prepared.version == x.schema.version {
+					return r.prepared, nil
+				}
+			}
+		}
 		db.mu.lock()
 		known := db.prepared[source] or nil
 		db.mu.unlock()
@@ -220,6 +314,7 @@ pub fn (x *Txn) prepare(source str) (*Prepared, error) {
 			if len(db.prepared) >= max_prepared {
 				db.prepared = make(map[str]*Prepared)
 			}
+			p.source = source
 			db.prepared[source] = p
 			db.mu.unlock()
 		}
@@ -341,39 +436,46 @@ pub fn (r *Rows) next() ([]types.Value, error) {
 // a read transaction are found as they are asked for; a write transaction finds
 // them all first, so later changes do not disturb them.
 pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
+	out := &Rows{}
+	try x.execute_into(p, params, out)
+	return out, nil
+}
+
+// Like execute, with the memory for the result.
+pub fn (x *Txn) execute_into(p *Prepared, params []types.Value, out *Rows) error {
 	if !x.tx.is_open() {
-		return nil, dberr.new(.misuse, "the transaction has ended")
+		return dberr.new(.misuse, "the transaction has ended")
 	}
 	if len(params) != p.parsed.param_count {
-		return nil, dberr.new(.misuse, "the statement needs " + plural(p.parsed.param_count, "parameter") + " but got " + plural(len(params), "value"))
+		return dberr.new(.misuse, "the statement needs " + plural(p.parsed.param_count, "parameter") + " but got " + plural(len(params), "value"))
 	}
 	if p.version != x.schema.version {
 		p = try x.plan(p.parsed)
 	}
 	if p.is_write && !x.tx.is_writable {
-		return nil, dberr.new(.read_only, "a read transaction cannot change the database; use a write transaction")
+		return dberr.new(.read_only, "a read transaction cannot change the database; use a write transaction")
 	}
 	run := x.take_run(p, params)
-	out := &Rows{columns: p.columns, names: p.names, txn: x}
+	*out = Rows{columns: p.columns, names: p.names, txn: x}
 	switch p.plan {
 	case .explain(lines):
 		for _, line := range lines {
 			out.buffer = append(out.buffer, []types.Value{.text(line)})
 		}
-		return out, nil
+		return nil
 	case .select(plan):
 		try out.query.open(plan, run, nil)
 		out.query.is_whole = true
 		if !x.tx.is_writable {
 			out.is_open = true
 			out.run = run
-			return out, nil
+			return nil
 		}
 		for {
 			row := try out.query.next()
 			if row == nil {
 				x.give_back(run)
-				return out, nil
+				return nil
 			}
 			out.buffer = append(out.buffer, row)
 		}
@@ -383,7 +485,7 @@ pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 		for _, problem := range try x.integrity_check() {
 			out.buffer = append(out.buffer, []types.Value{.text(problem)})
 		}
-		return out, nil
+		return nil
 	}
 
 	saved := *x
@@ -391,10 +493,10 @@ pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 	x.change(p, run, out) catch err {
 		x.tx.undo_statement()
 		*x = saved
-		return nil, err
+		return err
 	}
 	x.give_back(run)
-	return out, nil
+	return nil
 }
 
 fn (x *Txn) change(p *Prepared, run *Run, out *Rows) error {

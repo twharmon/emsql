@@ -90,8 +90,11 @@ fn set_child(page []u8, i i64, no u32) void {
 }
 
 // Moves all cells to the end of the page, so its free space is in one piece.
-fn compact_page(page []u8) void {
-	old := make([]u8, len(page))
+fn (tx *Tx) compact_page(page []u8) void {
+	if len(tx.scratch) != len(page) {
+		tx.scratch = make([]u8, len(page))
+	}
+	old := tx.scratch
 	copy(old, page)
 	top := len(page)
 	for i := range cell_count(page) {
@@ -106,13 +109,13 @@ fn compact_page(page []u8) void {
 }
 
 // Inserts a cell before cell i. Returns false if it does not fit.
-fn insert_cell(page []u8, i i64, cell []u8) bool {
+fn (tx *Tx) insert_cell(page []u8, i i64, cell []u8) bool {
 	if free_space(page) < len(cell) + 2 {
 		return false
 	}
 	n := cell_count(page)
 	if get_u16(page, 12) - page_header - n * 2 < len(cell) + 2 {
-		compact_page(page)
+		tx.compact_page(page)
 	}
 	top := get_u16(page, 12) - len(cell)
 	copy(page[top:], cell)
@@ -258,18 +261,44 @@ pub fn create_tree(tx *Tx) (u32, error) {
 
 // Returns the value of key and whether there is one.
 pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
-	page := try tx.node(root)
-	for depth := 0; page[8] == type_interior; depth++ {
-		if depth > max_depth {
-			return nil, false, corrupt("a tree has a loop")
-		}
-		page = try tx.node(child_at(page, search_interior(page, key)))
-	}
+	page := try find_leaf(tx, root, key)
 	i, found := search_leaf(page, key)
 	if !found {
 		return nil, false, nil
 	}
 	return try cell_value(tx, page, i), true, nil
+}
+
+// Returns the leaf that has key, if any does.
+fn find_leaf(tx *Tx, root u32, key []u8) ([]u8, error) {
+	tx.lookups++
+	page := try tx.tree_page(root)
+	for depth := 0; page[8] == type_interior; depth++ {
+		if depth > max_depth {
+			return nil, corrupt("a tree has a loop")
+		}
+		page = try tx.tree_page(child_at(page, search_interior(page, key)))
+	}
+	return page, nil
+}
+
+// Like node, but remembers interior pages.
+fn (tx *Tx) tree_page(no u32) ([]u8, error) {
+	if tx.is_writable {
+		return tx.node(no)
+	}
+	at := i64(no) & (max_upper - 1)
+	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && !tx.is_expired.load() {
+		return tx.upper[at].page, nil
+	}
+	page := try tx.node(no)
+	if tx.lookups > 1 && page[8] == type_interior {
+		if tx.upper == nil {
+			tx.upper = make([]Upper, max_upper)
+		}
+		tx.upper[at] = Upper{no: no, page: page}
+	}
+	return page, nil
 }
 
 // Returns the value of a leaf cell. It shares the page's memory if it has no overflow.
@@ -381,6 +410,44 @@ type Step struct {
 	idx i64
 }
 
+// Finger remembers where a value was found, for lookups that are likely to be
+// close to each other. Use one for a single tree and transaction.
+pub type Finger struct {
+	page []u8
+	idx  i64
+}
+
+// Like `get`, but looks near the last value first.
+pub fn get_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, bool, error) {
+	if tx.is_writable {
+		// The page may have changed since.
+		return get(tx, root, key)
+	}
+	if f.page != nil && !tx.is_done && !tx.is_expired.load() {
+		n := cell_count(f.page)
+		if f.idx + 1 < n && bytes.compare(cell_key(f.page, f.idx + 1), key) == 0 {
+			f.idx++
+			return try cell_value(tx, f.page, f.idx), true, nil
+		}
+		if bytes.compare(key, cell_key(f.page, 0)) >= 0 && bytes.compare(key, cell_key(f.page, n - 1)) <= 0 {
+			i, found := search_leaf(f.page, key)
+			if !found {
+				return nil, false, nil
+			}
+			f.idx = i
+			return try cell_value(tx, f.page, i), true, nil
+		}
+	}
+	page := try find_leaf(tx, root, key)
+	i, found := search_leaf(page, key)
+	if !found {
+		return nil, false, nil
+	}
+	f.page = page
+	f.idx = i
+	return try cell_value(tx, page, i), true, nil
+}
+
 // Finds the leaf for key. The last step is the position there. The path is valid
 // until the next call.
 fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
@@ -471,7 +538,7 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 		if page == nil {
 			page = try tx.get_mut(step.no)
 		}
-		if insert_cell(page, step.idx, cell) {
+		if tx.insert_cell(page, step.idx, cell) {
 			return nil
 		}
 		if level == 0 {
@@ -493,7 +560,7 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 			is_last = path[i].idx == cell_count(above)
 		}
 		right_no, right := try tx.alloc(page[8])
-		separator := split_page(page, right, step.idx, cell, is_last)
+		separator := tx.split_page(page, right, step.idx, cell, is_last)
 		level--
 		parent := try tx.get_mut(path[level].no)
 		set_child(parent, path[level].idx, right_no)
@@ -504,7 +571,7 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 // Divides the cells of page and the new one at position idx between page and
 // the empty page right. Returns the key that separates them. With is_append,
 // page stays full, so that ascending inserts leave no gaps.
-fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
+fn (tx *Tx) split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
 	old := make([]u8, len(page))
 	copy(old, page)
 	n := cell_count(old)
@@ -536,13 +603,13 @@ fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
 	last_child := get_u32(old, 16)
 	init_page(page, old[8])
 	for i := range cut {
-		insert_cell(page, i, cells[i]) or {
+		tx.insert_cell(page, i, cells[i]) or {
 			panic("storage: a split page is too full")
 		}
 	}
 	if is_leaf {
 		for i := cut; i <= n; i++ {
-			insert_cell(right, i - cut, cells[i]) or {
+			tx.insert_cell(right, i - cut, cells[i]) or {
 				panic("storage: a split page is too full")
 			}
 		}
@@ -552,7 +619,7 @@ fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
 	put_u32(page, 16, get_u32(cells[cut], 0))
 	put_u32(right, 16, last_child)
 	for i := cut + 1; i <= n; i++ {
-		insert_cell(right, i - cut - 1, cells[i]) or {
+		tx.insert_cell(right, i - cut - 1, cells[i]) or {
 			panic("storage: a split page is too full")
 		}
 	}
@@ -635,13 +702,13 @@ fn merge_with_sibling(tx *Tx, above Step, no u32) (bool, error) {
 		left_page = try tx.get_mut(left_no)
 		at := cell_count(left_page)
 		if is_interior {
-			_ = insert_cell(left_page, at, make_interior_cell(get_u32(left_page, 16), cell_key(parent, left)))
+			_ = tx.insert_cell(left_page, at, make_interior_cell(get_u32(left_page, 16), cell_key(parent, left)))
 			put_u32(left_page, 16, get_u32(right_page, 16))
 			at++
 		}
 		for i := range cell_count(right_page) {
 			from := cell_at(right_page, i)
-			_ = insert_cell(left_page, at + i, right_page[from:from + cell_size(right_page, from)])
+			_ = tx.insert_cell(left_page, at + i, right_page[from:from + cell_size(right_page, from)])
 		}
 		changed := try tx.get_mut(above.no)
 		set_child(changed, left + 1, left_no)

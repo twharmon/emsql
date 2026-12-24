@@ -11,8 +11,9 @@ import (
 // ---- Plans ----
 
 type SetColumn struct {
-	column i64
-	value  *Node
+	column   i64
+	value    *Node
+	is_given bool // a constant or parameter, which shares no memory with a page
 }
 
 type InsertPlan struct {
@@ -79,7 +80,13 @@ fn (b *Binder) set_columns(s *Scope, t *Table, list []sql.Assignment) ([]SetColu
 		}
 		n := try b.expr(s, a.value)
 		try check_assignable(n.kind, t, column)
-		out = append(out, SetColumn{column: column, value: n})
+		is_given := false
+		switch n.op {
+		case .constant, .param:
+			is_given = true
+		default:
+		}
+		out = append(out, SetColumn{column: column, value: n, is_given: is_given})
 	}
 	return out, nil
 }
@@ -294,6 +301,18 @@ fn unique_error(t *Table, index *Index, row []types.Value) error {
 	}
 }
 
+// Like t.row_key, in memory that is lost with the next key.
+fn (r *Run) row_key(t *Table, row []types.Value) []u8 {
+	r.key = t.append_row_key(r.key[:0], row)
+	return r.key
+}
+
+// Like entry_key, in memory that is lost with the next entry.
+fn (r *Run) entry_key(index *Index, row []types.Value, key []u8) []u8 {
+	r.entry = append(index.append_prefix(r.entry[:0], row), ...key)
+	return r.entry
+}
+
 fn entry_key(index *Index, row []types.Value, key []u8) []u8 {
 	return append(index.prefix(row), ...key)
 }
@@ -307,7 +326,7 @@ fn (r *Run) put_row(t *Table, key []u8, row []types.Value) error {
 // Stores a new row and its index entries. With only_new, the result is false if
 // there is a row with the same primary key, and nothing changes.
 fn (r *Run) store_row(t *Table, row []types.Value, only_new bool) (bool, error) {
-	key := t.row_key(row)
+	key := r.row_key(t, row)
 	if only_new {
 		r.encoded = types.append_row(r.encoded[:0], row)
 		if !(try storage.add(r.tx, t.root, key, r.encoded)) {
@@ -318,7 +337,7 @@ fn (r *Run) store_row(t *Table, row []types.Value, only_new bool) (bool, error) 
 	}
 	for _, index := range t.indexes {
 		if try index.covers_row(r, row) {
-			try storage.put(r.tx, index.root, entry_key(index, row, key), nil)
+			try storage.put(r.tx, index.root, r.entry_key(index, row, key), nil)
 		}
 	}
 	r.note_child(t, row, nil)
@@ -352,24 +371,25 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 	for _, c := range changes {
 		try r.check_row(t, c.row)
 	}
-	for _, c := range changes {
+	for i := range len(changes) {
+		c := &changes[i]
 		for _, index := range t.indexes {
 			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.old)) {
 				continue
 			}
-			old_key := t.row_key(c.old)
-			before := entry_key(index, c.old, old_key)
+			before := r.entry_key(index, c.old, r.row_key(t, c.old))
 			if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
 				continue
 			}
 			_ = try storage.remove(r.tx, index.root, before)
 		}
 		if !is_same_in(c.old, c.row, t.primary_key) {
-			_ = try storage.remove(r.tx, t.root, t.row_key(c.old))
+			_ = try storage.remove(r.tx, t.root, r.row_key(t, c.old))
 		}
 	}
-	for _, c := range changes {
-		new_key := t.row_key(c.row)
+	for i := range len(changes) {
+		c := &changes[i]
+		new_key := r.row_key(t, c.row)
 		if !is_same_in(c.old, c.row, t.primary_key) && (try r.find_same(t, nil, c.row)) != nil {
 			return unique_error(t, nil, c.row)
 		}
@@ -377,7 +397,7 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.row)) {
 				continue
 			}
-			entry := entry_key(index, c.row, new_key)
+			entry := r.entry_key(index, c.row, new_key)
 			_, is_there := try storage.get(r.tx, index.root, entry)
 			if is_there {
 				continue
@@ -396,13 +416,13 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 
 fn (r *Run) delete_rows(t *Table, rows [][]types.Value) error {
 	for _, row := range rows {
-		key := t.row_key(row)
+		key := r.row_key(t, row)
 		if !(try storage.remove(r.tx, t.root, key)) {
 			continue
 		}
 		for _, index := range t.indexes {
 			if try index.covers_row(r, row) {
-				_ = try storage.remove(r.tx, index.root, entry_key(index, row, key))
+				_ = try storage.remove(r.tx, index.root, r.entry_key(index, row, key))
 			}
 		}
 		r.note_parent(t, row, nil)
@@ -700,6 +720,9 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 	} else {
 		x := try open_select(p.query, r, nil)
 		x.is_whole = true
+		if len(p.query.cores) == 1 && len(p.query.cores[0].values) > 0 {
+			x.is_values = true
+		}
 		for {
 			row := try x.next()
 			if row == nil {
@@ -709,7 +732,11 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 		}
 	}
 	for _, values := range source {
-		row := make([]types.Value, len(t.columns))
+		if len(r.row) != len(t.columns) {
+			// Columns without a value stay NULL, as a statement always gives the same ones.
+			r.row = make([]types.Value, len(t.columns))
+		}
+		row := r.row
 		for i, c := range p.columns {
 			row[c] = try convert_for(values[i], t, c)
 		}
@@ -800,9 +827,13 @@ fn (r *Run) find_conflict(p *InsertPlan, row []types.Value) ([]u8, *Index, error
 }
 
 fn new_row(t *Table, set []SetColumn, old []types.Value, f *Frame) ([]types.Value, error) {
-	row := append([]types.Value{}, ...old)
+	row := slices.clone(old)
 	for _, s := range set {
-		row[s.column] = types.own(try convert_for(try eval(s.value, f), t, s.column))
+		v := try convert_for(try eval(s.value, f), t, s.column)
+		if !s.is_given {
+			v = types.own(v)
+		}
+		row[s.column] = v
 	}
 	return row, nil
 }
@@ -814,7 +845,14 @@ fn (r *Run) add_returning(nodes []*Node, row []types.Value, out *Rows) error {
 	f := &Frame{run: r, regs: row}
 	result := make([]types.Value, len(nodes))
 	for i, n := range nodes {
-		result[i] = try eval(n, f)
+		v := try eval(n, f)
+		switch v {
+		case .blob:
+			// The caller can change it, and it may be a constant of the plan.
+			v = types.own(v)
+		default:
+		}
+		result[i] = v
 	}
 	out.buffer = append(out.buffer, result)
 	return nil

@@ -243,7 +243,7 @@ pub fn (tx *Tx) rollback() void {
 
 // Runs one statement. If it fails, the transaction is as it was before, and can go on.
 pub fn (tx *Tx) exec(statement str, args ...any) (Result, error) {
-	rows := try tx.start(statement, args)
+	rows := try tx.start_short(statement, args)
 	return Result{rows_affected: rows.affected}, nil
 }
 
@@ -277,7 +277,16 @@ fn in_statement(err error, text str) error {
 
 fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
 	p := try tx.txn.prepare(statement)
-	return tx.txn.execute(p, try to_params(p, args))
+	return tx.txn.execute(p, try to_params(p, args, make([]Value, len(args))))
+}
+
+// Like start, for a statement that ends before the next one starts.
+fn (tx *Tx) start_short(statement str, args []any) (*engine.Rows, error) {
+	p := try tx.txn.prepare(statement)
+	params := try to_params(p, args, tx.txn.short_params(len(args)))
+	rows := tx.txn.short_rows()
+	try tx.txn.execute_into(p, params, rows)
+	return rows, nil
 }
 
 // Returns the rows of a statement. The statement runs when the loop over them

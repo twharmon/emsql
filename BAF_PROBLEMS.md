@@ -19,7 +19,21 @@ shared among the tasks:
 
 0.0.18 helped a lot below 4 KiB. From 1 KiB on, more tasks still bring little, and 8 do less than 4.
 
-**In emsql:** it matters little now. 8 tasks that read one row per transaction do 5 times as much as one.
+**In emsql:** not a reason why it trails SQLite in C. A copy of the runtime that counts allocations by size shows:
+
+| Allocations per operation | Of 1 KiB or more | All |
+|---|---|---|
+| Read a row in a transaction of its own, with 1 or 8 tasks | 0 | 12 to 13 |
+| Read a row by key | 0 | 4 |
+| Scan or join, per row | 0 | 0 |
+| Update a row | 0.01 | 7 |
+| Insert a row | 0.07 | 8 |
+
+Only one task writes at a time, so the larger buffers of inserts and updates never compete.
+
+Small allocations do not scale fully either: one of 64 bytes takes about 9 ns with one task, and 23 ns in each of 8. That is
+at most a tenth of the time of parallel reads, in which emsql is ahead of SQLite in C with 8 tasks. It was more when each
+transaction made 24 allocations.
 
 ## 2. A higher GC goal makes large allocations slower
 
@@ -60,4 +74,37 @@ bytes in each call, also to return a constant, which took 12 % of a scan.
 It would help to clear only what the way taken needs, or not to inline a function where that makes the frame much larger.
 
 **In emsql:** the larger cases of the evaluator are functions with `@hint.no_inline()`, and those that make errors have
-`@hint.cold()`.
+`@hint.cold()`. The function that reads the next row of a table is divided too: 28 % of the instructions that ran in it only
+cleared the frame.
+
+## 4. A loop variable goes to the heap when a method takes its address
+
+```
+@hint.no_inline()
+fn (p *Pair) sum() i64 {
+	return p.a[0] + p.b[0]
+}
+
+for _, p := range pairs {
+	total += p.sum()
+}
+```
+
+`sum` keeps nothing, yet each round allocates twice. `baf check --report-escapes` calls it a "per-iteration box":
+
+| | Time per round | Allocations |
+|---|---|---|
+| `p.sum()` with the receiver `p *Pair` | 19.9 ns | 2 |
+| `pairs[i].sum()` | 9.0 ns | 0 |
+| `p.sum()` with the receiver `p Pair` | 9.6 ns | 0 |
+
+Escape analysis finds that `pairs[i].sum()` is harmless, and could do so here.
+
+**In emsql:** updating a row did this four times. The loops say `c := &changes[i]` now.
+
+## 5. `defer` allocates
+
+`defer b.mu.unlock()` puts the call on the heap, "retained until defer runs". Locking, adding 1 and unlocking takes 11.6 ns,
+and 22.3 ns with `defer`. A `defer` outside of loops runs at most once, so it could have a place in the stack frame.
+
+**In emsql:** starting a read transaction unlocks without `defer`.

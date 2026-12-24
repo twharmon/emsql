@@ -31,9 +31,9 @@ pub fn named(name str, value any) any {
 	return NamedArg{name: name, value: value}
 }
 
-fn to_params(p *engine.Prepared, args []any) ([]Value, error) {
+// Puts the values of args into out, which has the same length.
+fn to_params(p *engine.Prepared, args []any, out []Value) ([]Value, error) {
 	names := p.param_names()
-	out := make([]Value, len(args))
 	if len(names) == 0 {
 		for i, a := range args {
 			switch type a {
@@ -124,7 +124,7 @@ fn to_value(a any, at i64, name str) (Value, error) {
 		}
 		return .timestamp(ns), nil
 	case Value:
-		return check_value(v, at, name)
+		return check_value(types.own(v), at, name)
 	case i32:
 		return .integer(i64(v)), nil
 	case i16:
@@ -347,7 +347,7 @@ pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 // Returns the first row, or `err_no_rows()`.
 pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 	var out T
-	rows := try tx.start(statement, args)
+	rows := try tx.start_short(statement, args)
 	s := try new_scanner<T>(rows)
 	rows.reuse_rows()
 	row := try rows.next()

@@ -121,6 +121,10 @@ pub type Run struct {
 	core     *CoreRun // the main one of the statement
 	encoded  []u8
 	changes  []RowChange
+	// Memory for the key of a row, for an index entry, and for a row to insert.
+	key      []u8
+	entry    []u8
+	row      []types.Value
 }
 
 type SubResult struct {
@@ -240,26 +244,57 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 }
 
 // The rest of eval. Baf clears the stack frame of a function in each call, which
-// costs more than most cases need, so those that need a large one are apart.
+// costs more than most cases need, so this only chooses, and each case that needs
+// memory is a function of its own. See BAF_PROBLEMS.md.
 @hint.no_inline()
 fn compute(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {
-	case .slot, .constant, .param:
-		return eval(n, f)
+	case .compare(c):
+		return eval_compare(c, f)
+	case .all_of(p):
+		return eval_all_of(p, f)
+	case .any_of(p):
+		return eval_any_of(p, f)
+	case .arith(c):
+		return eval_arith(c, f)
+	case .like(l):
+		return eval_like(l, f)
+	case .null_test(t):
+		return eval_null_test(t, f)
+	default:
+		return compute_other(n, f)
+	}
+}
+
+@hint.no_inline()
+fn eval_compare(c *Compute, f *Frame) (types.Value, error) {
+	a := try eval(c.left, f)
+	b := try eval(c.right, f)
+	return compare_values(c.op, a, b)
+}
+
+@hint.no_inline()
+fn eval_arith(c *Compute, f *Frame) (types.Value, error) {
+	a := try eval(c.left, f)
+	b := try eval(c.right, f)
+	return arithmetic(c.op, a, b)
+}
+
+@hint.no_inline()
+fn eval_null_test(t *NullTest, f *Frame) (types.Value, error) {
+	v := try eval(t.value, f)
+	return .boolean(v.is_null() != t.is_negated), nil
+}
+
+@hint.no_inline()
+fn compute_other(n *Node, f *Frame) (types.Value, error) {
+	switch n.op {
 	case .outer(o):
 		at := f
 		for range o.depth {
 			at = at.outer
 		}
 		return at.regs[o.slot], nil
-	case .compare(c):
-		a := try eval(c.left, f)
-		b := try eval(c.right, f)
-		return compare_values(c.op, a, b)
-	case .all_of(p):
-		return eval_all_of(p, f)
-	case .any_of(p):
-		return eval_any_of(p, f)
 	case .invert(x):
 		v := try eval(x, f)
 		switch v {
@@ -287,15 +322,8 @@ fn compute(n *Node, f *Frame) (types.Value, error) {
 			return .null, not_comparable(a.type_of(), b.type_of())
 		}
 		return .boolean((types.compare(a, b) == 0) == (c.op == .is_same)), nil
-	case .arith(c):
-		a := try eval(c.left, f)
-		b := try eval(c.right, f)
-		return arithmetic(c.op, a, b)
 	case .concat(p):
 		return eval_concat(p, f)
-	case .null_test(t):
-		v := try eval(t.value, f)
-		return .boolean(v.is_null() != t.is_negated), nil
 	case .in_list(l):
 		return eval_in_list(l, f)
 	case .in_query(q):
@@ -304,14 +332,14 @@ fn compute(n *Node, f *Frame) (types.Value, error) {
 		return eval_exists(q, f)
 	case .scalar(q):
 		return eval_scalar(q, f)
-	case .like(l):
-		return eval_like(l, f)
 	case .case_when(c):
 		return eval_case(c, f)
 	case .cast(x):
 		return cast_value(try eval(x, f), n.kind)
 	case .call(c):
 		return eval_call(c, f)
+	default:
+		return eval(n, f)
 	}
 }
 
@@ -497,6 +525,11 @@ fn compare_values(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, e
 		}
 	default:
 	}
+	return compare_others(op, a, b)
+}
+
+@hint.no_inline()
+fn compare_others(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error) {
 	if a.is_null() || b.is_null() {
 		return .null, nil
 	}
@@ -564,6 +597,7 @@ fn division_by_zero() error {
 	return dberr.new(.out_of_range, "division by zero")
 }
 
+@hint.no_inline()
 fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error) {
 	if a.is_null() || b.is_null() {
 		return .null, nil

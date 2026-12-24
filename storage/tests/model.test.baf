@@ -374,6 +374,8 @@ fn old_reader() error {
 	try put_all(db, root, "old", 300)
 	rd := try db.begin_read()
 	try expect_all(rd, root, "old", 300)
+	finger := &storage.Finger{}
+	_, _ = try storage.get_near(rd, root, []u8("key5"), finger)
 	time.sleep(time.milliseconds(5))
 	for i := range 60 {
 		try put_all(db, root, "new" + strconv.itoa(i), 300)
@@ -381,6 +383,10 @@ fn old_reader() error {
 	err := expect_all(rd, root, "old", 300)
 	if !errors.is(err, dberr.err_timeout()) {
 		return errors.new("expected a timeout")
+	}
+	_, _, late := storage.get_near(rd, root, []u8("key5"), finger)
+	if !errors.is(late, dberr.err_timeout()) {
+		return errors.new("expected a timeout near the last row too")
 	}
 	rd.rollback()
 	if db.stats().wal_pages > 200 {

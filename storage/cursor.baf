@@ -16,17 +16,29 @@ pub fn new_cursor(tx *Tx, root u32) *Cursor {
 	return &Cursor{tx: tx, root: root, levels: make([]Level, 0, 4)}
 }
 
+// Prepares a cursor for use with tx, or lets go of all pages if that is nil.
+pub fn (c *Cursor) set_tx(tx *Tx) void {
+	c.tx = tx
+	c.is_valid = false
+	all := c.levels[:cap(c.levels)]
+	for i := range len(all) {
+		all[i] = {}
+	}
+	c.levels = all[:0]
+}
+
 fn (c *Cursor) push(no u32) ([]u8, error) {
 	if len(c.levels) > max_depth {
 		return nil, corrupt("a tree has a loop")
 	}
-	page := try c.tx.node(no)
+	page := try c.tx.tree_page(no)
 	c.levels = append(c.levels, Level{page: page})
 	return page, nil
 }
 
 // Moves to the first key that is at least key.
 pub fn (c *Cursor) seek(key []u8) error {
+	c.tx.lookups++
 	c.levels = c.levels[:0]
 	c.is_valid = false
 	no := c.root

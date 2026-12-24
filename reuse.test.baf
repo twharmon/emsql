@@ -1,4 +1,6 @@
 import (
+	"errors"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -145,6 +147,9 @@ fn test_bounds_are_exact(t *testing.T) void {
 		{"SELECT id FROM e WHERE id >= -1.5 AND id <= 1.5 ORDER BY id", "1"},
 		{"SELECT id FROM e WHERE id > 1 AND id > 3 ORDER BY id", "4\n5\n6"},
 		{"SELECT id FROM e WHERE id > 3 AND id > 1 ORDER BY id", "4\n5\n6"},
+		{"SELECT id FROM e WHERE id > 2 AND id < 5 ORDER BY id", "3\n4"},
+		{"SELECT id FROM e WHERE id >= 2 AND id <= 5 ORDER BY id DESC", "5\n4\n3\n2"},
+		{"SELECT id FROM e WHERE id > 2 AND id < 5 ORDER BY id DESC", "4\n3"},
 		{"SELECT id FROM e WHERE id = 2 AND id = 3", ""},
 		{"SELECT id FROM e WHERE id = 2.5", ""},
 		{"SELECT id FROM e WHERE r < 9007199254740993 ORDER BY r", "5\n1\n2\n4"},
@@ -191,5 +196,161 @@ fn test_same_primary_key(t *testing.T) void {
 	same(t, total(), 606)
 	same(t, add("INSERT INTO a (id) VALUES (3), (4) ON CONFLICT (id) DO UPDATE SET n = excluded.n + 1") catch 0, 2)
 	same(t, total(), 1018)
+	ok(t, db.close())
+}
+
+// A blob that a statement returns belongs to the caller, also if it is a constant.
+fn test_returned_blobs_can_be_changed(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, b BLOB)")
+	ok(t, db.write(tx => {
+		for i := range 3 {
+			for _, statement := range []str{"INSERT INTO a VALUES ($1, x'0102') RETURNING b", "UPDATE a SET b = x'0102' WHERE id = $1 RETURNING b"} {
+				for _, b := range try query_all<[]u8>(tx, statement, i) {
+					same(t, b[0], 1)
+					b[0] = 9
+				}
+				same(t, (try query_one<[]u8>(tx, "SELECT b FROM a WHERE id = $1", i))[0], 1)
+			}
+		}
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+// Transactions leave memory to later ones, which must not show in the results.
+fn test_transactions_share_no_results(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO a VALUES (1, 'one'), (2, 'two')")
+	find := "SELECT name FROM a WHERE id = $1"
+	// Enough for each place to be used again.
+	for i := range 200 {
+		kept := ""
+		ok(t, db.read(tx => {
+			kept = try query_one<str>(tx, find, 1)
+			same(t, try query_one<str>(tx, find, 2), "two")
+			// Two transactions at once, with the same statement open in both.
+			try for row := range tx.query("SELECT name FROM a ORDER BY id") {
+				try db.read(other => {
+					same(t, try query_one<str>(other, find, 1), "one")
+					same(t, len(try query_all<str>(other, "SELECT name FROM a ORDER BY id")), 2)
+					return nil
+				})
+				same(t, len(row.values), 1)
+			}
+			return nil
+		}))
+		same(t, kept, "one")
+		// A write between two reads: the next one must see it.
+		ok(t, db.write(tx => {
+			try tx.exec("UPDATE a SET name = $1 WHERE id = 2", "x" + strconv.itoa(i))
+			return nil
+		}))
+		ok(t, db.read(tx => {
+			same(t, try query_one<str>(tx, find, 2), "x" + strconv.itoa(i))
+			return nil
+		}))
+		ok(t, db.write(tx => {
+			try tx.exec("UPDATE a SET name = 'two' WHERE id = 2")
+			return nil
+		}))
+	}
+	ok(t, db.close())
+}
+
+// Two changes of the schema get the same version if the first is undone.
+fn test_undone_schema_changes_leave_no_plans(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER); INSERT INTO a VALUES (1, 10)")
+	sum := "SELECT * FROM a"
+	for i := range 40 {
+		undone := errors.new("undone")
+		failed := db.write(w => {
+			try w.exec("ALTER TABLE a ADD COLUMN gone TEXT DEFAULT 'x'")
+			try for row := range w.query(sum) {
+				same(t, len(row.values), 3 + i)
+				same(t, row.values[2 + i].type_of() == .text, true)
+			}
+			return undone
+		})
+		same(t, failed == undone, true)
+		ok(t, db.write(w => {
+			try w.exec("ALTER TABLE a ADD COLUMN c" + strconv.itoa(i) + " INTEGER DEFAULT 5")
+			try for row := range w.query(sum) {
+				same(t, len(row.values), 3 + i)
+				same(t, row.values[2 + i].type_of() == .integer, true)
+			}
+			return nil
+		}))
+	}
+	ok(t, db.close())
+}
+
+// Values that come from other rows and columns must last while the pages that
+// they come from are changed and divided.
+fn test_values_from_changed_pages(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT, y TEXT)")
+	ok(t, db.write(tx => {
+		for i := range 300 {
+			try tx.exec("INSERT INTO a VALUES ($1, $2, $3)", i * 2, "x" + strconv.itoa(i), strings.repeat("y" + strconv.itoa(i) + ".", 1 + i % 9))
+		}
+		try tx.exec("UPDATE a SET x = y")
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM a WHERE x <> y"), 0)
+		try tx.exec("INSERT INTO a SELECT id + 1, y, x FROM a")
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM a"), 600)
+		return nil
+	}))
+	ok(t, db.read(tx => {
+		at := 0
+		try for row := range tx.query("SELECT x, y FROM a ORDER BY id") {
+			i := at / 2
+			want := strings.repeat("y" + strconv.itoa(i) + ".", 1 + i % 9)
+			if row.values[0].string() != want || row.values[1].string() != want {
+				t.error("row " + strconv.itoa(at) + " has " + row.values[0].string() + ", not " + want)
+				return nil
+			}
+			at++
+		}
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+// A lookup starts where the last one ended, so near, far and missing rows all
+// have to be right.
+fn test_lookups_near_the_last(t *testing.T) void {
+	db := memory(t, "CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL)")
+	n := 3000
+	ks := []i64{}
+	for i := range n {
+		// Up in small steps, down, all over, and to both ends.
+		ks = append(ks, i, i * 2, 2 * n - i, i * 7919 % (2 * n), i % 2 * (2 * n - 2), i / 50 * 50 + i % 3 - 1)
+	}
+	ok(t, db.write(tx => {
+		for i := range n {
+			// Only even numbers.
+			try tx.exec("INSERT INTO b VALUES ($1, $2)", i * 2, "name" + strconv.itoa(i * 2))
+		}
+		for i, k := range ks {
+			try tx.exec("INSERT INTO a VALUES ($1, $2)", i, k)
+		}
+		return nil
+	}))
+	check := (tx *Tx) error => {
+		at := 0
+		try for row := range tx.query("SELECT a.k, b.name FROM a LEFT JOIN b ON b.id = a.k ORDER BY a.id") {
+			k := ks[at]
+			want := "NULL"
+			if k >= 0 && k < 2 * n && k % 2 == 0 {
+				want = "name" + strconv.itoa(k)
+			}
+			if row.values[0].string() != strconv.itoa(k) || row.values[1].string() != want {
+				t.error("lookup " + strconv.itoa(at) + " of " + strconv.itoa(k) + " found " + row.values[1].string() + ", not " + want)
+				return nil
+			}
+			at++
+		}
+		same(t, at, len(ks))
+		return nil
+	}
+	ok(t, db.read(check))
+	ok(t, db.write(check))
 	ok(t, db.close())
 }

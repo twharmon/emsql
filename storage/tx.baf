@@ -34,7 +34,19 @@ pub type Tx struct {
 	// Memory for one change of a tree at a time.
 	path       []Step
 	cell       []u8
+	scratch    []u8 // a page
+	// Interior pages that a read transaction has used. Nobody changes a page that
+	// it can see. Allocated with the second lookup, as many have only one.
+	upper      []Upper
+	lookups    i64
 }
+
+type Upper struct {
+	no   u32
+	page []u8
+}
+
+const max_upper i64 = 16
 
 type Dirty struct {
 	data      []u8
@@ -92,8 +104,8 @@ pub fn (p *Pager) begin_read() (*Tx, error) {
 	// The last bits of the time are as good as random.
 	list := p.readers[tx.started & (reader_lists - 1)]
 	list.mu.lock()
-	defer list.mu.unlock()
 	if p.is_closed {
+		list.mu.unlock()
 		return nil, closed_error()
 	}
 	tx.take_snapshot()
@@ -103,6 +115,7 @@ pub fn (p *Pager) begin_read() (*Tx, error) {
 		tx.next.prev = tx
 	}
 	list.first = tx
+	list.mu.unlock()
 	return tx, nil
 }
 
@@ -153,11 +166,13 @@ pub fn (tx *Tx) rollback() void {
 
 fn (tx *Tx) finish() void {
 	tx.is_done = true
+	tx.upper = nil
 	if tx.is_writable {
 		tx.dirty = nil
 		tx.undo = nil
 		tx.saved = nil
 		tx.spare = nil
+		tx.scratch = nil
 		tx.pager.gate.release()
 		return
 	}
@@ -217,6 +232,12 @@ fn (tx *Tx) first_page() ([]u8, error) {
 		return page, nil
 	}
 	return tx.get_mut(1)
+}
+
+// Returns a number from 0 to n - 1, n being a power of 2, that is likely to differ
+// from that of other transactions at the same time.
+pub fn (tx *Tx) lane(n i64) i64 {
+	return tx.started & (n - 1)
 }
 
 // Marks the start of a statement, the unit that `undo_statement` reverts.

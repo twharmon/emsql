@@ -394,7 +394,10 @@ fn make_index(def *sql.CreateIndex, t *Table) (*Index, error) {
 
 // Returns the key of a row in its table.
 fn (t *Table) row_key(row []types.Value) []u8 {
-	key := make([]u8, 0, 16)
+	return t.append_row_key(make([]u8, 0, 16), row)
+}
+
+fn (t *Table) append_row_key(key []u8, row []types.Value) []u8 {
 	for _, c := range t.primary_key {
 		key = types.append_key(key, row[c])
 	}
@@ -403,7 +406,10 @@ fn (t *Table) row_key(row []types.Value) []u8 {
 
 // Returns the start of an index entry: the indexed columns.
 fn (i *Index) prefix(row []types.Value) []u8 {
-	key := make([]u8, 0, 32)
+	return i.append_prefix(make([]u8, 0, 32), row)
+}
+
+fn (i *Index) append_prefix(key []u8, row []types.Value) []u8 {
 	for _, c := range i.columns {
 		key = types.append_key(key, row[c])
 	}

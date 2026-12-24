@@ -1,4 +1,5 @@
 import (
+	"hint"
 	"bytes"
 	"math"
 	"emsql/dberr"
@@ -28,6 +29,7 @@ type LevelState struct {
 	in_range  bool
 	point     []u8 // the key, when the access is a point
 	has_point bool
+	finger    storage.Finger // where the last row of the table was
 	matched   bool // whether a LEFT JOIN found a row
 	is_done   bool
 	// Rows of a subquery, the catalog or a hash join.
@@ -321,29 +323,81 @@ fn (s *LevelState) build_hash() error {
 
 // Moves to the next row of the table and decodes it into the frame.
 fn (s *LevelState) next_stored() (bool, error) {
-	a := &s.level.access
+	if s.level.access.is_point {
+		return s.next_point()
+	}
+	if !(try s.next_entry()) {
+		return false, nil
+	}
+	if s.level.access.index != nil {
+		return true, s.read_entry()
+	}
+	src := s.level.source
+	return true, src.table.decode_shared(try s.cursor.value(), src.needed, s.registers())
+}
+
+// Returns the registers for the columns of the source.
+fn (s *LevelState) registers() []types.Value {
+	src := s.level.source
+	return s.x.frame.regs[src.base:src.base + len(src.columns)]
+}
+
+// These are not one function because of their stack frames, see compute.
+@hint.no_inline()
+fn (s *LevelState) next_point() (bool, error) {
+	if !s.has_point {
+		return false, nil
+	}
+	s.has_point = false
+	src := s.level.source
+	b, found := try storage.get_near(s.x.run.tx, src.table.root, s.point, &s.finger)
+	if !found {
+		return false, nil
+	}
+	return true, src.table.decode_shared(b, src.needed, s.registers())
+}
+
+// Reads the row of the index entry at the cursor.
+@hint.no_inline()
+fn (s *LevelState) read_entry() error {
 	src := s.level.source
 	t := src.table
-	regs := s.x.frame.regs[src.base:src.base + len(src.columns)]
-	tx := s.x.run.tx
-	if a.is_point {
-		if !s.has_point {
-			return false, nil
+	index := s.level.access.index
+	key := s.cursor.key()
+	if s.level.access.is_covering {
+		regs := s.registers()
+		for _, column := range index.columns {
+			v, n := try types.decode_key_shared(key)
+			regs[column] = v
+			key = key[n:]
 		}
-		s.has_point = false
-		b, found := try storage.get(tx, t.root, s.point)
-		if !found {
-			return false, nil
+		for _, column := range t.primary_key {
+			v, n := try types.decode_key_shared(key)
+			regs[column] = v
+			key = key[n:]
 		}
-		try t.decode_shared(b, src.needed, regs)
-		return true, nil
+		return nil
 	}
+	for range len(index.columns) {
+		key = key[try types.key_size(key):]
+	}
+	b, found := try storage.get_near(s.x.run.tx, t.root, key, &s.finger)
+	if !found {
+		return dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
+	}
+	return t.decode_shared(b, src.needed, s.registers())
+}
+
+// Moves the cursor to the next entry in one of the ranges.
+@hint.no_inline()
+fn (s *LevelState) next_entry() (bool, error) {
+	a := &s.level.access
 	if s.cursor == nil {
-		root := t.root
+		root := s.level.source.table.root
 		if a.index != nil {
 			root = a.index.root
 		}
-		s.cursor = storage.new_cursor(tx, root)
+		s.cursor = storage.new_cursor(s.x.run.tx, root)
 	}
 	c := s.cursor
 	for {
@@ -357,28 +411,16 @@ fn (s *LevelState) next_stored() (bool, error) {
 			if s.at >= len(s.ranges) {
 				return false, nil
 			}
-			r := s.ranges[s.at]
+			try s.seek(s.ranges[s.at])
 			s.at++
 			s.in_range = true
-			if a.is_reverse {
-				if r.end == nil {
-					try c.last()
-				} else {
-					try c.seek_before(r.end)
-				}
-			} else if r.start == nil {
-				try c.first()
-			} else {
-				try c.seek(r.start)
-			}
 		}
 		if !c.is_valid {
 			s.in_range = false
 			continue
 		}
-		r := s.ranges[s.at - 1]
-		key := c.key()
-		if a.is_reverse && r.start != nil && bytes.compare(key, r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(key, r.end) >= 0 {
+		r := &s.ranges[s.at - 1]
+		if a.is_reverse && r.start != nil && bytes.compare(c.key(), r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(c.key(), r.end) >= 0 {
 			s.in_range = false
 			continue
 		}
@@ -386,33 +428,24 @@ fn (s *LevelState) next_stored() (bool, error) {
 		if s.scanned & 1023 == 0 {
 			try task.check_canceled()
 		}
-		if a.index == nil {
-			try t.decode_shared(try c.value(), src.needed, regs)
-			return true, nil
-		}
-		if a.is_covering {
-			for _, column := range a.index.columns {
-				v, n := try types.decode_key_shared(key)
-				regs[column] = v
-				key = key[n:]
-			}
-			for _, column := range t.primary_key {
-				v, n := try types.decode_key_shared(key)
-				regs[column] = v
-				key = key[n:]
-			}
-			return true, nil
-		}
-		for range len(a.index.columns) {
-			key = key[try types.key_size(key):]
-		}
-		b, found := try storage.get(tx, t.root, key)
-		if !found {
-			return false, dberr.new(.corrupt, "index " + a.index.name + " refers to a row that does not exist")
-		}
-		try t.decode_shared(b, src.needed, regs)
 		return true, nil
 	}
+}
+
+// Moves the cursor to the start of a range, or to its end to go backwards.
+@hint.no_inline()
+fn (s *LevelState) seek(r Range) error {
+	c := s.cursor
+	if s.level.access.is_reverse {
+		if r.end == nil {
+			return c.last()
+		}
+		return c.seek_before(r.end)
+	}
+	if r.start == nil {
+		return c.first()
+	}
+	return c.seek(r.start)
 }
 
 fn (s *LevelState) next_candidate() (bool, error) {
@@ -837,6 +870,7 @@ type SelectRun struct {
 	next_sorted i64
 	reuses_rows bool // see CoreRun
 	is_whole    bool // the statement is nothing but this
+	is_values   bool // the rows are from VALUES, so none share the memory of a page
 }
 
 fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
@@ -930,7 +964,7 @@ fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 				x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
 			}
 			x.core.reuses_row = x.reuses_rows || x.sorter != nil
-			x.core.shares_memory = x.sorter != nil
+			x.core.shares_memory = x.sorter != nil || x.is_values
 		}
 		row := try x.core.next()
 		if row == nil {
