@@ -1,0 +1,482 @@
+//! The query engine: catalog, planner and executor.
+
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"strconv"
+	"strings"
+)
+
+// The catalog is a tree of rows. A key is the kind of entry and the id of the object.
+const entry_object i64 = 1
+const entry_sequence i64 = 2
+
+pub type ColumnInfo struct {
+	pub name       str
+	pub kind       types.Type
+	pub not_null   bool
+	pub identity   sql.Identity
+	default_to     *Node // nil without DEFAULT
+	// What rows from before ADD COLUMN have. Rows are only left as they are if the default is constant.
+	missing        types.Value
+}
+
+pub type Index struct {
+	pub name           str
+	id                 u32
+	root               u32
+	table              *Table
+	pub columns        []i64
+	pub is_unique      bool
+	nulls_not_distinct bool
+	// Made by a UNIQUE constraint of the table.
+	is_constraint      bool
+	where              *Node
+	where_terms        []str // the conditions of where, from node_text
+	def                *sql.CreateIndex
+}
+
+pub type ForeignKey struct {
+	name           str
+	child          *Table
+	columns        []i64
+	def            sql.ForeignKey
+	parent         *Table
+	parent_columns []i64
+	// The unique index of the parent with these columns, or nil for its primary key.
+	target         *Index
+	// Why the key cannot work yet, such as a parent that does not exist.
+	problem        str
+}
+
+type CheckInfo struct {
+	name str
+	test *Node
+	text str
+}
+
+pub type Table struct {
+	pub name        str
+	id              u32
+	root            u32
+	def             *sql.CreateTable
+	pub columns     []ColumnInfo
+	pub primary_key []i64
+	pub indexes     []*Index
+	foreign_keys    []*ForeignKey
+	referenced_by   []*ForeignKey
+	checks          []CheckInfo
+	pub identity        i64 // column, or -1
+	// The table emsql_schema, which shows the catalog.
+	is_system       bool
+}
+
+// Schema is an immutable view of the catalog.
+pub type Schema struct {
+	version     u32
+	pub tables  []*Table // in the order they were made
+	by_name     map[str]*Table
+	pub indexes map[str]*Index
+}
+
+const system_table str = "emsql_schema"
+
+fn object_key(kind i64, id u32) []u8 {
+	return types.append_key(types.append_key(nil, .integer(kind)), .integer(i64(id)))
+}
+
+type ObjectRow struct {
+	id            u32
+	is_table      bool
+	name          str
+	root          u32
+	text          str
+	is_constraint bool
+}
+
+fn save_object(tx *storage.Tx, o ObjectRow) error {
+	kind := "index"
+	if o.is_table {
+		kind = "table"
+	}
+	row := []types.Value{.text(kind), .text(o.name), .integer(i64(o.root)), .text(o.text), .boolean(o.is_constraint)}
+	return storage.put(tx, storage.catalog_root, object_key(entry_object, o.id), types.encode_row(row))
+}
+
+fn damaged_catalog() error {
+	return dberr.new(.corrupt, "the catalog is damaged")
+}
+
+fn read_objects(tx *storage.Tx) ([]ObjectRow, error) {
+	out := []ObjectRow{}
+	c := storage.new_cursor(tx, storage.catalog_root)
+	try c.seek(object_key(entry_object, 0))
+	for c.is_valid {
+		kind, n := try types.decode_key(c.key())
+		if types.compare(kind, .integer(entry_object)) != 0 {
+			break
+		}
+		id, _ := try types.decode_key(c.key()[n:])
+		row := make([]types.Value, 5)
+		_ = try types.decode_row(try c.value(), nil, row)
+		o := ObjectRow{id: u32(integer_of(id))}
+		o.is_table = row[0].string() == "table"
+		o.name = row[1].string()
+		o.root = u32(integer_of(row[2]))
+		o.text = row[3].string()
+		o.is_constraint = is_true_value(row[4])
+		out = append(out, o)
+		try c.next()
+	}
+	return out, nil
+}
+
+fn integer_of(v types.Value) i64 {
+	switch v {
+	case .integer(n): return n
+	default: return 0
+	}
+}
+
+fn is_true_value(v types.Value) bool {
+	switch v {
+	case .boolean(b): return b
+	default: return false
+	}
+}
+
+fn system_schema_table() *Table {
+	names := []str{"type", "name", "table_name", "sql"}
+	t := &Table{name: system_table, identity: -1, is_system: true, primary_key: []i64{1}}
+	for _, n := range names {
+		t.columns = append(t.columns, ColumnInfo{name: n, kind: .text, not_null: true})
+	}
+	return t
+}
+
+// Reads the schema that tx sees.
+fn load_schema(tx *storage.Tx) (*Schema, error) {
+	s := &Schema{version: tx.meta.schema_version, by_name: make(map[str]*Table), indexes: make(map[str]*Index)}
+	objects := try read_objects(tx)
+	for _, o := range objects {
+		if !o.is_table {
+			continue
+		}
+		parsed := try sql.parse(o.text)
+		switch parsed.statement {
+		case .create_table(def):
+			t := try make_table(def)
+			t.id = o.id
+			t.root = o.root
+			s.tables = append(s.tables, t)
+			s.by_name[strings.to_lower(t.name)] = t
+		default: return nil, damaged_catalog()
+		}
+	}
+	for _, o := range objects {
+		if o.is_table {
+			continue
+		}
+		parsed := try sql.parse(o.text)
+		switch parsed.statement {
+		case .create_index(def):
+			t := s.find(def.table) or { return nil, damaged_catalog() }
+			i := try make_index(def, t)
+			i.id = o.id
+			i.root = o.root
+			i.is_constraint = o.is_constraint
+			t.indexes = append(t.indexes, i)
+			s.indexes[strings.to_lower(i.name)] = i
+		default: return nil, damaged_catalog()
+		}
+	}
+	for _, t := range s.tables {
+		for _, fk := range t.foreign_keys {
+			fk.resolve(s)
+			if fk.problem == "" {
+				fk.parent.referenced_by = append(fk.parent.referenced_by, fk)
+			}
+		}
+	}
+	system := system_schema_table()
+	s.by_name[system.name] = system
+	return s, nil
+}
+
+// Finds what a foreign key refers to. The parent table may be created later.
+fn (fk *ForeignKey) resolve(s *Schema) void {
+	what := "foreign key " + fk.name + " of table " + fk.child.name + " refers to "
+	fk.parent = s.find(fk.def.parent)
+	if fk.parent == nil || fk.parent.is_system {
+		fk.problem = what + "table " + fk.def.parent + ", which does not exist"
+		return
+	}
+	fk.parent_columns = fk.parent.primary_key
+	if len(fk.def.parent_columns) > 0 {
+		fk.parent_columns = fk.parent.need_columns(fk.def.parent_columns) catch err {
+			fk.problem = what + "missing columns: " + err.error()
+			return
+		}
+	}
+	if len(fk.parent_columns) != len(fk.columns) {
+		fk.problem = what + "a key with another number of columns"
+		return
+	}
+	target, found := fk.parent.unique_with(fk.parent_columns)
+	if !found {
+		fk.problem = what + "columns of " + fk.parent.name + " that are neither its PRIMARY KEY nor UNIQUE"
+		return
+	}
+	fk.target = target
+	for i, c := range fk.columns {
+		if fk.child.columns[c].kind != fk.parent.columns[fk.parent_columns[i]].kind {
+			fk.problem = what + "a column of another type"
+		}
+	}
+}
+
+// Returns a table by name, or nil.
+pub fn (s *Schema) find(name str) *Table {
+	return s.by_name[strings.to_lower(name)] or nil
+}
+
+// Returns the table with the given name.
+pub fn (s *Schema) table(name str) (*Table, error) {
+	t := s.find(name)
+	if t == nil {
+		return nil, dberr.new(.schema, "there is no table " + name)
+	}
+	return t, nil
+}
+
+// Returns the position of a column, or -1.
+pub fn (t *Table) column(name str) i64 {
+	for i, c := range t.columns {
+		if strings.equal_fold(c.name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (t *Table) need_column(name str) (i64, error) {
+	i := t.column(name)
+	if i < 0 {
+		return 0, dberr.new(.schema, "table " + t.name + " has no column " + name)
+	}
+	return i, nil
+}
+
+fn (t *Table) need_columns(names []str) ([]i64, error) {
+	out := []i64{}
+	for _, n := range names {
+		i := try t.need_column(n)
+		for _, known := range out {
+			if known == i {
+				return nil, dberr.new(.schema, "column " + n + " is listed twice")
+			}
+		}
+		out = append(out, i)
+	}
+	return out, nil
+}
+
+fn has_column(list []i64, column i64) bool {
+	for _, c := range list {
+		if c == column {
+			return true
+		}
+	}
+	return false
+}
+
+// Turns a definition into a table without its place in the file, and checks it.
+fn make_table(def *sql.CreateTable) (*Table, error) {
+	t := &Table{name: def.name, def: def, identity: -1}
+	for i, c := range def.columns {
+		if t.column(c.name) >= 0 {
+			return nil, dberr.new(.schema, "table " + t.name + " has two columns named " + c.name)
+		}
+		info := ColumnInfo{name: c.name, kind: c.kind, not_null: c.not_null, identity: c.identity}
+		if c.identity != .none {
+			if c.kind != .integer {
+				return nil, dberr.new(.schema, "the identity column " + c.name + " must be INTEGER")
+			}
+			if t.identity >= 0 {
+				return nil, dberr.new(.schema, "table " + t.name + " has two identity columns")
+			}
+			if c.default_to != nil {
+				return nil, dberr.new(.schema, "the identity column " + c.name + " cannot have a DEFAULT")
+			}
+			t.identity = i
+			info.not_null = true
+		}
+		t.columns = append(t.columns, info)
+	}
+	if len(def.primary_key) == 0 {
+		return nil, dberr.new(.schema, "table " + t.name + " needs a PRIMARY KEY, such as: id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY")
+	}
+	t.primary_key = try t.need_columns(def.primary_key)
+	for _, i := range t.primary_key {
+		t.columns[i].not_null = true
+	}
+	for i, c := range def.columns {
+		if c.default_to == nil {
+			continue
+		}
+		node := try bind_for_table(nil, *c.default_to, "a DEFAULT")
+		if !fits(node.kind, c.kind) {
+			return nil, dberr.new(.type_mismatch, "the DEFAULT of column " + c.name + " is " + node.kind.sql() + ", not " + c.kind.sql())
+		}
+		t.columns[i].default_to = node
+		if is_constant(node) {
+			v := try eval(node, &Frame{run: &Run{}})
+			t.columns[i].missing = try convert_for(v, t, i)
+		}
+	}
+	for _, c := range def.checks {
+		node := try bind_for_table(t, c.test, "a CHECK constraint")
+		if node.kind != .boolean && node.kind != .null && node.kind != .any {
+			return nil, dberr.new(.type_mismatch, "a CHECK constraint must be BOOLEAN, not " + node.kind.sql())
+		}
+		t.checks = append(t.checks, CheckInfo{name: c.name, test: node, text: sql.print_expr(c.test)})
+	}
+	for _, fk := range def.foreign_keys {
+		t.foreign_keys = append(t.foreign_keys, &ForeignKey{name: fk.name, child: t, columns: try t.need_columns(fk.columns), def: fk})
+	}
+	for _, i := range t.primary_key {
+		if t.columns[i].kind == .any {
+			return nil, any_key(t.columns[i].name)
+		}
+	}
+	return t, nil
+}
+
+fn any_key(name str) error {
+	return dberr.new(.schema, "column " + name + " has type ANY, which cannot be in a key or index")
+}
+
+fn make_index(def *sql.CreateIndex, t *Table) (*Index, error) {
+	i := &Index{
+		name: def.name,
+		table: t,
+		columns: try t.need_columns(def.columns),
+		is_unique: def.is_unique,
+		nulls_not_distinct: def.nulls_not_distinct,
+		def: def,
+	}
+	for _, c := range i.columns {
+		if t.columns[c].kind == .any {
+			return nil, any_key(t.columns[c].name)
+		}
+	}
+	if def.where != nil {
+		i.where = try bind_for_table(t, *def.where, "the condition of an index")
+		if i.where.kind != .boolean {
+			return nil, dberr.new(.type_mismatch, "the condition of an index must be BOOLEAN")
+		}
+		for _, term := range split_all_of(i.where, nil) {
+			i.where_terms = append(i.where_terms, node_text(term, 0))
+		}
+	}
+	return i, nil
+}
+
+// Returns the key of a row in its table.
+fn (t *Table) row_key(row []types.Value) []u8 {
+	key := make([]u8, 0, 16)
+	for _, c := range t.primary_key {
+		key = types.append_key(key, row[c])
+	}
+	return key
+}
+
+// Returns the start of an index entry: the indexed columns.
+fn (i *Index) prefix(row []types.Value) []u8 {
+	key := make([]u8, 0, 32)
+	for _, c := range i.columns {
+		key = types.append_key(key, row[c])
+	}
+	return key
+}
+
+// Whether the index has an entry for the row.
+fn (i *Index) covers_row(run *Run, row []types.Value) (bool, error) {
+	if i.where == nil {
+		return true, nil
+	}
+	return is_true(i.where, &Frame{regs: row, run: run})
+}
+
+// Decodes a stored row, with defaults for columns it does not have yet.
+fn (t *Table) decode(b []u8, wanted []bool, out []types.Value) error {
+	have := try types.decode_row(b, wanted, out)
+	for i := have; i < len(t.columns); i++ {
+		out[i] = t.columns[i].missing
+	}
+	return nil
+}
+
+fn (t *Table) read(b []u8) ([]types.Value, error) {
+	row := make([]types.Value, len(t.columns))
+	try t.decode(b, nil, row)
+	return row, nil
+}
+
+// Returns the unique index or primary key with exactly these columns in any order.
+fn (t *Table) unique_with(columns []i64) (*Index, bool) {
+	if same_set(columns, t.primary_key) {
+		return nil, true
+	}
+	for _, i := range t.indexes {
+		if i.is_unique && i.where == nil && same_set(columns, i.columns) {
+			return i, true
+		}
+	}
+	return nil, false
+}
+
+fn same_set(a []i64, b []i64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, x := range a {
+		if !has_column(b, x) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (t *Table) column_names(columns []i64) str {
+	out := ""
+	for i, c := range columns {
+		if i > 0 {
+			out += ", "
+		}
+		out += t.columns[c].name
+	}
+	return out
+}
+
+fn (s *Schema) rows() [][]types.Value {
+	out := [][]types.Value{}
+	for _, t := range s.tables {
+		out = append(out, []types.Value{.text("table"), .text(t.name), .text(t.name), .text(sql.print_create_table(t.def))})
+		for _, i := range t.indexes {
+			if !i.is_constraint {
+				out = append(out, []types.Value{.text("index"), .text(i.name), .text(t.name), .text(sql.print_create_index(i.def))})
+			}
+		}
+	}
+	return out
+}
+
+fn plural(n i64, one str) str {
+	if n == 1 {
+		return "1 " + one
+	}
+	return strconv.itoa(n) + " " + one + "s"
+}

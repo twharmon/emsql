@@ -1,0 +1,649 @@
+import (
+	"emsql/sql"
+	"strings"
+)
+
+// Access says which part of a table to read, and through which tree.
+type Access struct {
+	index       *Index // nil for the table itself
+	// Values for the first columns of the key.
+	equal       []*Node
+	// For IS NULL conditions, which match NULL unlike equality.
+	null_ok     []bool
+	// Values for the column after those, from IN.
+	one_of      []*Node
+	// Bounds for the column after those.
+	low         *Node
+	low_op      sql.BinaryOp // gt or ge
+	high        *Node
+	high_op     sql.BinaryOp // lt or le
+	is_reverse  bool
+	is_covering bool
+	// At most one row, by primary key.
+	is_point    bool
+}
+
+// Level is one source of a join, nested inside those before it.
+type Level struct {
+	source        *Source
+	access        Access
+	is_left       bool
+	// Conditions for a match in a LEFT JOIN.
+	on            []*Node
+	// Conditions for the joined row.
+	filters       []*Node
+	// With a hash join, the source is read once into a map from its keys.
+	hash_outer    []*Node
+	hash_inner    []*Node
+	hash_filters  []*Node
+}
+
+// A condition like column = value that a tree can help with.
+type Term struct {
+	column i64
+	op     sql.BinaryOp // eq, lt, le, gt, ge, or is_same for IS NULL
+	value  *Node
+	items  []*Node // for IN
+}
+
+type Condition struct {
+	node *Node
+	mask u64
+}
+
+// Guesses for a table, as there are no statistics.
+const guess_rows f64 = 10000.0
+const guess_equal f64 = 0.01
+const guess_range f64 = 0.3
+
+fn node_mask(n *Node, sources []*Source) u64 {
+	mask := u64(0)
+	walk(n, x => {
+		switch x.op {
+		case .slot(slot):
+			for i, src := range sources {
+				if slot >= src.base && slot < src.base + len(src.columns) {
+					mask = mask | u64(1) << u64(i)
+				}
+			}
+		case .in_query(q): mask = mask | q.mask
+		case .exists(q): mask = mask | q.mask
+		case .scalar(q): mask = mask | q.mask
+		default:
+		}
+	})
+	return mask
+}
+
+fn conditions_of(nodes []*Node, sources []*Source) []Condition {
+	out := []Condition{}
+	for _, n := range nodes {
+		for _, part := range split_all_of(n, nil) {
+			out = append(out, Condition{node: part, mask: node_mask(part, sources)})
+		}
+	}
+	return out
+}
+
+fn flip(op sql.BinaryOp) sql.BinaryOp {
+	switch op {
+	case .lt: return .gt
+	case .le: return .ge
+	case .gt: return .lt
+	case .ge: return .le
+	default: return op
+	}
+}
+
+// Finds the terms on source i among conditions whose other sources are placed.
+fn terms_for(conditions []Condition, sources []*Source, i i64, placed u64) []Term {
+	out := []Term{}
+	src := sources[i]
+	me := u64(1) << u64(i)
+	column := (n *Node) i64 => {
+		slot := slot_of(n)
+		if slot >= src.base && slot < src.base + len(src.columns) {
+			return slot - src.base
+		}
+		return -1
+	}
+	for _, c := range conditions {
+		if c.mask & me == 0 || c.mask & (placed | me) != c.mask {
+			continue
+		}
+		switch c.node.op {
+		case .compare(x):
+			if x.op == .ne {
+				continue
+			}
+			left := column(x.left)
+			if left >= 0 && node_mask(x.right, sources) & me == 0 {
+				out = append(out, Term{column: left, op: x.op, value: x.right})
+				continue
+			}
+			right := column(x.right)
+			if right >= 0 && node_mask(x.left, sources) & me == 0 {
+				out = append(out, Term{column: right, op: flip(x.op), value: x.left})
+			}
+		case .null_test(x):
+			if !x.is_negated && column(x.value) >= 0 {
+				out = append(out, Term{column: column(x.value), op: .is_same, value: constant(.null)})
+			}
+		case .in_list(x):
+			if x.is_negated || column(x.value) < 0 {
+				continue
+			}
+			is_free := true
+			for _, item := range x.items {
+				is_free = is_free && node_mask(item, sources) & me == 0
+			}
+			if is_free {
+				out = append(out, Term{column: column(x.value), op: .eq, items: x.items})
+			}
+		default:
+		}
+	}
+	return out
+}
+
+fn find_equal(terms []Term, column i64) (Term, bool) {
+	for _, t := range terms {
+		if t.column == column && t.items == nil && (t.op == .eq || t.op == .is_same) {
+			return t, true
+		}
+	}
+	return Term{}, false
+}
+
+// Whether the conditions guarantee that the row is in a partial index.
+fn implies(conditions []Condition, terms []Term, src *Source, index *Index) bool {
+	for _, want := range index.where_terms {
+		found := false
+		for _, c := range conditions {
+			if node_text(c.node, src.base) == want {
+				found = true
+			}
+		}
+		for _, t := range terms {
+			// Any comparison rules out NULL.
+			if t.op != .is_same && want == node_text(slot_node(t.column, .any), 0) + " NOT NULL" {
+				found = true
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+type Choice struct {
+	access    Access
+	cost      f64
+	rows      f64
+	is_sorted bool
+	uses_tree bool // narrows the rows with a key
+}
+
+// Whether reading path in order gives the order that the keys ask for, and
+// whether that means backward. If src is not alone, a row of it can be in the
+// result many times.
+fn sorts(order []SortKey, src *Source, path []i64, fixed i64, is_alone bool) (bool, bool) {
+	at := fixed
+	is_reverse := false
+	is_first := true
+	for _, key := range order {
+		slot := slot_of(key.node)
+		if slot < src.base || slot >= src.base + len(src.columns) {
+			return false, false
+		}
+		column := slot - src.base
+		if has_column(path[:fixed], column) {
+			continue
+		}
+		if at >= len(path) {
+			// The path ends with the primary key, so there is nothing left to order.
+			return is_alone, is_reverse
+		}
+		if path[at] != column {
+			return false, false
+		}
+		if is_first {
+			is_reverse = key.descending
+			is_first = false
+		}
+		if key.descending != is_reverse {
+			return false, false
+		}
+		if key.nulls_first == key.descending && !src.table.columns[column].not_null {
+			return false, false
+		}
+		at++
+	}
+	return true, is_reverse
+}
+
+fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_limit bool, is_alone bool) Choice {
+	t := src.table
+	path := t.primary_key
+	if index != nil {
+		path = append(append([]i64{}, ...index.columns), ...t.primary_key)
+	}
+	a := Access{index: index}
+	rows := guess_rows
+	seeks := 1.0
+	key_size := len(t.primary_key)
+	if index != nil {
+		key_size = len(index.columns)
+	}
+	fixed := 0
+	for fixed < len(path) {
+		term := find_equal(terms, path[fixed]) or { break }
+		a.equal = append(a.equal, term.value)
+		a.null_ok = append(a.null_ok, term.op == .is_same)
+		rows *= guess_equal
+		fixed++
+	}
+	is_unique := index == nil || index.is_unique
+	if is_unique && fixed >= key_size {
+		rows = 1.0
+	}
+	a.is_point = index == nil && fixed == key_size
+	if fixed < len(path) {
+		for _, term := range terms {
+			if term.column == path[fixed] && term.items != nil {
+				a.one_of = term.items
+				seeks = f64(len(term.items))
+				rows *= guess_equal * seeks
+				if is_unique && fixed + 1 >= key_size {
+					rows = seeks
+				}
+				break
+			}
+		}
+		if a.one_of == nil {
+			for _, term := range terms {
+				if term.column != path[fixed] || term.items != nil {
+					continue
+				}
+				if a.low == nil && (term.op == .gt || term.op == .ge) {
+					a.low = term.value
+					a.low_op = term.op
+					rows *= guess_range
+				}
+				if a.high == nil && (term.op == .lt || term.op == .le) {
+					a.high = term.value
+					a.high_op = term.op
+					rows *= guess_range
+				}
+			}
+		}
+	}
+	if rows < 1.0 {
+		rows = 1.0
+	}
+	uses_tree := len(a.equal) > 0 || a.one_of != nil || a.low != nil || a.high != nil
+
+	cost := seeks * 4.0 + rows * 1.2
+	if index != nil {
+		a.is_covering = true
+		for i, is_needed := range src.needed {
+			if is_needed && !has_column(path, i) {
+				a.is_covering = false
+			}
+		}
+		if a.is_covering {
+			cost = seeks * 4.0 + rows
+		} else {
+			cost = seeks * 4.0 + rows * 4.0
+		}
+	}
+	is_sorted := false
+	if len(order) > 0 {
+		is_sorted, a.is_reverse = sorts(order, src, path, fixed, is_alone)
+		if !is_sorted {
+			a.is_reverse = false
+			cost += rows * 0.8
+		} else if has_limit {
+			cost *= 0.05
+		}
+	}
+	return Choice{access: a, cost: cost, rows: rows, is_sorted: is_sorted, uses_tree: uses_tree}
+}
+
+// Picks the cheapest way to read source i when the sources in placed are known.
+fn choose_access(sources []*Source, i i64, conditions []Condition, placed u64, order []SortKey, has_limit bool) Choice {
+	src := sources[i]
+	if src.table == nil || src.table.is_system {
+		return Choice{cost: 2000.0, rows: 1000.0}
+	}
+	terms := terms_for(conditions, sources, i, placed)
+	best := choose_tree(src, nil, terms, order, has_limit, len(sources) == 1)
+	for _, index := range src.table.indexes {
+		if index.where != nil && !implies(conditions, terms, src, index) {
+			continue
+		}
+		c := choose_tree(src, index, terms, order, has_limit, len(sources) == 1)
+		if c.cost < best.cost {
+			best = c
+		}
+	}
+	return best
+}
+
+type Joiner struct {
+	sources    []*Source
+	conditions []Condition // WHERE, and ON of inner joins
+	order      []SortKey
+	has_limit  bool
+	best       []i64
+	best_cost  f64
+	steps      i64
+}
+
+// Returns the cost of adding source i after those in placed, and the factor for the number of rows.
+fn (j *Joiner) cost_of(i i64, placed u64, rows f64) (f64, f64) {
+	src := j.sources[i]
+	conditions := j.conditions
+	if src.join == .left {
+		conditions = conditions_of(src.on, j.sources)
+	}
+	var order []SortKey
+	if placed == 0 {
+		order = j.order
+	}
+	c := choose_access(j.sources, i, conditions, placed, order, j.has_limit)
+	per_row := c.rows
+	if placed != 0 && !c.uses_tree && len(hash_terms(j.sources, i, conditions, placed)) > 0 {
+		return c.cost * 1.5 + rows * 2.0, 1.0
+	}
+	return rows * c.cost, per_row
+}
+
+fn (j *Joiner) search(path []i64, placed u64, rows f64, cost f64) void {
+	if cost >= j.best_cost {
+		return
+	}
+	if len(path) == len(j.sources) {
+		j.best_cost = cost
+		j.best = append([]i64{}, ...path)
+		return
+	}
+	j.steps++
+	for i := range len(j.sources) {
+		me := u64(1) << u64(i)
+		if placed & me != 0 {
+			continue
+		}
+		// A LEFT JOIN stays behind everything written before it, and so does everything after it.
+		can_go := true
+		for k := range i {
+			if placed & (u64(1) << u64(k)) == 0 && (j.sources[i].join == .left || j.sources[k].join == .left) {
+				can_go = false
+			}
+			if placed & (u64(1) << u64(k)) == 0 && has_left_between(j.sources, k, i) {
+				can_go = false
+			}
+		}
+		if !can_go {
+			continue
+		}
+		if j.steps > 3000 && len(j.best) > 0 {
+			return
+		}
+		added, factor := j.cost_of(i, placed, rows)
+		j.search(append(append([]i64{}, ...path), i), placed | me, rows * factor, cost + added)
+	}
+}
+
+fn has_left_between(sources []*Source, from i64, to i64) bool {
+	for k := from; k <= to; k++ {
+		if sources[k].join == .left {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the equalities between source i and placed ones, for a hash join.
+fn hash_terms(sources []*Source, i i64, conditions []Condition, placed u64) []Term {
+	out := []Term{}
+	for _, t := range terms_for(conditions, sources, i, placed) {
+		if t.op == .eq && t.items == nil && node_mask(t.value, sources) != 0 {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// Decides the order of the joins and how to read each source.
+fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
+	sources := s.sources
+	conditions := conditions_of(where, sources)
+	rest := []Condition{}
+	for _, c := range conditions {
+		if c.mask == 0 {
+			core.filters = append(core.filters, c.node)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	if len(sources) == 0 {
+		return nil
+	}
+	order := core.order
+	single := minmax_order(core, sources)
+	if core.grouping != nil || core.is_distinct {
+		order = nil
+	}
+	if single != nil {
+		order = single
+		has_limit = true
+	}
+
+	j := &Joiner{sources: sources, conditions: rest, order: order, has_limit: has_limit, best_cost: 1e300}
+	j.search([]i64{}, 0, 1.0, 0.0)
+	placed := u64(0)
+	used := make([]bool, len(rest))
+	for at, i := range j.best {
+		src := sources[i]
+		me := u64(1) << u64(i)
+		level := &Level{source: src, is_left: src.join == .left}
+		usable := rest
+		if level.is_left {
+			usable = conditions_of(src.on, sources)
+			for _, c := range usable {
+				level.on = append(level.on, c.node)
+			}
+		}
+		var wanted []SortKey
+		if at == 0 {
+			wanted = order
+		}
+		choice := choose_access(sources, i, usable, placed, wanted, has_limit)
+		if at > 0 && !choice.uses_tree {
+			for _, t := range hash_terms(sources, i, usable, placed) {
+				level.hash_outer = append(level.hash_outer, t.value)
+				level.hash_inner = append(level.hash_inner, slot_node(src.base + t.column, src.columns[t.column].kind))
+			}
+			if len(level.hash_outer) > 0 {
+				for _, c := range usable {
+					if c.mask == me {
+						level.hash_filters = append(level.hash_filters, c.node)
+					}
+				}
+				choice = choose_access(sources, i, usable, 0, nil, false)
+			}
+		}
+		level.access = choice.access
+		if at == 0 && choice.is_sorted {
+			core.is_ordered = len(order) > 0
+		}
+		placed = placed | me
+		for k, c := range rest {
+			if !used[k] && c.mask & placed == c.mask {
+				used[k] = true
+				level.filters = append(level.filters, c.node)
+			}
+		}
+		core.levels = append(core.levels, level)
+	}
+
+	if single != nil {
+		core.first_only = core.is_ordered
+		core.is_ordered = false
+	}
+	if core.grouping != nil && !core.is_grouped && len(core.grouping.calls) == 1 && len(core.grouping.keys) == 0 && core.grouping.calls[0].func == .count_rows {
+		l := core.levels[0]
+		core.count_only = len(sources) == 1 && len(rest) == 0 && l.source.table != nil && !l.source.table.is_system
+	}
+	return nil
+}
+
+// For a lone min or max of a column, returns the order in which the first row has the answer.
+fn minmax_order(core *CorePlan, sources []*Source) []SortKey {
+	if core.grouping == nil || core.is_grouped || len(sources) != 1 || sources[0].table == nil || sources[0].table.is_system {
+		return nil
+	}
+	if len(core.grouping.calls) != 1 || len(core.grouping.keys) != 0 {
+		return nil
+	}
+	call := core.grouping.calls[0]
+	if call.func != .min && call.func != .max || slot_of(call.arg) < 0 {
+		return nil
+	}
+	return []SortKey{SortKey{node: call.arg, column: -1, descending: call.func == .max, nulls_first: call.func == .min}}
+}
+
+// ---- EXPLAIN ----
+
+fn (l *Level) describe() str {
+	src := l.source
+	name := src.name
+	if src.table == nil {
+		if name == "" {
+			name = "subquery"
+		}
+	} else if !strings.equal_fold(name, src.table.name) {
+		name = src.table.name + " AS " + name
+	}
+	out := "SCAN " + name
+	if src.table != nil && !src.table.is_system {
+		a := l.access
+		t := src.table
+		path := t.primary_key
+		via := "PRIMARY KEY"
+		if a.index != nil {
+			path = append(append([]i64{}, ...a.index.columns), ...t.primary_key)
+			via = "INDEX " + a.index.name
+			if a.is_covering {
+				via = "COVERING " + via
+			}
+		}
+		terms := []str{}
+		for i := range len(a.equal) {
+			if a.null_ok[i] {
+				terms = append(terms, t.columns[path[i]].name + " IS NULL")
+			} else {
+				terms = append(terms, t.columns[path[i]].name + "=?")
+			}
+		}
+		if len(a.equal) < len(path) {
+			next := t.columns[path[len(a.equal)]].name
+			if a.one_of != nil {
+				terms = append(terms, next + " IN (?)")
+			}
+			if a.low != nil {
+				terms = append(terms, next + a.low_op.sql() + "?")
+			}
+			if a.high != nil {
+				terms = append(terms, next + a.high_op.sql() + "?")
+			}
+		}
+		if len(terms) > 0 {
+			out = "SEARCH " + name + " USING " + via + " (" + strings.join(terms, " AND ") + ")"
+		} else if a.index != nil {
+			out += " USING " + via
+		}
+		if a.is_reverse {
+			out += " BACKWARD"
+		}
+	}
+	if len(l.hash_outer) > 0 {
+		out = "HASH JOIN " + out
+	}
+	if l.is_left {
+		out = "LEFT JOIN " + out
+	}
+	return out
+}
+
+fn explain_nodes(nodes []*Node, indent str, out []str) []str {
+	lines := out
+	for _, n := range nodes {
+		walk(n, x => {
+			switch x.op {
+			case .in_query(q): lines = explain_subquery(q, indent, lines)
+			case .exists(q): lines = explain_subquery(q, indent, lines)
+			case .scalar(q): lines = explain_subquery(q, indent, lines)
+			default:
+			}
+		})
+	}
+	return lines
+}
+
+fn explain_subquery(q *SubQuery, indent str, out []str) []str {
+	head := "SUBQUERY"
+	if q.plan.is_correlated {
+		head = "CORRELATED SUBQUERY"
+	}
+	return explain_select(q.plan, indent + "  ", append(out, indent + head))
+}
+
+fn explain_select(p *SelectPlan, indent str, out []str) []str {
+	inner := indent
+	if len(p.cores) > 1 {
+		out = append(out, indent + "UNION")
+		inner = indent + "  "
+	}
+	for _, c := range p.cores {
+		if len(c.values) > 0 {
+			out = append(out, inner + "VALUES")
+			continue
+		}
+		if len(c.levels) == 0 {
+			out = append(out, inner + "ONE ROW")
+		}
+		out = explain_nodes(c.filters, inner, out)
+		for _, l := range c.levels {
+			line := l.describe()
+			if c.count_only {
+				line = "COUNT " + l.source.table.name
+			}
+			if c.first_only {
+				line += " FIRST ROW"
+			}
+			out = append(out, inner + line)
+			if l.source.plan != nil {
+				out = explain_select(l.source.plan, inner + "  ", out)
+			}
+			out = explain_nodes(l.on, inner, out)
+			out = explain_nodes(l.filters, inner, out)
+		}
+		if c.is_grouped {
+			out = append(out, inner + "GROUP BY")
+		}
+		out = explain_nodes(c.items, inner, out)
+		if c.is_distinct {
+			out = append(out, inner + "DISTINCT")
+		}
+		if len(c.order) > 0 && !c.is_ordered {
+			out = append(out, inner + "SORT")
+		}
+	}
+	if len(p.order) > 0 {
+		out = append(out, indent + "SORT")
+	}
+	return out
+}

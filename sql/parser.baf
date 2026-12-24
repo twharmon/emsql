@@ -1,0 +1,1277 @@
+import (
+	"emsql/dberr"
+	"emsql/types"
+	"strconv"
+	"strings"
+)
+
+// Words that cannot be names without quotes.
+const reserved str = " ALL AND AS ASC BETWEEN BY CASE CAST CHECK CONSTRAINT CREATE CROSS DEFAULT DELETE DESC DISTINCT DROP ELSE END EXCEPT EXISTS FALSE FOREIGN FROM FULL GROUP HAVING ILIKE IN INNER INSERT INTERSECT INTO IS JOIN LEFT LIKE LIMIT NATURAL NOT NULL OFFSET ON OR ORDER OUTER PRIMARY REFERENCES RETURNING RIGHT SELECT SET TABLE THEN TRUE UNION UNIQUE UPDATE USING VALUES WHEN WHERE WINDOW WITH "
+
+// Deeper expressions are refused, so that no input can exhaust the stack.
+const max_nesting i64 = 200
+
+type Parser struct {
+	source   str
+	tokens   []Token
+	at       i64
+	depth    i64
+	params   i64
+	names    []str
+}
+
+fn new_parser(source str) (*Parser, error) {
+	if !types.is_utf8(source) {
+		return nil, dberr.new(.syntax, "the statement is not valid UTF-8")
+	}
+	return &Parser{source: source, tokens: try tokenize(source, false)}, nil
+}
+
+// Parses one statement. A semicolon may follow it.
+pub fn parse(source str) (*Parsed, error) {
+	p := try new_parser(source)
+	for p.symbol(";") {}
+	out := try p.parsed()
+	for p.symbol(";") {}
+	if p.peek().kind != .end {
+		return nil, p.unexpected("the end of the statement")
+	}
+	return out, nil
+}
+
+// Parses statements separated by semicolons.
+pub fn parse_all(source str) ([]*Parsed, error) {
+	return parse_statements(try new_parser(source))
+}
+
+fn parse_statements(p *Parser) ([]*Parsed, error) {
+	out := []*Parsed{}
+	for {
+		for p.symbol(";") {}
+		if p.peek().kind == .end {
+			return out, nil
+		}
+		out = append(out, try p.parsed())
+		if p.peek().kind != .end && !p.symbol(";") {
+			return nil, p.unexpected("a semicolon")
+		}
+	}
+	return out, nil
+}
+
+// Parses an expression, as the catalog stores it.
+pub fn parse_expr(source str) (Expr, error) {
+	p := try new_parser(source)
+	e := try p.expr()
+	if p.peek().kind != .end {
+		return e, p.unexpected("the end of the expression")
+	}
+	return e, nil
+}
+
+fn (p *Parser) parsed() (*Parsed, error) {
+	p.params = 0
+	p.names = nil
+	start := p.peek().start
+	statement := try p.statement()
+	end := start
+	if p.at > 0 {
+		end = p.tokens[p.at - 1].end
+	}
+	return &Parsed{statement: statement, param_count: p.params, param_names: p.names, text: p.source[start:end]}, nil
+}
+
+fn (p *Parser) peek() Token {
+	return p.tokens[p.at]
+}
+
+fn (p *Parser) peek_at(n i64) Token {
+	if p.at + n >= len(p.tokens) {
+		return p.tokens[len(p.tokens) - 1]
+	}
+	return p.tokens[p.at + n]
+}
+
+fn (p *Parser) is_word(word str) bool {
+	t := p.tokens[p.at]
+	return t.kind == .word && t.text == word
+}
+
+fn (p *Parser) is_symbol(text str) bool {
+	t := p.tokens[p.at]
+	return t.kind == .symbol && t.text == text
+}
+
+// Takes the words if they all come next.
+fn (p *Parser) word(words ...str) bool {
+	for i, w := range words {
+		t := p.peek_at(i)
+		if t.kind != .word || t.text != w {
+			return false
+		}
+	}
+	p.at += len(words)
+	return true
+}
+
+fn (p *Parser) symbol(text str) bool {
+	if p.is_symbol(text) {
+		p.at++
+		return true
+	}
+	return false
+}
+
+fn (p *Parser) unexpected(wanted str) error {
+	t := p.peek()
+	got := "the end"
+	if t.kind != .end {
+		got = p.source[t.start:t.end]
+		if len(got) > 40 {
+			got = got[:40] + "..."
+		}
+	}
+	return syntax_at(p.source, t.start, "expected " + wanted + ", got " + got)
+}
+
+fn (p *Parser) fail(message str) error {
+	return syntax_at(p.source, p.peek().start, message)
+}
+
+fn unsupported(what str) error {
+	return dberr.new(.unsupported, what + " is not supported yet")
+}
+
+fn (p *Parser) want(words ...str) error {
+	if !p.word(...words) {
+		return p.unexpected(strings.join(words, " "))
+	}
+	return nil
+}
+
+fn (p *Parser) want_symbol(text str) error {
+	if !p.symbol(text) {
+		return p.unexpected(text)
+	}
+	return nil
+}
+
+fn is_name(t Token) bool {
+	return t.kind == .name || t.kind == .word && !strings.contains(reserved, " " + t.text + " ")
+}
+
+fn (p *Parser) name(what str) (str, error) {
+	t := p.peek()
+	if !is_name(t) {
+		return "", p.unexpected(what)
+	}
+	p.at++
+	return t.raw, nil
+}
+
+fn (p *Parser) name_list(what str) ([]str, error) {
+	try p.want_symbol("(")
+	out := []str{}
+	for {
+		out = append(out, try p.name(what))
+		if !p.symbol(",") {
+			break
+		}
+	}
+	try p.want_symbol(")")
+	return out, nil
+}
+
+fn (p *Parser) statement() (Statement, error) {
+	t := p.peek()
+	if t.kind == .symbol && t.text == "(" {
+		return .select(try p.select()), nil
+	}
+	if t.kind != .word {
+		return .vacuum, p.unexpected("a statement")
+	}
+	switch t.text {
+	case "SELECT", "VALUES", "WITH": return .select(try p.select()), nil
+	case "INSERT": return .insert(try p.insert()), nil
+	case "UPDATE": return .update(try p.update()), nil
+	case "DELETE": return .delete(try p.delete()), nil
+	case "CREATE": return p.create()
+	case "DROP":
+		p.at++
+		is_table := p.word("TABLE")
+		if !is_table && !p.word("INDEX") {
+			return .vacuum, p.unexpected("TABLE or INDEX")
+		}
+		d := &Drop{}
+		d.if_exists = p.word("IF", "EXISTS")
+		d.name = try p.name("a name")
+		if is_table {
+			return .drop_table(d), nil
+		}
+		return .drop_index(d), nil
+	case "ALTER": return .alter_table(try p.alter()), nil
+	case "EXPLAIN":
+		p.at++
+		_ = p.word("QUERY", "PLAN")
+		inner := try p.statement()
+		switch inner {
+		case .select, .insert, .update, .delete:
+		default: return .vacuum, dberr.new(.unsupported, "EXPLAIN works with SELECT, INSERT, UPDATE and DELETE")
+		}
+		return .explain(&Parsed{statement: inner, param_count: p.params, param_names: p.names}), nil
+	case "VACUUM":
+		p.at++
+		return .vacuum, nil
+	case "CHECKPOINT":
+		p.at++
+		return .checkpoint, nil
+	case "INTEGRITY":
+		p.at++
+		try p.want("CHECK")
+		return .integrity_check, nil
+	case "BEGIN":
+		p.at++
+		_ = p.word("TRANSACTION")
+		return .begin, nil
+	case "START":
+		p.at++
+		try p.want("TRANSACTION")
+		return .begin, nil
+	case "COMMIT", "END":
+		p.at++
+		_ = p.word("TRANSACTION")
+		return .commit, nil
+	case "ROLLBACK":
+		p.at++
+		_ = p.word("TRANSACTION")
+		return .rollback, nil
+	case "SET":
+		p.at++
+		try p.want("CONSTRAINTS", "ALL")
+		if p.word("DEFERRED") {
+			return .defer_constraints(true), nil
+		}
+		try p.want("IMMEDIATE")
+		return .defer_constraints(false), nil
+	case "PRAGMA": return .vacuum, dberr.new(.unsupported, "there are no PRAGMAs; WAL, foreign keys and checksums are always on, and the rest is in the open options")
+	default: return .vacuum, p.unexpected("a statement")
+	}
+}
+
+// ---- Queries ----
+
+fn (p *Parser) nest() error {
+	p.depth++
+	if p.depth > max_nesting {
+		return p.fail("the statement is nested too deeply")
+	}
+	return nil
+}
+
+fn (p *Parser) select() (*Select, error) {
+	try p.nest()
+	s := &Select{}
+	if p.word("WITH") {
+		if p.word("RECURSIVE") {
+			return nil, unsupported("WITH RECURSIVE")
+		}
+		for {
+			c := Cte{name: try p.name("a name")}
+			if p.is_symbol("(") {
+				c.columns = try p.name_list("a column name")
+			}
+			try p.want("AS")
+			try p.want_symbol("(")
+			c.query = try p.select()
+			try p.want_symbol(")")
+			s.ctes = append(s.ctes, c)
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	try p.core_into(s)
+	for {
+		if p.word("UNION") {
+			is_all := p.word("ALL")
+			if !is_all {
+				_ = p.word("DISTINCT")
+			}
+			s.union_all = append(s.union_all, is_all)
+			try p.core_into(s)
+		} else if p.is_word("EXCEPT") || p.is_word("INTERSECT") {
+			return nil, unsupported(p.peek().text)
+		} else {
+			break
+		}
+	}
+	if p.word("ORDER") {
+		try p.want("BY")
+		for {
+			t := OrderTerm{value: try p.expr()}
+			if p.word("DESC") {
+				t.descending = true
+			} else {
+				_ = p.word("ASC")
+			}
+			if p.word("NULLS", "FIRST") {
+				t.nulls = .first
+			} else if p.word("NULLS", "LAST") {
+				t.nulls = .last
+			}
+			s.order_by = append(s.order_by, t)
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	for {
+		if s.limit == nil && p.word("LIMIT") {
+			if !p.word("ALL") {
+				s.limit = try p.boxed_expr()
+			}
+		} else if s.offset == nil && p.word("OFFSET") {
+			s.offset = try p.boxed_expr()
+		} else {
+			break
+		}
+	}
+	p.depth--
+	return s, nil
+}
+
+// Adds a SELECT or VALUES, or a query in parentheses that is no more than that.
+fn (p *Parser) core_into(s *Select) error {
+	if p.symbol("(") {
+		inner := try p.select()
+		try p.want_symbol(")")
+		if len(inner.ctes) == 0 && len(inner.cores) == 1 && len(inner.order_by) == 0 && inner.limit == nil && inner.offset == nil {
+			s.cores = append(s.cores, inner.cores[0])
+			return nil
+		}
+		s.cores = append(s.cores, Core{items: []Item{Item{is_star: true}}, from: []Source{Source{query: inner}}})
+		return nil
+	}
+	s.cores = append(s.cores, try p.core())
+	return nil
+}
+
+fn (p *Parser) core() (Core, error) {
+	c := Core{}
+	if p.word("VALUES") {
+		for {
+			try p.want_symbol("(")
+			row := []Expr{}
+			for {
+				if p.is_word("DEFAULT") {
+					return c, unsupported("DEFAULT inside VALUES; leave the column out instead, which")
+				}
+				row = append(row, try p.expr())
+				if !p.symbol(",") {
+					break
+				}
+			}
+			try p.want_symbol(")")
+			if len(c.values) > 0 && len(c.values[0]) != len(row) {
+				return c, p.fail("all rows of VALUES need the same number of values")
+			}
+			c.values = append(c.values, row)
+			if !p.symbol(",") {
+				break
+			}
+		}
+		return c, nil
+	}
+	try p.want("SELECT")
+	if p.word("DISTINCT") {
+		c.is_distinct = true
+	} else {
+		_ = p.word("ALL")
+	}
+	c.items = try p.items()
+	if p.word("FROM") {
+		c.from = try p.sources()
+	}
+	if p.word("WHERE") {
+		c.where = try p.boxed_expr()
+	}
+	if p.word("GROUP") {
+		try p.want("BY")
+		for {
+			c.group_by = append(c.group_by, try p.expr())
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	if p.word("HAVING") {
+		c.having = try p.boxed_expr()
+	}
+	if p.is_word("WINDOW") {
+		return c, unsupported("WINDOW")
+	}
+	return c, nil
+}
+
+fn (p *Parser) items() ([]Item, error) {
+	out := []Item{}
+	for {
+		if p.symbol("*") {
+			out = append(out, Item{is_star: true})
+		} else if is_name(p.peek()) && p.peek_at(1).text == "." && p.peek_at(1).kind == .symbol && p.peek_at(2).text == "*" && p.peek_at(2).kind == .symbol {
+			out = append(out, Item{is_star: true, table: p.peek().raw})
+			p.at += 3
+		} else {
+			start := p.peek().start
+			item := Item{value: try p.expr()}
+			item.text = p.source[start:p.tokens[p.at - 1].end]
+			if p.word("AS") {
+				item.alias = try p.name("an alias")
+			} else if is_name(p.peek()) {
+				item.alias = try p.name("an alias")
+			}
+			out = append(out, item)
+		}
+		if !p.symbol(",") {
+			return out, nil
+		}
+	}
+	return out, nil
+}
+
+fn (p *Parser) sources() ([]Source, error) {
+	out := []Source{try p.source_item()}
+	for {
+		join := Join.inner
+		if p.symbol(",") || p.word("CROSS", "JOIN") {
+			join = .cross
+		} else if p.word("JOIN") || p.word("INNER", "JOIN") {
+		} else if p.word("LEFT", "JOIN") || p.word("LEFT", "OUTER", "JOIN") {
+			join = .left
+		} else if p.is_word("RIGHT") || p.is_word("FULL") || p.is_word("NATURAL") {
+			return nil, unsupported(p.peek().text + " JOIN")
+		} else {
+			return out, nil
+		}
+		s := try p.source_item()
+		s.join = join
+		if join != .cross {
+			if p.word("USING") {
+				s.using = try p.name_list("a column name")
+			} else {
+				try p.want("ON")
+				s.on = try p.boxed_expr()
+			}
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+fn (p *Parser) source_item() (Source, error) {
+	s := Source{}
+	if p.is_symbol("(") {
+		next := p.peek_at(1)
+		if !(next.kind == .word && (next.text == "SELECT" || next.text == "VALUES" || next.text == "WITH") || next.kind == .symbol && next.text == "(") {
+			return s, unsupported("a join in parentheses")
+		}
+		p.at++
+		s.query = try p.select()
+		try p.want_symbol(")")
+	} else {
+		s.table = try p.name("a table name")
+	}
+	if p.word("AS") || is_name(p.peek()) {
+		s.alias = try p.name("an alias")
+	}
+	return s, nil
+}
+
+// ---- Expressions ----
+
+fn (p *Parser) boxed_expr() (*Expr, error) {
+	e := try p.expr()
+	return &e, nil
+}
+
+fn (p *Parser) expr() (Expr, error) {
+	try p.nest()
+	e := try p.or_expr()
+	p.depth--
+	return e, nil
+}
+
+fn binary(op BinaryOp, left Expr, right Expr) Expr {
+	return .binary(&Binary{op: op, left: left, right: right})
+}
+
+// A long chain like `a OR b OR c` makes a deep tree, so its length counts as nesting.
+fn (p *Parser) or_expr() (Expr, error) {
+	left := try p.and_expr()
+	links := 0
+	for p.word("OR") {
+		links++
+		try p.chain(links)
+		left = binary(.any_of, left, try p.and_expr())
+	}
+	return left, nil
+}
+
+const max_chain i64 = 2000
+
+fn (p *Parser) chain(links i64) error {
+	if links > max_chain {
+		return p.fail("the expression is too long")
+	}
+	return nil
+}
+
+fn (p *Parser) and_expr() (Expr, error) {
+	left := try p.not_expr()
+	links := 0
+	for p.word("AND") {
+		links++
+		try p.chain(links)
+		left = binary(.all_of, left, try p.not_expr())
+	}
+	return left, nil
+}
+
+fn (p *Parser) not_expr() (Expr, error) {
+	if p.is_word("NOT") {
+		p.at++
+		try p.nest()
+		e := try p.not_expr()
+		p.depth--
+		return .unary(&Unary{op: .not, value: e}), nil
+	}
+	return p.comparison()
+}
+
+fn (p *Parser) comparison() (Expr, error) {
+	left := try p.sum()
+	links := 0
+	for {
+		links++
+		try p.chain(links)
+		t := p.peek()
+		if t.kind == .symbol {
+			op := BinaryOp.eq
+			switch t.text {
+			case "=", "==":
+			case "<>", "!=": op = .ne
+			case "<": op = .lt
+			case "<=": op = .le
+			case ">": op = .gt
+			case ">=": op = .ge
+			default: return left, nil
+			}
+			p.at++
+			left = binary(op, left, try p.sum())
+			continue
+		}
+		if t.kind != .word {
+			return left, nil
+		}
+		if t.text == "IS" {
+			p.at++
+			is_negated := p.word("NOT")
+			if p.word("NULL") {
+				left = .is_null(&IsNull{value: left, is_negated: is_negated})
+			} else {
+				op := BinaryOp.is_same
+				if p.word("DISTINCT", "FROM") {
+					is_negated = !is_negated
+				}
+				if is_negated {
+					op = .is_different
+				}
+				left = binary(op, left, try p.sum())
+			}
+			continue
+		}
+		is_negated := t.text == "NOT"
+		if is_negated {
+			next := p.peek_at(1).text
+			if next != "BETWEEN" && next != "IN" && next != "LIKE" && next != "ILIKE" {
+				return left, nil
+			}
+			p.at++
+		}
+		if p.word("BETWEEN") {
+			low := try p.sum()
+			try p.want("AND")
+			high := try p.sum()
+			left = .between(&Between{value: left, low: low, high: high, is_negated: is_negated})
+		} else if p.word("IN") {
+			left = try p.in_tail(left, is_negated)
+		} else if p.is_word("LIKE") || p.is_word("ILIKE") {
+			like := &Like{value: left, is_negated: is_negated, any_case: p.is_word("ILIKE")}
+			p.at++
+			like.pattern = try p.sum()
+			if p.word("ESCAPE") {
+				e := try p.sum()
+				like.escape = &e
+			}
+			left = .like(like)
+		} else {
+			return left, nil
+		}
+	}
+	return left, nil
+}
+
+fn (p *Parser) in_tail(left Expr, is_negated bool) (Expr, error) {
+	try p.want_symbol("(")
+	if p.is_word("SELECT") || p.is_word("VALUES") || p.is_word("WITH") {
+		q := try p.select()
+		try p.want_symbol(")")
+		return .in_query(&InQuery{value: left, query: q, is_negated: is_negated}), nil
+	}
+	list := &InList{value: left, is_negated: is_negated}
+	if !p.is_symbol(")") {
+		for {
+			list.items = append(list.items, try p.expr())
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	try p.want_symbol(")")
+	return .in_list(list), nil
+}
+
+fn (p *Parser) sum() (Expr, error) {
+	left := try p.product()
+	links := 0
+	for {
+		links++
+		try p.chain(links)
+		if p.symbol("+") {
+			left = binary(.add, left, try p.product())
+		} else if p.symbol("-") {
+			left = binary(.sub, left, try p.product())
+		} else {
+			return left, nil
+		}
+	}
+	return left, nil
+}
+
+fn (p *Parser) product() (Expr, error) {
+	left := try p.joined()
+	links := 0
+	for {
+		links++
+		try p.chain(links)
+		if p.symbol("*") {
+			left = binary(.mul, left, try p.joined())
+		} else if p.symbol("/") {
+			left = binary(.div, left, try p.joined())
+		} else if p.symbol("%") {
+			left = binary(.mod, left, try p.joined())
+		} else {
+			return left, nil
+		}
+	}
+	return left, nil
+}
+
+fn (p *Parser) joined() (Expr, error) {
+	left := try p.unary()
+	links := 0
+	for p.symbol("||") {
+		links++
+		try p.chain(links)
+		left = binary(.concat, left, try p.unary())
+	}
+	return left, nil
+}
+
+fn (p *Parser) unary() (Expr, error) {
+	if p.symbol("-") {
+		t := p.peek()
+		if t.kind == .number {
+			p.at++
+			return p.number("-" + t.text)
+		}
+		try p.nest()
+		e := try p.unary()
+		p.depth--
+		return .unary(&Unary{op: .neg, value: e}), nil
+	}
+	if p.symbol("+") {
+		try p.nest()
+		e := try p.unary()
+		p.depth--
+		return e, nil
+	}
+	return p.primary()
+}
+
+fn (p *Parser) number(text str) (Expr, error) {
+	if strings.index_byte(text, '.') < 0 && strings.index_byte(text, 'e') < 0 && strings.index_byte(text, 'E') < 0 {
+		n := strconv.parse_i64(text, 10) catch {
+			return .literal(.null), dberr.new(.out_of_range, "the integer " + text + " does not fit in 64 bits; write " + text + ".0 for a REAL")
+		}
+		return .literal(.integer(n)), nil
+	}
+	f := strconv.parse_f64(text) catch {
+		return .literal(.null), dberr.new(.out_of_range, "the number " + text + " is out of range")
+	}
+	if f - f != 0.0 {
+		return .literal(.null), dberr.new(.out_of_range, "the number " + text + " is out of range")
+	}
+	return .literal(.real(f)), nil
+}
+
+fn (p *Parser) primary() (Expr, error) {
+	t := p.peek()
+	switch t.kind {
+	case .number:
+		p.at++
+		return p.number(t.text)
+	case .text:
+		p.at++
+		return .literal(.text(t.text)), nil
+	case .blob:
+		p.at++
+		return .literal(.blob([]u8(t.text))), nil
+	case .param:
+		n := strconv.parse_i64(t.text, 10) catch { return .literal(.null), p.fail("a parameter number is too large") }
+		if n < 1 || n > 32766 {
+			return .literal(.null), p.fail("parameters are numbered from $1 to $32766")
+		}
+		if len(p.names) > 0 {
+			return .literal(.null), p.fail("a statement cannot use both $1 and :name parameters")
+		}
+		p.at++
+		if n > p.params {
+			p.params = n
+		}
+		return .param(n - 1), nil
+	case .named:
+		if p.params > 0 && len(p.names) == 0 {
+			return .literal(.null), p.fail("a statement cannot use both $1 and :name parameters")
+		}
+		p.at++
+		for i, known := range p.names {
+			if known == t.text {
+				return .param(i), nil
+			}
+		}
+		p.names = append(p.names, t.text)
+		p.params = len(p.names)
+		return .param(p.params - 1), nil
+	case .symbol:
+		if t.text == "(" {
+			p.at++
+			if p.is_word("SELECT") || p.is_word("VALUES") || p.is_word("WITH") {
+				q := try p.select()
+				try p.want_symbol(")")
+				return .subquery(q), nil
+			}
+			e := try p.expr()
+			if p.is_symbol(",") {
+				return e, unsupported("a row value like (a, b)")
+			}
+			try p.want_symbol(")")
+			return e, nil
+		}
+	case .word:
+		special, found := try p.keyword_expr(t.text)
+		if found {
+			return special, nil
+		}
+	default:
+	}
+	if !is_name(t) {
+		return .literal(.null), p.unexpected("an expression")
+	}
+	p.at++
+	if t.kind == .word && p.is_symbol("(") {
+		return p.call(t.raw)
+	}
+	if p.symbol(".") {
+		column := try p.name("a column name")
+		return .column(&Column{table: t.raw, name: column}), nil
+	}
+	return .column(&Column{name: t.raw}), nil
+}
+
+fn (p *Parser) keyword_expr(word str) (Expr, bool, error) {
+	switch word {
+	case "NULL":
+		p.at++
+		return .literal(.null), true, nil
+	case "TRUE":
+		p.at++
+		return .literal(.boolean(true)), true, nil
+	case "FALSE":
+		p.at++
+		return .literal(.boolean(false)), true, nil
+	case "TIMESTAMP":
+		if p.peek_at(1).kind == .text {
+			ns := try types.parse_timestamp(p.peek_at(1).text)
+			p.at += 2
+			return .literal(.timestamp(ns)), true, nil
+		}
+	case "CURRENT_TIMESTAMP":
+		p.at++
+		return .call(&Call{name: "now"}), true, nil
+	case "EXISTS":
+		p.at++
+		try p.want_symbol("(")
+		q := try p.select()
+		try p.want_symbol(")")
+		return .exists(q), true, nil
+	case "CASE":
+		p.at++
+		c := &Case{}
+		if !p.is_word("WHEN") {
+			c.operand = try p.boxed_expr()
+		}
+		for p.word("WHEN") {
+			test := try p.expr()
+			try p.want("THEN")
+			c.whens = append(c.whens, When{test: test, result: try p.expr()})
+		}
+		if len(c.whens) == 0 {
+			return .literal(.null), false, p.unexpected("WHEN")
+		}
+		if p.word("ELSE") {
+			c.otherwise = try p.boxed_expr()
+		}
+		try p.want("END")
+		return .case_when(c), true, nil
+	case "CAST":
+		p.at++
+		try p.want_symbol("(")
+		e := try p.expr()
+		try p.want("AS")
+		kind := try p.type_name()
+		try p.want_symbol(")")
+		return .cast(&Cast{value: e, target: kind}), true, nil
+	default:
+	}
+	return .literal(.null), false, nil
+}
+
+fn (p *Parser) call(name str) (Expr, error) {
+	try p.want_symbol("(")
+	c := &Call{name: strings.to_lower(name)}
+	if p.symbol("*") {
+		c.is_star = true
+	} else if !p.is_symbol(")") {
+		c.is_distinct = p.word("DISTINCT")
+		for {
+			c.args = append(c.args, try p.expr())
+			if !p.symbol(",") {
+				break
+			}
+		}
+	}
+	try p.want_symbol(")")
+	if p.is_word("OVER") {
+		return .literal(.null), unsupported("a window function")
+	}
+	if p.is_word("FILTER") {
+		return .literal(.null), unsupported("FILTER")
+	}
+	return .call(c), nil
+}
+
+fn (p *Parser) type_name() (types.Type, error) {
+	t := p.peek()
+	if t.kind != .word {
+		return .any, p.unexpected("a type")
+	}
+	kind := types.Type.any
+	hint := ""
+	switch t.text {
+	case "INTEGER", "INT", "BIGINT": kind = .integer
+	case "REAL": kind = .real
+	case "TEXT": kind = .text
+	case "BLOB": kind = .blob
+	case "BOOLEAN", "BOOL": kind = .boolean
+	case "TIMESTAMP": kind = .timestamp
+	case "ANY":
+	case "VARCHAR", "CHAR", "CHARACTER", "STRING", "CLOB", "UUID": hint = "TEXT"
+	case "DOUBLE", "FLOAT", "NUMERIC", "DECIMAL": hint = "REAL"
+	case "SMALLINT", "TINYINT", "SERIAL": hint = "INTEGER"
+	case "DATETIME", "DATE", "TIMESTAMPTZ": hint = "TIMESTAMP"
+	case "BYTEA": hint = "BLOB"
+	default: hint = "INTEGER, REAL, TEXT, BLOB, BOOLEAN, TIMESTAMP or ANY"
+	}
+	if hint != "" {
+		return .any, p.fail("there is no type " + t.raw + "; use " + hint)
+	}
+	p.at++
+	return kind, nil
+}
+
+// ---- Changes ----
+
+fn (p *Parser) assignments() ([]Assignment, error) {
+	out := []Assignment{}
+	for {
+		column := try p.name("a column name")
+		try p.want_symbol("=")
+		out = append(out, Assignment{column: column, value: try p.expr()})
+		if !p.symbol(",") {
+			return out, nil
+		}
+	}
+	return out, nil
+}
+
+fn (p *Parser) returning() ([]Item, error) {
+	if !p.word("RETURNING") {
+		return nil, nil
+	}
+	return p.items()
+}
+
+fn (p *Parser) insert() (*Insert, error) {
+	try p.want("INSERT")
+	if p.is_word("OR") {
+		return nil, dberr.new(.unsupported, "INSERT OR ... is not supported; use ON CONFLICT")
+	}
+	try p.want("INTO")
+	s := &Insert{table: try p.name("a table name")}
+	if p.word("AS") {
+		s.alias = try p.name("an alias")
+	}
+	if p.is_symbol("(") && !(p.peek_at(1).kind == .word && (p.peek_at(1).text == "SELECT" || p.peek_at(1).text == "WITH")) {
+		s.columns = try p.name_list("a column name")
+	}
+	s.overriding = p.word("OVERRIDING", "SYSTEM", "VALUE")
+	if !p.word("DEFAULT", "VALUES") {
+		s.query = try p.select()
+	}
+	if p.word("ON") {
+		try p.want("CONFLICT")
+		c := &Conflict{}
+		if p.is_symbol("(") {
+			c.columns = try p.name_list("a column name")
+		}
+		try p.want("DO")
+		if p.word("UPDATE") {
+			if len(c.columns) == 0 {
+				return nil, p.fail("ON CONFLICT DO UPDATE needs the columns of a constraint")
+			}
+			try p.want("SET")
+			c.is_update = true
+			c.assignments = try p.assignments()
+			if p.word("WHERE") {
+				c.where = try p.boxed_expr()
+			}
+		} else {
+			try p.want("NOTHING")
+		}
+		s.conflict = c
+	}
+	s.returning = try p.returning()
+	return s, nil
+}
+
+fn (p *Parser) alias() (str, error) {
+	if p.word("AS") || is_name(p.peek()) {
+		return p.name("an alias")
+	}
+	return "", nil
+}
+
+fn (p *Parser) update() (*Update, error) {
+	try p.want("UPDATE")
+	s := &Update{table: try p.name("a table name")}
+	s.alias = try p.alias()
+	try p.want("SET")
+	s.assignments = try p.assignments()
+	if p.is_word("FROM") {
+		return nil, unsupported("UPDATE ... FROM")
+	}
+	if p.word("WHERE") {
+		s.where = try p.boxed_expr()
+	}
+	s.returning = try p.returning()
+	return s, nil
+}
+
+fn (p *Parser) delete() (*Delete, error) {
+	try p.want("DELETE")
+	try p.want("FROM")
+	s := &Delete{table: try p.name("a table name")}
+	s.alias = try p.alias()
+	if p.word("WHERE") {
+		s.where = try p.boxed_expr()
+	}
+	s.returning = try p.returning()
+	return s, nil
+}
+
+// ---- Definitions ----
+
+fn (p *Parser) create() (Statement, error) {
+	try p.want("CREATE")
+	if p.word("TABLE") {
+		return .create_table(try p.create_table()), nil
+	}
+	is_unique := p.word("UNIQUE")
+	if p.word("INDEX") {
+		return .create_index(try p.create_index(is_unique)), nil
+	}
+	if p.is_word("VIEW") || p.is_word("TRIGGER") || p.is_word("VIRTUAL") || p.is_word("TEMP") || p.is_word("TEMPORARY") {
+		return .vacuum, unsupported("CREATE " + p.peek().text)
+	}
+	return .vacuum, p.unexpected("TABLE or INDEX")
+}
+
+fn (p *Parser) create_table() (*CreateTable, error) {
+	t := &CreateTable{if_not_exists: p.word("IF", "NOT", "EXISTS")}
+	t.name = try p.name("a table name")
+	try p.want_symbol("(")
+	for {
+		name := ""
+		if p.word("CONSTRAINT") {
+			name = try p.name("a constraint name")
+		}
+		if p.is_word("PRIMARY") || p.is_word("UNIQUE") || p.is_word("FOREIGN") || p.is_word("CHECK") {
+			try p.table_constraint(t, name)
+		} else {
+			if name != "" {
+				return nil, p.unexpected("a constraint")
+			}
+			try p.column_def(t)
+		}
+		if !p.symbol(",") {
+			break
+		}
+	}
+	try p.want_symbol(")")
+	if p.is_word("WITHOUT") || p.is_word("STRICT") {
+		return nil, p.fail("tables are always strict and have no rowid, so leave out " + p.peek().raw)
+	}
+	return t, nil
+}
+
+fn (p *Parser) nulls_not_distinct() bool {
+	if p.word("NULLS", "NOT", "DISTINCT") {
+		return true
+	}
+	_ = p.word("NULLS", "DISTINCT")
+	return false
+}
+
+fn (p *Parser) set_primary_key(t *CreateTable, columns []str) error {
+	if len(t.primary_key) > 0 {
+		return p.fail("a table can have only one PRIMARY KEY")
+	}
+	t.primary_key = columns
+	return nil
+}
+
+fn (p *Parser) table_constraint(t *CreateTable, name str) error {
+	if p.word("PRIMARY", "KEY") {
+		return p.set_primary_key(t, try p.name_list("a column name"))
+	}
+	if p.word("UNIQUE") {
+		nulls := p.nulls_not_distinct()
+		t.uniques = append(t.uniques, UniqueDef{name: name, columns: try p.name_list("a column name"), nulls_not_distinct: nulls})
+		return nil
+	}
+	if p.word("CHECK") {
+		return p.check_constraint(t, name)
+	}
+	try p.want("FOREIGN", "KEY")
+	columns := try p.name_list("a column name")
+	return p.references(t, name, columns)
+}
+
+fn (p *Parser) check_constraint(t *CreateTable, name str) error {
+	try p.want_symbol("(")
+	t.checks = append(t.checks, CheckDef{name: name, test: try p.expr()})
+	return p.want_symbol(")")
+}
+
+fn (p *Parser) references(t *CreateTable, name str, columns []str) error {
+	try p.want("REFERENCES")
+	fk := ForeignKey{name: name, columns: columns, parent: try p.name("a table name")}
+	if p.is_symbol("(") {
+		fk.parent_columns = try p.name_list("a column name")
+		if len(fk.parent_columns) != len(columns) {
+			return p.fail("a foreign key needs as many columns as it references")
+		}
+	}
+	for {
+		if p.word("ON", "DELETE") {
+			fk.on_delete = try p.action()
+		} else if p.word("ON", "UPDATE") {
+			fk.on_update = try p.action()
+		} else {
+			break
+		}
+	}
+	if p.is_word("DEFERRABLE") {
+		return p.fail("foreign keys need no DEFERRABLE; SET CONSTRAINTS ALL DEFERRED works for all of them")
+	}
+	t.foreign_keys = append(t.foreign_keys, fk)
+	return nil
+}
+
+fn (p *Parser) action() (Action, error) {
+	if p.word("CASCADE") {
+		return .cascade, nil
+	}
+	if p.word("RESTRICT") {
+		return .restrict, nil
+	}
+	if p.word("SET", "NULL") {
+		return .set_null, nil
+	}
+	if p.word("NO", "ACTION") {
+		return .no_action, nil
+	}
+	if p.is_word("SET") {
+		return .no_action, unsupported("SET DEFAULT")
+	}
+	return .no_action, p.unexpected("CASCADE, RESTRICT, SET NULL or NO ACTION")
+}
+
+fn (p *Parser) column_def(t *CreateTable) error {
+	c := ColumnDef{name: try p.name("a column name")}
+	c.kind = try p.type_name()
+	for {
+		name := ""
+		if p.word("CONSTRAINT") {
+			name = try p.name("a constraint name")
+		}
+		if p.word("NOT", "NULL") {
+			c.not_null = true
+		} else if p.word("NULL") {
+		} else if p.word("DEFAULT") {
+			c.default_to = try p.default_value()
+		} else if p.word("PRIMARY", "KEY") {
+			try p.set_primary_key(t, []str{c.name})
+			if p.is_word("AUTOINCREMENT") {
+				return p.fail("there is no AUTOINCREMENT; use GENERATED BY DEFAULT AS IDENTITY")
+			}
+		} else if p.word("UNIQUE") {
+			t.uniques = append(t.uniques, UniqueDef{name: name, nulls_not_distinct: p.nulls_not_distinct(), columns: []str{c.name}})
+		} else if p.word("CHECK") {
+			try p.check_constraint(t, name)
+		} else if p.is_word("REFERENCES") {
+			try p.references(t, name, []str{c.name})
+		} else if p.word("GENERATED") {
+			if p.word("ALWAYS") {
+				c.identity = .always
+			} else {
+				try p.want("BY", "DEFAULT")
+				c.identity = .by_default
+			}
+			try p.want("AS")
+			if !p.word("IDENTITY") {
+				return unsupported("a computed column")
+			}
+		} else if p.is_word("COLLATE") {
+			return unsupported("COLLATE")
+		} else {
+			if name != "" {
+				return p.unexpected("a constraint")
+			}
+			break
+		}
+	}
+	t.columns = append(t.columns, c)
+	return nil
+}
+
+fn (p *Parser) default_value() (*Expr, error) {
+	// Not a full expression, because NOT NULL can follow.
+	e := try p.sum()
+	return &e, nil
+}
+
+fn (p *Parser) create_index(is_unique bool) (*CreateIndex, error) {
+	i := &CreateIndex{is_unique: is_unique, if_not_exists: p.word("IF", "NOT", "EXISTS")}
+	i.name = try p.name("an index name")
+	try p.want("ON")
+	i.table = try p.name("a table name")
+	try p.want_symbol("(")
+	for {
+		i.columns = append(i.columns, try p.name("a column name"))
+		if p.is_symbol("(") {
+			return nil, unsupported("an index on an expression")
+		}
+		if p.word("DESC") {
+			return nil, dberr.new(.unsupported, "indexes have no DESC; they can be read in both directions")
+		}
+		_ = p.word("ASC")
+		if !p.symbol(",") {
+			break
+		}
+	}
+	try p.want_symbol(")")
+	i.nulls_not_distinct = p.nulls_not_distinct()
+	if p.word("WHERE") {
+		i.where = try p.boxed_expr()
+	}
+	return i, nil
+}
+
+fn (p *Parser) alter() (*AlterTable, error) {
+	try p.want("ALTER", "TABLE")
+	a := &AlterTable{table: try p.name("a table name")}
+	if p.word("ADD") {
+		_ = p.word("COLUMN")
+		a.kind = .add_column
+		a.addition = &CreateTable{name: a.table}
+		return a, p.column_def(a.addition)
+	}
+	if p.word("DROP") {
+		_ = p.word("COLUMN")
+		a.kind = .drop_column
+		a.column = try p.name("a column name")
+		return a, nil
+	}
+	if p.word("RENAME", "TO") {
+		a.kind = .rename_table
+		a.new_name = try p.name("a table name")
+		return a, nil
+	}
+	if p.word("RENAME") {
+		_ = p.word("COLUMN")
+		a.kind = .rename_column
+		a.column = try p.name("a column name")
+		try p.want("TO")
+		a.new_name = try p.name("a column name")
+		return a, nil
+	}
+	if p.word("ALTER") {
+		_ = p.word("COLUMN")
+		a.kind = .restart_identity
+		a.column = try p.name("a column name")
+		if !p.word("RESTART", "WITH") {
+			return nil, unsupported("ALTER COLUMN other than RESTART WITH")
+		}
+		sign := ""
+		if p.symbol("-") {
+			sign = "-"
+		}
+		if p.peek().kind != .number {
+			return nil, p.unexpected("a number")
+		}
+		a.number = strconv.atoi(sign + p.peek().text) catch { return nil, p.unexpected("an integer") }
+		p.at++
+		return a, nil
+	}
+	return nil, p.unexpected("ADD, DROP or RENAME")
+}
+
+// Reports whether text ends with a semicolon that ends a statement, and not
+// inside a string or comment.
+pub fn is_complete(text str) bool {
+	tokens := tokenize(text, false) catch err { return !strings.contains(err.error(), "is not closed") }
+	n := len(tokens)
+	return n > 1 && tokens[n - 2].kind == .symbol && tokens[n - 2].text == ";"
+}

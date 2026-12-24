@@ -1,0 +1,190 @@
+import (
+	"strconv"
+)
+
+// Report collects the problems that a check finds.
+pub type Report struct {
+	pub problems []str
+	seen         map[u32]bool
+	tx           *Tx
+	buf          []u8
+}
+
+const max_problems i64 = 100
+
+pub fn (r *Report) add(message str) void {
+	if len(r.problems) < max_problems {
+		r.problems = append(r.problems, message)
+	}
+}
+
+// Notes a use of a page. Reads it from the disk, not the cache.
+fn (r *Report) visit(no u32, what str) ([]u8, bool) {
+	if no == 0 || no > r.tx.meta.page_count {
+		r.add(what + " refers to " + page_name(no) + ", which does not exist")
+		return nil, false
+	}
+	if r.seen[no] or false {
+		r.add(page_name(no) + " is used twice, the second time by " + what)
+		return nil, false
+	}
+	r.seen[no] = true
+	if d := r.tx.dirty[no] or nil; d != nil {
+		return d.data, true
+	}
+	sh := r.tx.pager.shards[no & shard_mask]
+	sh.mu.lock()
+	var frame u32
+	slot := sh.slots[no] or nil
+	if slot != nil {
+		frame, _ = slot.find(r.tx.read_mark)
+	}
+	sh.mu.unlock()
+	page := make([]u8, r.tx.pager.page_size)
+	r.tx.pager.read_raw(no, frame, page) catch err {
+		r.add(what + ": " + err.error())
+		return nil, false
+	}
+	return page, true
+}
+
+// Starts a check with page 1 and the list of free pages.
+pub fn check_start(tx *Tx) *Report {
+	r := &Report{tx: tx, seen: make(map[u32]bool)}
+	_, _ = r.visit(1, "the database")
+	found := 0
+	for no := tx.meta.free_head; no != 0; {
+		trunk, ok := r.visit(no, "the list of free pages")
+		if !ok {
+			break
+		}
+		if trunk[8] != type_free {
+			r.add(page_name(no) + " is not a list of free pages")
+			break
+		}
+		found++
+		for i := range i64(get_u32(trunk, page_header)) {
+			free := get_u32(trunk, free_entries + i * 4)
+			if free == 0 || free > tx.meta.page_count || (r.seen[free] or false) {
+				r.add("the list of free pages has a wrong entry for " + page_name(free))
+			}
+			r.seen[free] = true
+			found++
+		}
+		no = get_u32(trunk, 16)
+	}
+	if found != i64(tx.meta.free_count) {
+		r.add("there are " + strconv.itoa(found) + " free pages instead of " + strconv.itoa(i64(tx.meta.free_count)))
+	}
+	return r
+}
+
+// Checks the structure of a tree and the order of its keys.
+pub fn (r *Report) check_tree(root u32, name str) void {
+	_ = r.check_node(root, name, nil, nil, 0)
+}
+
+// Returns the depth of the leaves below a page, or -1 after a problem.
+fn (r *Report) check_node(no u32, name str, low []u8, high []u8, depth i64) i64 {
+	if depth > max_depth {
+		r.add(name + " is too deep")
+		return -1
+	}
+	page, ok := r.visit(no, name)
+	if !ok {
+		return -1
+	}
+	if page[8] != type_leaf && page[8] != type_interior {
+		r.add(page_name(no) + " of " + name + " is not a tree page")
+		return -1
+	}
+	n := cell_count(page)
+	used := 0
+	top := get_u16(page, 12)
+	var before []u8 = low
+	for i := range n {
+		at := cell_at(page, i)
+		if at < top || at + leaf_head > len(page) || at + cell_size(page, at) > len(page) {
+			r.add(page_name(no) + " of " + name + " has a cell outside its cell area")
+			return -1
+		}
+		used += cell_size(page, at)
+		key := cell_key(page, i)
+		if before != nil && (compare_keys(before, key) > 0 || i > 0 && compare_keys(before, key) == 0) {
+			r.add(page_name(no) + " of " + name + " has keys out of order")
+		}
+		if high != nil && compare_keys(key, high) >= 0 {
+			r.add(page_name(no) + " of " + name + " has a key that belongs further right")
+		}
+		before = key
+	}
+	if used + get_u16(page, 14) != len(page) - top {
+		r.add(page_name(no) + " of " + name + " has a wrong count of free bytes")
+	}
+	if page[8] == type_leaf {
+		for i := range n {
+			r.check_overflow(page, i, name)
+		}
+		return depth
+	}
+	result := -2
+	for i := range n + 1 {
+		from := low
+		to := high
+		if i > 0 {
+			from = cell_key(page, i - 1)
+		}
+		if i < n {
+			to = cell_key(page, i)
+		}
+		d := r.check_node(child_at(page, i), name, from, to, depth + 1)
+		if d >= 0 && result >= 0 && d != result {
+			r.add(name + " has leaves at different depths")
+		}
+		if d >= 0 {
+			result = d
+		}
+	}
+	return result
+}
+
+fn (r *Report) check_overflow(page []u8, i i64, name str) void {
+	at := cell_at(page, i)
+	key_len := get_u16(page, at)
+	n := i64(get_u32(page, at + 2))
+	local := local_size(len(page), key_len, n)
+	if local == n {
+		return
+	}
+	next := get_u32(page, at + leaf_head + key_len + local)
+	for left := n - local; left > 0; left -= len(page) - page_header {
+		over, ok := r.visit(next, name)
+		if !ok {
+			return
+		}
+		if over[8] != type_overflow {
+			r.add(page_name(next) + " of " + name + " is not an overflow page")
+			return
+		}
+		next = get_u32(over, 16)
+	}
+	if next != 0 {
+		r.add(name + " has an overflow chain that is too long")
+	}
+}
+
+// Reports pages that belong to nothing.
+pub fn (r *Report) finish() void {
+	lost := 0
+	for no := u32(1); no <= r.tx.meta.page_count; no++ {
+		if !(r.seen[no] or false) {
+			lost++
+			if lost <= 5 {
+				r.add(page_name(no) + " belongs to nothing")
+			}
+		}
+	}
+	if lost > 5 {
+		r.add(strconv.itoa(lost) + " pages belong to nothing")
+	}
+}

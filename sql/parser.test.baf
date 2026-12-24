@@ -1,0 +1,126 @@
+import (
+	"emsql/dberr"
+	"errors"
+	"strings"
+	"testing"
+)
+
+fn test_expressions_print_with_their_structure(t *testing.T) void {
+	for source, want := range map[str]str{
+		"1 + 2 * 3": "1 + (2 * 3)",
+		"a or b and not c = 1": "a OR (b AND (NOT (c = 1)))",
+		"-5 - -x": "-5 - (- x)",
+		"a not in (1, 'it''s') and b is not null": "(a NOT IN (1, 'it''s')) AND (b IS NOT NULL)",
+		"x between 1 and 2 and y": "(x BETWEEN 1 AND 2) AND y",
+		"a || b || 'c'": "(a || b) || 'c'",
+		"case when a then 1 else 2.50 end": "CASE WHEN a THEN 1 ELSE 2.5 END",
+		"cast(a as text) like 'x%' escape '!'": "CAST(a AS TEXT) LIKE 'x%' ESCAPE '!'",
+		"count(distinct t.\"Odd name\")": "count(DISTINCT t.\"Odd name\")",
+		"a is distinct from null or x'00ff' = b": "(a IS DISTINCT FROM NULL) OR (x'00ff' = b)",
+		"timestamp '2024-05-01' < now()": "TIMESTAMP '2024-05-01T00:00:00Z' < now()",
+		"-9223372036854775808": "(-9223372036854775807 - 1)",
+		"$2 + 1e300": "$2 + 1e+300",
+	} {
+		e := parse_expr(source) catch err {
+			t.error(source + ": " + err.error())
+			continue
+		}
+		t.equal(print_expr(e), want, source)
+		again := parse_expr(want) catch err {
+			t.error(want + ": " + err.error())
+			continue
+		}
+		if want != "(-9223372036854775807 - 1)" {
+			t.equal(print_expr(again), want, "round trip")
+		}
+	}
+}
+
+fn test_create_table_round_trips(t *testing.T) void {
+	source := "create table if not exists orders (id integer generated always as identity primary key, who integer not null references users on delete cascade, note text default 'x', total real check (total >= 0), at timestamp default now(), unique nulls not distinct (who, note), constraint fk foreign key (who, note) references a (b, c) on update set null)"
+	parsed := parse(source) catch err {
+		t.error(err.error())
+		return
+	}
+	switch parsed.statement {
+	case .create_table(c):
+		text := print_create_table(c)
+		again := parse(text) catch err {
+			t.error(err.error() + " in " + text)
+			return
+		}
+		switch again.statement {
+		case .create_table(c2): t.equal(print_create_table(c2), text, "round trip")
+		default: t.error("not a table")
+		}
+	default: t.error("not a table")
+	}
+}
+
+fn test_valid_statements(t *testing.T) void {
+	for _, s := range []str{
+		"select 1",
+		"select *, t.*, a b, c as d from t join u on t.a = u.b left join v using (x, y), w cross join z where a group by b having c order by 1 desc nulls last, 2 limit 5 offset $1;",
+		"with a(x) as (select 1), b as (values (1, 2), (3, 4)) select * from a union all select 2 union select 3 order by x",
+		"select (select max(a) from t), exists (select 1), a in (select b from c) from (select 1 a) q",
+		"insert into t (a, b) values ($1, $2), (3, 4) on conflict (a) do update set b = excluded.b where t.b < 3 returning *",
+		"insert into t select * from u on conflict do nothing",
+		"insert into t default values",
+		"update t as x set a = a + 1, b = null where c returning a",
+		"delete from t where a = :id",
+		"create unique index if not exists i on t (a, b) nulls not distinct where a is not null",
+		"alter table t add column x integer not null default 5",
+		"alter table t drop column x",
+		"alter table t rename column x to y",
+		"alter table t rename to u",
+		"explain query plan select 1",
+		"drop table if exists t",
+		"-- comment\nvacuum /* and */ ;",
+		"integrity check",
+		"set constraints all deferred",
+	} {
+		_, err := parse(s)
+		if err != nil {
+			t.error(s + ": " + err.error())
+		}
+	}
+}
+
+fn test_errors_point_to_the_problem(t *testing.T) void {
+	for source, want := range map[str]str{
+		"select\n  from t": "expected an expression, got from at line 2, column 3",
+		"select 1 2": "expected the end of the statement, got 2",
+		"select 'abc": "a quote is not closed at line 1, column 8",
+		"select ?": "write parameters as $1",
+		"select $1, :a": "both $1 and :name",
+		"select 99999999999999999999": "does not fit in 64 bits",
+		"create table t (a varchar)": "there is no type varchar; use TEXT",
+		"pragma foreign_keys = on": "there are no PRAGMAs",
+		"select row_number() over (order by a) from t": "window function is not supported",
+		"with recursive a as (select 1) select 1": "WITH RECURSIVE is not supported",
+		"insert into t values (1), (2, 3)": "same number of values",
+	} {
+		_, err := parse(source)
+		if err == nil {
+			t.error("no error for " + source)
+			continue
+		}
+		t.assert(strings.contains(err.error(), want), source + " gave " + err.error())
+	}
+	deep := strings.repeat("(", 100000) + "1" + strings.repeat(")", 100000)
+	_, err := parse("select " + deep)
+	t.assert(errors.is(err, dberr.err_syntax()), "deep nesting is an error")
+	_, err = parse("select " + strings.repeat("- ", 100000) + "1")
+	t.assert(errors.is(err, dberr.err_syntax()), "deep negation is an error")
+}
+
+fn test_parser_survives_garbage(t *testing.T) void {
+	seeds := [][]u8{
+		[]u8("select a, b from t where a = 1 and b in (1, 2) order by a limit 3"),
+		[]u8("insert into t (a) values ('x''y', x'00', 1.5e3) on conflict (a) do nothing"),
+		[]u8("create table t (a integer primary key, b text default 'q' check (b <> ''))"),
+	}
+	t.fuzz(seeds, data => {
+		_, _ = parse_all(str(data))
+	})
+}

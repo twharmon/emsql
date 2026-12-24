@@ -1,0 +1,75 @@
+import (
+	"emsql/dberr"
+	"errors"
+	"sync"
+	"task"
+	"time"
+)
+
+// Gate admits one writer at a time, in the order they came. Waiting tasks are
+// parked on the scheduler, and a release hands over to the first of them.
+type Gate struct {
+	mu    sync.Mutex
+	held  bool
+	queue []*Waiter
+}
+
+type Waiter struct {
+	turn    *task.Channel<bool>
+	granted bool
+}
+
+fn (g *Gate) acquire(timeout_ns i64) error {
+	g.mu.lock()
+	if !g.held {
+		g.held = true
+		g.mu.unlock()
+		return nil
+	}
+	w := &Waiter{turn: task.channel<bool>(1)}
+	g.queue = append(g.queue, w)
+	g.mu.unlock()
+
+	_, err := w.turn.recv_timeout(time.nanoseconds(timeout_ns))
+	if err == nil {
+		return nil
+	}
+	g.mu.lock()
+	if w.granted {
+		// The turn came just as the wait ended.
+		g.mu.unlock()
+		if errors.is(err, task.err_canceled()) || task.canceled() {
+			g.release()
+			return err
+		}
+		return nil
+	}
+	for i, other := range g.queue {
+		if other == w {
+			rest := make([]*Waiter, 0, len(g.queue) - 1)
+			rest = append(rest, ...g.queue[:i])
+			g.queue = append(rest, ...g.queue[i + 1:])
+			break
+		}
+	}
+	g.mu.unlock()
+	if task.canceled() {
+		return err
+	}
+	return dberr.new(.timeout, "timed out waiting for the write transaction of another task")
+}
+
+fn (g *Gate) release() void {
+	g.mu.lock()
+	if len(g.queue) == 0 {
+		g.held = false
+		g.mu.unlock()
+		return
+	}
+	next := g.queue[0]
+	g.queue[0] = nil
+	g.queue = g.queue[1:]
+	next.granted = true
+	g.mu.unlock()
+	_, _ = next.turn.try_send(true)
+}

@@ -1,0 +1,809 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"strconv"
+)
+
+// ---- Plans ----
+
+type SetColumn struct {
+	column i64
+	value  *Node
+}
+
+type InsertPlan struct {
+	table        *Table
+	columns      []i64
+	query        *SelectPlan // nil for DEFAULT VALUES
+	overriding   bool
+	has_conflict bool
+	any_target   bool   // ON CONFLICT without columns
+	target       *Index // nil for the primary key
+	is_update    bool
+	set          []SetColumn
+	where        *Node
+	returning    []*Node
+}
+
+// Changes the rows that core finds. UPDATE has a set, DELETE does not.
+type ChangePlan struct {
+	table     *Table
+	core      *CorePlan
+	is_delete bool
+	set       []SetColumn
+	returning []*Node
+}
+
+fn (b *Binder) change_table(name str) (*Table, error) {
+	t := try b.schema.table(name)
+	if t.is_system {
+		return nil, dberr.new(.schema, "table " + t.name + " cannot be changed")
+	}
+	return t, nil
+}
+
+fn (b *Binder) returning(t *Table, alias str, items []sql.Item) ([]*Node, []OutputColumn, error) {
+	s := &Scope{}
+	try s.add_source(table_source(t, alias))
+	nodes := []*Node{}
+	columns := []OutputColumn{}
+	if len(items) == 0 {
+		return nodes, columns, nil
+	}
+	for _, item := range try expand_stars(items, s) {
+		n := try b.expr(s, item.value)
+		nodes = append(nodes, n)
+		columns = append(columns, OutputColumn{name: item_name(item), kind: n.kind})
+	}
+	return nodes, columns, nil
+}
+
+fn (b *Binder) set_columns(s *Scope, t *Table, list []sql.Assignment) ([]SetColumn, error) {
+	out := []SetColumn{}
+	for _, a := range list {
+		column := try t.need_column(a.column)
+		for _, known := range out {
+			if known.column == column {
+				return nil, dberr.new(.schema, "column " + a.column + " is set twice")
+			}
+		}
+		if t.columns[column].identity == .always {
+			return nil, dberr.new(.schema, "column " + a.column + " is GENERATED ALWAYS and cannot be set")
+		}
+		n := try b.expr(s, a.value)
+		try check_assignable(n.kind, t, column)
+		out = append(out, SetColumn{column: column, value: n})
+	}
+	return out, nil
+}
+
+fn check_assignable(kind types.Type, t *Table, column i64) error {
+	c := t.columns[column]
+	if fits(kind, c.kind) {
+		return nil
+	}
+	hint := ""
+	if c.kind == .timestamp && kind == .text {
+		hint = "; write a timestamp as TIMESTAMP '2024-05-01 10:30:00'"
+	}
+	if c.kind == .boolean && kind == .integer {
+		hint = "; use TRUE and FALSE"
+	}
+	return &dberr.Error{code: .type_mismatch, message: "column " + t.name + "." + c.name + " is " + c.kind.sql() + " and cannot hold " + kind.sql() + hint, table: t.name, column: c.name}
+}
+
+fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
+	t := try b.change_table(q.table)
+	p := &InsertPlan{table: t, overriding: q.overriding}
+	if len(q.columns) > 0 {
+		p.columns = try t.need_columns(q.columns)
+	} else {
+		for i := range len(t.columns) {
+			p.columns = append(p.columns, i)
+		}
+	}
+	if q.query == nil {
+		p.columns = nil
+	} else {
+		p.query = try b.select(q.query, nil)
+		n := len(p.query.columns)
+		if n != len(p.columns) {
+			return nil, nil, dberr.new(.schema, "INSERT INTO " + t.name + " has " + plural(n, "value") + " for " + plural(len(p.columns), "column"))
+		}
+		for i, c := range p.columns {
+			try check_assignable(p.query.columns[i].kind, t, c)
+		}
+	}
+	if c := q.conflict; c != nil {
+		p.has_conflict = true
+		p.any_target = len(c.columns) == 0
+		if !p.any_target {
+			target, found := t.unique_with(try t.need_columns(c.columns))
+			if !found {
+				return nil, nil, dberr.new(.schema, "ON CONFLICT needs the columns of the PRIMARY KEY or of a UNIQUE constraint")
+			}
+			p.target = target
+		}
+		p.is_update = c.is_update
+		if c.is_update {
+			s := &Scope{}
+			try s.add_source(table_source(t, q.alias))
+			try s.add_source(table_source(t, "excluded"))
+			p.set = try b.set_columns(s, t, c.assignments)
+			if c.where != nil {
+				p.where = try b.condition(s, *c.where)
+			}
+		}
+	}
+	nodes, columns := try b.returning(t, q.alias, q.returning)
+	p.returning = nodes
+	return p, columns, nil
+}
+
+fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Expr, returning []sql.Item, is_delete bool) (*ChangePlan, []OutputColumn, error) {
+	t := try b.change_table(table)
+	s := &Scope{}
+	src := table_source(t, alias)
+	try s.add_source(src)
+	p := &ChangePlan{table: t, is_delete: is_delete}
+	p.set = try b.set_columns(s, t, set)
+	conditions := []*Node{}
+	if where != nil {
+		conditions = split_all_of(try b.condition(s, *where), conditions)
+	}
+	for i := range len(src.needed) {
+		src.needed[i] = true
+	}
+	p.core = &CorePlan{slots: s.slots}
+	try plan_joins(p.core, s, conditions, false)
+	nodes, columns := try b.returning(t, alias, returning)
+	p.returning = nodes
+	return p, columns, nil
+}
+
+// ---- Rows ----
+
+fn column_error(code dberr.Code, t *Table, column i64, message str) error {
+	name := t.columns[column].name
+	return &dberr.Error{code: code, message: "column " + t.name + "." + name + " " + message, table: t.name, column: name}
+}
+
+// Converts a value for a column, or explains why it does not fit.
+fn convert_for(v types.Value, t *Table, column i64) (types.Value, error) {
+	kind := t.columns[column].kind
+	out, ok := types.coerce(v, kind)
+	if !ok {
+		switch v {
+		case .integer(n):
+			if kind == .real {
+				return .null, column_error(.out_of_range, t, column, "is REAL and cannot hold " + strconv.itoa(n) + " exactly")
+			}
+		default:
+		}
+		return .null, check_assignable(v.type_of(), t, column)
+	}
+	return out, nil
+}
+
+fn (r *Run) check_row(t *Table, row []types.Value) error {
+	for i, c := range t.columns {
+		if c.not_null && row[i].is_null() {
+			hint := "cannot be NULL"
+			if has_column(t.primary_key, i) && c.kind == .integer && c.identity == .none {
+				hint += "; add GENERATED BY DEFAULT AS IDENTITY to number rows automatically"
+			}
+			return column_error(.not_null, t, i, hint)
+		}
+	}
+	if len(t.checks) == 0 {
+		return nil
+	}
+	f := &Frame{regs: row, run: r}
+	for _, c := range t.checks {
+		v := try eval(c.test, f)
+		try need_boolean(v)
+		if !v.is_null() && !is_true_value(v) {
+			return &dberr.Error{code: .check, message: "a row of " + t.name + " violates CHECK (" + c.text + ")", table: t.name, constraint: c.name}
+		}
+	}
+	return nil
+}
+
+fn has_null(row []types.Value, columns []i64) bool {
+	for _, c := range columns {
+		if row[c].is_null() {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the key of a row that has the same values in a unique index, or in
+// the primary key if index is nil. Returns nil if there is none.
+fn (r *Run) find_same(t *Table, index *Index, row []types.Value) ([]u8, error) {
+	if index == nil {
+		key := t.row_key(row)
+		_, found := try storage.get(r.tx, t.root, key)
+		if found {
+			return key, nil
+		}
+		return nil, nil
+	}
+	if !index.nulls_not_distinct && has_null(row, index.columns) || !(try index.covers_row(r, row)) {
+		return nil, nil
+	}
+	return r.find_entry(index, index.prefix(row))
+}
+
+// Returns the table key in the first entry of index that starts with prefix, or nil.
+fn (r *Run) find_entry(index *Index, prefix []u8) ([]u8, error) {
+	c := storage.new_cursor(r.tx, index.root)
+	try c.seek(prefix)
+	if !c.is_valid {
+		return nil, nil
+	}
+	key := c.key()
+	if len(key) < len(prefix) || storage.compare_keys(key[:len(prefix)], prefix) != 0 {
+		return nil, nil
+	}
+	return key[len(prefix):], nil
+}
+
+fn unique_error(t *Table, index *Index, row []types.Value) error {
+	columns := t.primary_key
+	name := "PRIMARY KEY"
+	if index != nil {
+		columns = index.columns
+		name = index.name
+	}
+	values := ""
+	for i, c := range columns {
+		if i > 0 {
+			values += ", "
+		}
+		values += row[c].sql()
+	}
+	if len(values) > 200 {
+		values = "..."
+	}
+	return &dberr.Error{
+		code: .unique,
+		message: "table " + t.name + " already has a row with (" + t.column_names(columns) + ") = (" + values + ")",
+		table: t.name,
+		column: t.column_names(columns),
+		constraint: name,
+	}
+}
+
+fn entry_key(index *Index, row []types.Value, key []u8) []u8 {
+	return append(index.prefix(row), ...key)
+}
+
+// Stores a new row that has no conflicts.
+fn (r *Run) store_row(t *Table, row []types.Value) error {
+	key := t.row_key(row)
+	try storage.put(r.tx, t.root, key, types.encode_row(row))
+	for _, index := range t.indexes {
+		if try index.covers_row(r, row) {
+			try storage.put(r.tx, index.root, entry_key(index, row, key), nil)
+		}
+	}
+	r.note_child(t, row, nil)
+	return nil
+}
+
+type RowChange struct {
+	old    []types.Value
+	row    []types.Value
+}
+
+// Replaces rows. All old entries go before new ones are added, so that
+// `SET id = id + 1` does not conflict with itself.
+fn (r *Run) update_rows(t *Table, changes []RowChange) error {
+	for _, c := range changes {
+		try r.check_row(t, c.row)
+	}
+	for _, c := range changes {
+		old_key := t.row_key(c.old)
+		new_key := t.row_key(c.row)
+		is_moved := storage.compare_keys(old_key, new_key) != 0
+		for _, index := range t.indexes {
+			if !(try index.covers_row(r, c.old)) {
+				continue
+			}
+			before := entry_key(index, c.old, old_key)
+			if (try index.covers_row(r, c.row)) && storage.compare_keys(before, entry_key(index, c.row, new_key)) == 0 {
+				continue
+			}
+			_ = try storage.remove(r.tx, index.root, before)
+		}
+		if is_moved {
+			_ = try storage.remove(r.tx, t.root, old_key)
+		}
+	}
+	for _, c := range changes {
+		new_key := t.row_key(c.row)
+		is_moved := storage.compare_keys(t.row_key(c.old), new_key) != 0
+		if is_moved && (try r.find_same(t, nil, c.row)) != nil {
+			return unique_error(t, nil, c.row)
+		}
+		for _, index := range t.indexes {
+			if !(try index.covers_row(r, c.row)) {
+				continue
+			}
+			entry := entry_key(index, c.row, new_key)
+			_, is_there := try storage.get(r.tx, index.root, entry)
+			if is_there {
+				continue
+			}
+			if index.is_unique && (try r.find_same(t, index, c.row)) != nil {
+				return unique_error(t, index, c.row)
+			}
+			try storage.put(r.tx, index.root, entry, nil)
+		}
+		try storage.put(r.tx, t.root, new_key, types.encode_row(c.row))
+		r.note_child(t, c.row, c.old)
+		r.note_parent(t, c.old, c.row)
+	}
+	return nil
+}
+
+fn (r *Run) delete_rows(t *Table, rows [][]types.Value) error {
+	for _, row := range rows {
+		key := t.row_key(row)
+		if !(try storage.remove(r.tx, t.root, key)) {
+			continue
+		}
+		for _, index := range t.indexes {
+			if try index.covers_row(r, row) {
+				_ = try storage.remove(r.tx, index.root, entry_key(index, row, key))
+			}
+		}
+		r.note_parent(t, row, nil)
+	}
+	return nil
+}
+
+// ---- Foreign keys ----
+
+// A key that must have a parent, unless no child refers to it any more.
+type KeyCheck struct {
+	fk     *ForeignKey
+	values []types.Value
+	text   str
+}
+
+// What happens to the children of a parent whose key went away or changed.
+type KeyAction struct {
+	fk       *ForeignKey
+	old      []types.Value
+	fresh    []types.Value // nil when the parent was deleted
+}
+
+fn pick(row []types.Value, columns []i64) []types.Value {
+	out := make([]types.Value, len(columns))
+	for i, c := range columns {
+		out[i] = row[c]
+	}
+	return out
+}
+
+fn same_values(a []types.Value, b []types.Value) bool {
+	for i, v := range a {
+		if types.compare(v, b[i]) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn (r *Run) add_check(fk *ForeignKey, values []types.Value) void {
+	text := strconv.itoa(i64(fk.child.id)) + "/" + fk.name + "/" + row_text(values)
+	if r.checked == nil {
+		r.checked = make(map[str]bool)
+	}
+	if !(r.checked[text] or false) {
+		r.checked[text] = true
+		r.checks = append(r.checks, KeyCheck{fk: fk, values: values, text: text})
+	}
+}
+
+// Notes the parents that a new or changed row needs.
+fn (r *Run) note_child(t *Table, row []types.Value, old []types.Value) void {
+	for _, fk := range t.foreign_keys {
+		if has_null(row, fk.columns) {
+			continue
+		}
+		values := pick(row, fk.columns)
+		if old == nil || !same_values(values, pick(old, fk.columns)) {
+			r.add_check(fk, values)
+		}
+	}
+}
+
+// Notes what a deleted or changed row means for its children.
+fn (r *Run) note_parent(t *Table, old []types.Value, row []types.Value) void {
+	for _, fk := range t.referenced_by {
+		if has_null(old, fk.parent_columns) {
+			continue
+		}
+		values := pick(old, fk.parent_columns)
+		action := fk.def.on_delete
+		var fresh []types.Value
+		if row != nil {
+			fresh = pick(row, fk.parent_columns)
+			if same_values(values, fresh) {
+				continue
+			}
+			action = fk.def.on_update
+		}
+		if action == .cascade || action == .set_null {
+			r.actions = append(r.actions, KeyAction{fk: fk, old: values, fresh: fresh})
+		} else {
+			r.add_check(fk, values)
+		}
+	}
+}
+
+// Finds the rows whose foreign key is one of keys. Stops after the first if only_one.
+fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one bool) ([][]types.Value, error) {
+	t := fk.child
+	out := [][]types.Value{}
+	n := len(fk.columns)
+	var path []i64
+	var index *Index
+	if len(t.primary_key) >= n && same_set(fk.columns, t.primary_key[:n]) {
+		path = t.primary_key
+	} else {
+		for _, i := range t.indexes {
+			if i.where == nil && len(i.columns) >= n && same_set(fk.columns, i.columns[:n]) {
+				index = i
+				path = i.columns
+				break
+			}
+		}
+	}
+	if path == nil {
+		c := storage.new_cursor(r.tx, t.root)
+		try c.first()
+		for c.is_valid {
+			row := try t.read(try c.value())
+			if !has_null(row, fk.columns) {
+				_, found := keys[row_text(pick(row, fk.columns))]
+				if found {
+					out = append(out, row)
+					if only_one {
+						return out, nil
+					}
+				}
+			}
+			try c.next()
+		}
+		return out, nil
+	}
+	for _, values := range keys {
+		prefix := []u8{}
+		for _, p := range path[:n] {
+			for i, column := range fk.columns {
+				if column == p {
+					prefix = types.append_key(prefix, values[i])
+				}
+			}
+		}
+		root := t.root
+		if index != nil {
+			root = index.root
+		}
+		c := storage.new_cursor(r.tx, root)
+		try c.seek(prefix)
+		for c.is_valid {
+			key := c.key()
+			if len(key) < len(prefix) || storage.compare_keys(key[:len(prefix)], prefix) != 0 {
+				break
+			}
+			if index == nil {
+				out = append(out, try t.read(try c.value()))
+			} else {
+				for range len(index.columns) {
+					key = key[try types.key_size(key):]
+				}
+				b, found := try storage.get(r.tx, t.root, key)
+				if !found {
+					return nil, dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
+				}
+				out = append(out, try t.read(b))
+			}
+			if only_one {
+				return out, nil
+			}
+			try c.next()
+		}
+	}
+	return out, nil
+}
+
+fn (r *Run) has_parent(fk *ForeignKey, values []types.Value) (bool, error) {
+	columns := fk.parent.primary_key
+	if fk.target != nil {
+		columns = fk.target.columns
+	}
+	key := []u8{}
+	for _, c := range columns {
+		for i, p := range fk.parent_columns {
+			if p == c {
+				key = types.append_key(key, values[i])
+			}
+		}
+	}
+	if fk.target != nil {
+		return (try r.find_entry(fk.target, key)) != nil, nil
+	}
+	_, found := try storage.get(r.tx, fk.parent.root, key)
+	return found, nil
+}
+
+fn (r *Run) verify_key(c KeyCheck) error {
+	fk := c.fk
+	if fk.problem != "" {
+		return dberr.new(.schema, fk.problem)
+	}
+	if try r.has_parent(fk, c.values) {
+		return nil
+	}
+	children := try r.find_children(fk, map[str][]types.Value{row_text(c.values): c.values}, true)
+	if len(children) == 0 {
+		return nil
+	}
+	values := ""
+	for i, v := range c.values {
+		if i > 0 {
+			values += ", "
+		}
+		values += v.sql()
+	}
+	return &dberr.Error{
+		code: .foreign_key,
+		message: "a row of " + fk.child.name + " refers to (" + fk.parent.column_names(fk.parent_columns) + ") = (" + values + "), which is not in " + fk.parent.name,
+		table: fk.child.name,
+		column: fk.child.column_names(fk.columns),
+		constraint: fk.name,
+	}
+}
+
+// Carries out the actions of foreign keys and then checks them. Runs at the
+// end of a statement, so rows can come in any order.
+fn (r *Run) settle(txn *Txn) error {
+	for len(r.actions) > 0 {
+		actions := r.actions
+		r.actions = nil
+		for start := 0; start < len(actions); {
+			// Neighbors for the same key are handled in one go.
+			fk := actions[start].fk
+			is_delete := actions[start].fresh == nil
+			keys := make(map[str][]types.Value)
+			fresh := make(map[str][]types.Value)
+			for start < len(actions) && actions[start].fk == fk && (actions[start].fresh == nil) == is_delete {
+				text := row_text(actions[start].old)
+				keys[text] = actions[start].old
+				fresh[text] = actions[start].fresh
+				start++
+			}
+			rows := try r.find_children(fk, keys, false)
+			if is_delete && fk.def.on_delete == .cascade {
+				try r.delete_rows(fk.child, rows)
+				continue
+			}
+			changes := []RowChange{}
+			for _, old := range rows {
+				row := append([]types.Value{}, ...old)
+				values := fresh[row_text(pick(old, fk.columns))] or nil
+				for i, c := range fk.columns {
+					if is_delete || fk.def.on_update == .set_null {
+						row[c] = .null
+					} else {
+						row[c] = values[i]
+					}
+				}
+				changes = append(changes, RowChange{old: old, row: row})
+			}
+			try r.update_rows(fk.child, changes)
+		}
+	}
+	for _, c := range r.checks {
+		if txn.is_deferred && c.fk.def.on_delete != .restrict {
+			txn.deferred = append(txn.deferred, c)
+		} else {
+			try r.verify_key(c)
+		}
+	}
+	r.checks = nil
+	r.checked = nil
+	return nil
+}
+
+// ---- Identity ----
+
+fn (r *Run) next_identity(t *Table) (i64, error) {
+	if !r.has_sequence {
+		b, found := try storage.get(r.tx, storage.catalog_root, object_key(entry_sequence, t.id))
+		r.sequence = 1
+		if found {
+			row := make([]types.Value, 1)
+			_ = try types.decode_row(b, nil, row)
+			r.sequence = integer_of(row[0])
+		}
+		r.has_sequence = true
+	}
+	return r.sequence, nil
+}
+
+fn (r *Run) save_identity(t *Table) error {
+	if !r.has_sequence {
+		return nil
+	}
+	return storage.put(r.tx, storage.catalog_root, object_key(entry_sequence, t.id), types.encode_row([]types.Value{.integer(r.sequence)}))
+}
+
+// ---- Statements ----
+
+fn (r *Run) insert(p *InsertPlan, out *Rows) error {
+	t := p.table
+	source := [][]types.Value{}
+	if p.query == nil {
+		source = append(source, []types.Value{})
+	} else {
+		x := try open_select(p.query, r, nil)
+		for {
+			row := try x.next()
+			if row == nil {
+				break
+			}
+			source = append(source, row)
+		}
+	}
+	plain := &Frame{run: r}
+	for _, values := range source {
+		row := make([]types.Value, len(t.columns))
+		given := make([]bool, len(t.columns))
+		for i, c := range p.columns {
+			row[c] = try convert_for(values[i], t, c)
+			given[c] = true
+		}
+		for i, c := range t.columns {
+			if given[i] || c.default_to == nil {
+				continue
+			}
+			row[i] = try convert_for(try eval(c.default_to, plain), t, i)
+		}
+		if id := t.identity; id >= 0 {
+			next := try r.next_identity(t)
+			if given[id] {
+				if t.columns[id].identity == .always && !p.overriding {
+					return column_error(.constraint, t, id, "is GENERATED ALWAYS; leave it out, or use OVERRIDING SYSTEM VALUE")
+				}
+				n := integer_of(row[id])
+				if !row[id].is_null() && n >= next {
+					r.sequence = n
+					if n < 9223372036854775807 {
+						r.sequence = n + 1
+					}
+				}
+			} else {
+				if next == 9223372036854775807 {
+					return column_error(.out_of_range, t, id, "has no numbers left")
+				}
+				row[id] = .integer(next)
+				r.sequence = next + 1
+			}
+		}
+		try r.check_row(t, row)
+
+		stored := row
+		conflict, index := try r.find_conflict(p, row)
+		if conflict != nil {
+			if !p.has_conflict || !p.any_target && index != p.target {
+				return unique_error(t, index, row)
+			}
+			if !p.is_update {
+				continue
+			}
+			b, _ := try storage.get(r.tx, t.root, conflict)
+			old := try t.read(b)
+			f := &Frame{run: r, regs: append(append([]types.Value{}, ...old), ...row)}
+			if p.where != nil && !(try is_true(p.where, f)) {
+				continue
+			}
+			stored = try new_row(t, p.set, old, f)
+			try r.update_rows(t, []RowChange{RowChange{old: old, row: stored}})
+		} else {
+			try r.store_row(t, row)
+		}
+		out.affected++
+		try r.add_returning(p.returning, stored, out)
+	}
+	return r.save_identity(t)
+}
+
+// Returns a row that conflicts with a new one, and the index where. The target
+// of ON CONFLICT goes first: if the row is there, other conflicts do not matter,
+// because the new row is not inserted.
+fn (r *Run) find_conflict(p *InsertPlan, row []types.Value) ([]u8, *Index, error) {
+	t := p.table
+	if p.has_conflict && !p.any_target {
+		found := try r.find_same(t, p.target, row)
+		if found != nil {
+			return found, p.target, nil
+		}
+	}
+	found := try r.find_same(t, nil, row)
+	if found != nil {
+		return found, nil, nil
+	}
+	for _, index := range t.indexes {
+		if index.is_unique {
+			same := try r.find_same(t, index, row)
+			if same != nil {
+				return same, index, nil
+			}
+		}
+	}
+	return nil, nil, nil
+}
+
+fn new_row(t *Table, set []SetColumn, old []types.Value, f *Frame) ([]types.Value, error) {
+	row := append([]types.Value{}, ...old)
+	for _, s := range set {
+		row[s.column] = try convert_for(try eval(s.value, f), t, s.column)
+	}
+	return row, nil
+}
+
+fn (r *Run) add_returning(nodes []*Node, row []types.Value, out *Rows) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	f := &Frame{run: r, regs: row}
+	result := make([]types.Value, len(nodes))
+	for i, n := range nodes {
+		result[i] = try eval(n, f)
+	}
+	out.buffer = append(out.buffer, result)
+	return nil
+}
+
+fn (r *Run) change(p *ChangePlan, out *Rows) error {
+	t := p.table
+	if p.is_delete && len(p.core.levels[0].filters) == 0 && len(p.core.filters) == 0 && len(p.returning) == 0 && len(t.referenced_by) == 0 {
+		out.affected = try storage.count(r.tx, t.root)
+		try storage.clear(r.tx, t.root)
+		for _, index := range t.indexes {
+			try storage.clear(r.tx, index.root)
+		}
+		return nil
+	}
+	// All rows are found, and their new values computed, before any changes.
+	x := open_core(p.core, r, nil)
+	rows := [][]types.Value{}
+	changes := []RowChange{}
+	for try x.advance() {
+		old := append([]types.Value{}, ...x.frame.regs[:len(t.columns)])
+		if p.is_delete {
+			rows = append(rows, old)
+			try r.add_returning(p.returning, old, out)
+		} else {
+			changes = append(changes, RowChange{old: old, row: try new_row(t, p.set, old, x.frame)})
+		}
+	}
+	if p.is_delete {
+		out.affected = len(rows)
+		return r.delete_rows(t, rows)
+	}
+	out.affected = len(changes)
+	try r.update_rows(t, changes)
+	for _, c := range changes {
+		try r.add_returning(p.returning, c.row, out)
+	}
+	return nil
+}

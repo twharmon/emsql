@@ -1,0 +1,363 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"sync"
+	"time"
+)
+
+// Database is an open database file with the caches that its tasks share.
+pub type Database struct {
+	pager    *storage.Pager
+	mu       sync.Mutex
+	schema   *Schema
+	prepared map[str]*Prepared
+}
+
+const max_prepared i64 = 500
+
+// Prepared is a statement with its plan. It is immutable, and valid for one
+// version of the schema.
+pub type Prepared struct {
+	parsed        *sql.Parsed
+	version       u32
+	pub columns   []OutputColumn
+	pub is_write  bool
+	pub returns_rows bool
+	plan          Plan
+	caches        i64
+}
+
+// Returns the names of the parameters in order, or nil if they are numbered.
+pub fn (p *Prepared) param_names() []str {
+	return p.parsed.param_names
+}
+
+type Plan enum {
+	other
+	select(*SelectPlan)
+	insert(*InsertPlan)
+	change(*ChangePlan)
+	explain([]str)
+}
+
+pub fn open_database(path str, opts storage.Options) (*Database, error) {
+	pager := try storage.open(path, opts)
+	db := &Database{pager: pager, prepared: make(map[str]*Prepared)}
+	// A damaged catalog shows here and not in the first query.
+	tx := pager.begin_read() catch err {
+		_ = pager.close()
+		return nil, err
+	}
+	_, err := db.schema_for(tx)
+	tx.rollback()
+	if err != nil {
+		_ = pager.close()
+		return nil, err
+	}
+	return db, nil
+}
+
+pub fn (db *Database) close() error {
+	return db.pager.close()
+}
+
+pub fn (db *Database) checkpoint() (bool, error) {
+	return db.pager.checkpoint()
+}
+
+pub fn (db *Database) stats() storage.Stats {
+	return db.pager.stats()
+}
+
+fn (db *Database) schema_for(tx *storage.Tx) (*Schema, error) {
+	db.mu.lock()
+	known := db.schema
+	db.mu.unlock()
+	if known != nil && known.version == tx.meta.schema_version {
+		return known, nil
+	}
+	s := try load_schema(tx)
+	db.publish(s)
+	return s, nil
+}
+
+fn (db *Database) publish(s *Schema) void {
+	db.mu.lock()
+	defer db.mu.unlock()
+	if db.schema == nil || db.schema.version < s.version {
+		db.schema = s
+		db.prepared = make(map[str]*Prepared)
+	}
+}
+
+// Txn is a transaction on a database.
+pub type Txn struct {
+	db                *Database
+	pub tx            *storage.Tx
+	pub schema        *Schema
+	is_schema_changed bool
+	is_deferred       bool
+	deferred          []KeyCheck
+}
+
+pub fn (db *Database) begin(is_write bool) (*Txn, error) {
+	var tx *storage.Tx
+	if is_write {
+		tx = try db.pager.begin_write()
+	} else {
+		tx = try db.pager.begin_read()
+	}
+	s := db.schema_for(tx) catch err {
+		tx.rollback()
+		return nil, err
+	}
+	return &Txn{db: db, tx: tx, schema: s}, nil
+}
+
+pub fn (x *Txn) rollback() void {
+	x.tx.rollback()
+}
+
+pub fn (x *Txn) commit() error {
+	if x.tx.is_open() && len(x.deferred) > 0 {
+		x.check_deferred() catch err {
+			x.tx.rollback()
+			return err
+		}
+	}
+	try x.tx.commit()
+	if x.is_schema_changed {
+		x.db.publish(x.schema)
+	}
+	return nil
+}
+
+fn (x *Txn) check_deferred() error {
+	run := x.new_run(nil)
+	for _, c := range x.deferred {
+		// The schema may have changed since, and the check belongs to its state now.
+		t := x.schema.find(c.fk.child.name)
+		if t == nil {
+			continue
+		}
+		for _, fk := range t.foreign_keys {
+			if fk.name == c.fk.name && len(fk.columns) == len(c.values) {
+				try run.verify_key(KeyCheck{fk: fk, values: c.values})
+			}
+		}
+	}
+	x.deferred = nil
+	return nil
+}
+
+fn (x *Txn) new_run(params []types.Value) *Run {
+	return &Run{db: x.db, tx: x.tx, schema: x.schema, params: params, now: time.now().unix_nano()}
+}
+
+// Returns the plan for a statement, from the cache if possible.
+pub fn (x *Txn) prepare(source str) (*Prepared, error) {
+	db := x.db
+	if !x.is_schema_changed {
+		db.mu.lock()
+		known := db.prepared[source] or nil
+		db.mu.unlock()
+		if known != nil && known.version == x.schema.version {
+			return known, nil
+		}
+	}
+	p := try x.plan(try sql.parse(source))
+	if !x.is_schema_changed {
+		switch p.plan {
+		case .other, .explain:
+		default:
+			db.mu.lock()
+			if len(db.prepared) >= max_prepared {
+				db.prepared = make(map[str]*Prepared)
+			}
+			db.prepared[source] = p
+			db.mu.unlock()
+		}
+	}
+	return p, nil
+}
+
+pub fn (x *Txn) plan(parsed *sql.Parsed) (*Prepared, error) {
+	b := &Binder{schema: x.schema}
+	p := &Prepared{parsed: parsed, version: x.schema.version, is_write: true}
+	try p.bind(b, parsed.statement)
+	p.caches = b.caches
+	return p, nil
+}
+
+fn (p *Prepared) bind(b *Binder, statement sql.Statement) error {
+	switch statement {
+	case .select(q):
+		plan := try b.select(q, nil)
+		p.plan = .select(plan)
+		p.columns = plan.columns
+		p.is_write = false
+		p.returns_rows = true
+	case .insert(q):
+		plan, columns := try b.insert(q)
+		p.plan = .insert(plan)
+		p.columns = columns
+		p.returns_rows = len(columns) > 0
+	case .update(q):
+		plan, columns := try b.change(q.table, q.alias, q.assignments, q.where, q.returning, false)
+		p.plan = .change(plan)
+		p.columns = columns
+		p.returns_rows = len(columns) > 0
+	case .delete(q):
+		plan, columns := try b.change(q.table, q.alias, nil, q.where, q.returning, true)
+		p.plan = .change(plan)
+		p.columns = columns
+		p.returns_rows = len(columns) > 0
+	case .explain(inner):
+		q := &Prepared{}
+		try q.bind(b, inner.statement)
+		lines := []str{}
+		switch q.plan {
+		case .select(s): lines = explain_select(s, "", lines)
+		case .insert(i):
+			lines = append(lines, "INSERT INTO " + i.table.name)
+			if i.query != nil {
+				lines = explain_select(i.query, "  ", lines)
+			}
+		case .change(c):
+			word := "UPDATE "
+			if c.is_delete {
+				word = "DELETE FROM "
+			}
+			lines = append(lines, word + c.table.name)
+			lines = explain_select(&SelectPlan{cores: []*CorePlan{c.core}}, "  ", lines)
+		default:
+		}
+		p.plan = .explain(lines)
+		p.columns = []OutputColumn{OutputColumn{name: "plan", kind: .text}}
+		p.is_write = false
+		p.returns_rows = true
+	case .integrity_check:
+		p.columns = []OutputColumn{OutputColumn{name: "problem", kind: .text}}
+		p.is_write = false
+		p.returns_rows = true
+	default:
+	}
+	return nil
+}
+
+// Rows is the result of a statement.
+pub type Rows struct {
+	pub columns  []OutputColumn
+	// How many rows an INSERT, UPDATE or DELETE changed.
+	pub affected i64
+	query        *SelectRun
+	buffer       [][]types.Value
+	at           i64
+}
+
+// Returns the next row, or nil after the last.
+pub fn (r *Rows) next() ([]types.Value, error) {
+	if r.query != nil {
+		return r.query.next()
+	}
+	if r.at >= len(r.buffer) {
+		return nil, nil
+	}
+	row := r.buffer[r.at]
+	r.buffer[r.at] = nil
+	r.at++
+	return row, nil
+}
+
+// Runs a statement. If it fails, the transaction stays as it was before. Rows of
+// a read transaction are found as they are asked for; a write transaction finds
+// them all first, so later changes do not disturb them.
+pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
+	if !x.tx.is_open() {
+		return nil, dberr.new(.misuse, "the transaction has ended")
+	}
+	if len(params) != p.parsed.param_count {
+		return nil, dberr.new(.misuse, "the statement needs " + plural(p.parsed.param_count, "parameter") + " but got " + plural(len(params), "value"))
+	}
+	if p.version != x.schema.version {
+		p = try x.plan(p.parsed)
+	}
+	if p.is_write && !x.tx.is_writable {
+		return nil, dberr.new(.read_only, "a read transaction cannot change the database; use a write transaction")
+	}
+	run := x.new_run(params)
+	run.cache = make([]*SubResult, p.caches)
+	out := &Rows{columns: p.columns}
+	switch p.plan {
+	case .explain(lines):
+		for _, line := range lines {
+			out.buffer = append(out.buffer, []types.Value{.text(line)})
+		}
+		return out, nil
+	case .select(plan):
+		q := try open_select(plan, run, nil)
+		if !x.tx.is_writable {
+			out.query = q
+			return out, nil
+		}
+		for {
+			row := try q.next()
+			if row == nil {
+				return out, nil
+			}
+			out.buffer = append(out.buffer, row)
+		}
+	default:
+	}
+	if !p.is_write {
+		for _, problem := range try x.integrity_check() {
+			out.buffer = append(out.buffer, []types.Value{.text(problem)})
+		}
+		return out, nil
+	}
+
+	saved := *x
+	x.tx.begin_statement()
+	x.change(p, run, out) catch err {
+		x.tx.undo_statement()
+		*x = saved
+		return nil, err
+	}
+	return out, nil
+}
+
+fn (x *Txn) change(p *Prepared, run *Run, out *Rows) error {
+	switch p.plan {
+	case .insert(plan):
+		try run.insert(plan, out)
+		return run.settle(x)
+	case .change(plan):
+		try run.change(plan, out)
+		return run.settle(x)
+	default:
+	}
+	switch p.parsed.statement {
+	case .create_table(def): return x.create_table(def)
+	case .create_index(def): return x.create_index(def)
+	case .drop_table(d): return x.drop_table(d)
+	case .drop_index(d): return x.drop_index(d)
+	case .alter_table(a): return x.alter_table(a)
+	case .vacuum: return x.vacuum()
+	case .defer_constraints(is_deferred):
+		x.is_deferred = is_deferred
+		if !is_deferred {
+			return x.check_deferred()
+		}
+		return nil
+	case .begin, .commit, .rollback: return dberr.new(.misuse, "transactions are started and ended by db.read and db.write, not by SQL")
+	case .checkpoint: return dberr.new(.misuse, "CHECKPOINT cannot run inside a transaction")
+	default: return dberr.new(.internal, "the statement has no plan")
+	}
+}
+
+// Returns the number that an identity column gives to the next row.
+pub fn (x *Txn) next_identity(t *Table) (i64, error) {
+	return x.new_run(nil).next_identity(t)
+}

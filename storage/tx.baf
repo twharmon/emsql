@@ -1,0 +1,325 @@
+import (
+	"atomic"
+	"emsql/dberr"
+	"slices"
+	"time"
+)
+
+// Tx is a snapshot of the database. A write transaction also holds the pages it
+// changed, which nobody else sees before the commit. One task can use a Tx at a time.
+pub type Tx struct {
+	pager       *Pager
+	pub is_writable bool
+	pub meta    Meta
+
+	// The snapshot has the frames up to mark of this generation of the log.
+	mark        u32
+	generation  u64
+	// What to look up in the log: mark, or 0 if the database file had all of it.
+	read_mark   u32
+	started     i64
+	is_expired  atomic.Bool
+	is_done     bool
+	prev        *Tx
+	next        *Tx
+
+	dirty       map[u32]*Dirty
+	first_meta  Meta
+	// Pages are copied before their first change in a statement, so it can be undone.
+	statement   i64
+	undo        []Undo
+	saved_meta  Meta
+}
+
+type Dirty struct {
+	data      []u8
+	statement i64
+}
+
+type Undo struct {
+	no   u32
+	prev *Dirty // nil if the page was not changed before
+}
+
+fn expired_error() error {
+	return dberr.new(.timeout, "the read transaction was ended because it was old and kept the log from shrinking")
+}
+
+fn done_error() error {
+	return dberr.new(.misuse, "the transaction has ended")
+}
+
+// Starts a read transaction. It never waits for writers, nor they for it.
+pub fn (p *Pager) begin_read() (*Tx, error) {
+	tx := &Tx{pager: p, started: time.monotonic_now()}
+	p.mu.lock()
+	defer p.mu.unlock()
+	if p.is_closed {
+		return nil, closed_error()
+	}
+	tx.take_snapshot()
+	tx.next = p.readers
+	if p.readers != nil {
+		p.readers.prev = tx
+	}
+	p.readers = tx
+	return tx, nil
+}
+
+fn (tx *Tx) take_snapshot() void {
+	p := tx.pager
+	tx.meta = p.meta
+	tx.mark = p.frames
+	tx.generation = p.generation
+	if p.frames != p.backfilled {
+		tx.read_mark = p.frames
+	}
+}
+
+// Starts the write transaction, after those of the tasks that asked earlier.
+pub fn (p *Pager) begin_write() (*Tx, error) {
+	if p.opts.read_only {
+		return nil, dberr.new(.read_only, "the database is open read-only")
+	}
+	try p.gate.acquire(p.opts.write_timeout_ns)
+	if p.is_closed {
+		p.gate.release()
+		return nil, closed_error()
+	}
+	if p.broken != nil {
+		p.gate.release()
+		return nil, p.broken
+	}
+	tx := &Tx{pager: p, is_writable: true, dirty: make(map[u32]*Dirty), started: time.monotonic_now(), statement: 1}
+	p.mu.lock()
+	tx.take_snapshot()
+	p.mu.unlock()
+	tx.first_meta = tx.meta
+	tx.saved_meta = tx.meta
+	return tx, nil
+}
+
+pub fn (tx *Tx) is_open() bool {
+	return !tx.is_done
+}
+
+pub fn (tx *Tx) page_size() i64 {
+	return tx.pager.page_size
+}
+
+// Ends the transaction without keeping its changes. Does nothing after `commit`.
+pub fn (tx *Tx) rollback() void {
+	if tx.is_done {
+		return
+	}
+	tx.finish()
+}
+
+fn (tx *Tx) finish() void {
+	tx.is_done = true
+	p := tx.pager
+	if tx.is_writable {
+		tx.dirty = nil
+		tx.undo = nil
+		p.gate.release()
+		return
+	}
+	p.mu.lock()
+	if tx.prev != nil {
+		tx.prev.next = tx.next
+	} else {
+		p.readers = tx.next
+	}
+	if tx.next != nil {
+		tx.next.prev = tx.prev
+	}
+	tx.prev = nil
+	tx.next = nil
+	p.mu.unlock()
+}
+
+// Makes the changes durable and visible to later transactions. The transaction
+// has ended afterwards, also if this fails.
+pub fn (tx *Tx) commit() error {
+	if tx.is_done {
+		return done_error()
+	}
+	defer tx.finish()
+	if !tx.is_writable || len(tx.dirty) == 0 && !tx.has_changed_meta() {
+		return nil
+	}
+	p := tx.pager
+	tx.statement++
+	tx.meta.change_counter++
+	first := try tx.first_page()
+	write_meta(first, tx.meta, p.page_size, p.db_id)
+
+	numbers := make([]u32, 0, len(tx.dirty))
+	for no, _ := range tx.dirty {
+		if no <= tx.meta.page_count {
+			numbers = append(numbers, no)
+		}
+	}
+	slices.sort(numbers)
+	pages := make([][]u8, len(numbers))
+	for i, no := range numbers {
+		d := tx.dirty[no] or { panic("storage: lost a page") }
+		seal_page(p.crc, d.data, no)
+		pages[i] = d.data
+	}
+	return p.append_commit(numbers, pages, tx.meta)
+}
+
+fn (tx *Tx) has_changed_meta() bool {
+	a := tx.meta
+	b := tx.first_meta
+	return a.page_count != b.page_count || a.free_head != b.free_head || a.free_count != b.free_count || a.schema_version != b.schema_version || a.next_id != b.next_id
+}
+
+// Returns a changeable copy of page 1, which does not exist yet in a new database.
+fn (tx *Tx) first_page() ([]u8, error) {
+	if tx.first_meta.page_count == 0 {
+		page := make([]u8, tx.pager.page_size)
+		tx.dirty[1] = &Dirty{data: page, statement: tx.statement}
+		return page, nil
+	}
+	return tx.get_mut(1)
+}
+
+// Marks the start of a statement, the unit that `undo_statement` reverts.
+pub fn (tx *Tx) begin_statement() void {
+	tx.statement++
+	tx.undo = tx.undo[:0]
+	tx.saved_meta = tx.meta
+}
+
+// Reverts all changes since `begin_statement`.
+pub fn (tx *Tx) undo_statement() void {
+	for i := len(tx.undo) - 1; i >= 0; i-- {
+		u := tx.undo[i]
+		if u.prev == nil {
+			delete(tx.dirty, u.no)
+		} else {
+			tx.dirty[u.no] = u.prev
+		}
+	}
+	tx.undo = tx.undo[:0]
+	tx.meta = tx.saved_meta
+	tx.statement++
+}
+
+// Returns a page for reading.
+fn (tx *Tx) get(no u32) ([]u8, error) {
+	if tx.is_writable {
+		if tx.is_done {
+			return nil, done_error()
+		}
+		d := tx.dirty[no] or nil
+		if d != nil {
+			return d.data, nil
+		}
+	}
+	if no == 0 || no > tx.meta.page_count {
+		return nil, corrupt("there is a reference to " + page_name(no) + ", which does not exist")
+	}
+	if tx.is_done {
+		return nil, done_error()
+	}
+	page := try tx.pager.fetch(no, tx.read_mark, tx)
+	if tx.is_expired.load() {
+		return nil, expired_error()
+	}
+	return page, nil
+}
+
+// Returns a page that this statement can change in place.
+fn (tx *Tx) get_mut(no u32) ([]u8, error) {
+	if !tx.is_writable {
+		return nil, dberr.new(.read_only, "a read transaction cannot change the database")
+	}
+	d := tx.dirty[no] or nil
+	if d != nil && d.statement == tx.statement {
+		return d.data, nil
+	}
+	old := try tx.get(no)
+	page := make([]u8, len(old))
+	copy(page, old)
+	tx.set_dirty(no, d, page)
+	return page, nil
+}
+
+fn (tx *Tx) set_dirty(no u32, prev *Dirty, page []u8) void {
+	tx.undo = append(tx.undo, Undo{no: no, prev: prev})
+	tx.dirty[no] = &Dirty{data: page, statement: tx.statement}
+}
+
+// Free pages are listed in trunk pages, themselves free: after the header come
+// the number of entries and the entries. The header links to the next trunk.
+const free_entries i64 = page_header + 4
+
+// Returns the number of an empty page of the given type and the page itself.
+fn (tx *Tx) alloc(kind u8) (u32, []u8, error) {
+	if !tx.is_writable {
+		return 0, nil, dberr.new(.read_only, "a read transaction cannot change the database")
+	}
+	no := tx.meta.free_head
+	if no != 0 {
+		trunk := try tx.get(no)
+		if trunk[8] != type_free {
+			return 0, nil, corrupt(page_name(no) + " is not a list of free pages")
+		}
+		count := i64(get_u32(trunk, page_header))
+		if count > 0 {
+			trunk = try tx.get_mut(no)
+			no = get_u32(trunk, free_entries + (count - 1) * 4)
+			put_u32(trunk, page_header, u32(count - 1))
+		} else {
+			tx.meta.free_head = get_u32(trunk, 16)
+		}
+		tx.meta.free_count--
+	} else {
+		if tx.meta.page_count == 0xffffffff {
+			return 0, nil, dberr.new(.too_big, "the database is full")
+		}
+		tx.meta.page_count++
+		no = tx.meta.page_count
+	}
+	page := make([]u8, tx.pager.page_size)
+	init_page(page, kind)
+	tx.set_dirty(no, tx.dirty[no] or nil, page)
+	return no, page, nil
+}
+
+fn (tx *Tx) free(no u32) error {
+	d := tx.dirty[no] or nil
+	head := tx.meta.free_head
+	tx.meta.free_count++
+	if head != 0 {
+		trunk := try tx.get(head)
+		count := i64(get_u32(trunk, page_header))
+		if free_entries + (count + 1) * 4 <= tx.pager.page_size {
+			trunk = try tx.get_mut(head)
+			put_u32(trunk, free_entries + count * 4, no)
+			put_u32(trunk, page_header, u32(count + 1))
+			if d != nil {
+				tx.undo = append(tx.undo, Undo{no: no, prev: d})
+				delete(tx.dirty, no)
+			}
+			return nil
+		}
+	}
+	page := make([]u8, tx.pager.page_size)
+	init_page(page, type_free)
+	put_u32(page, 16, head)
+	tx.set_dirty(no, d, page)
+	tx.meta.free_head = no
+	return nil
+}
+
+fn init_page(page []u8, kind u8) void {
+	page[8] = kind
+	put_u16(page, 10, 0)
+	put_u16(page, 12, len(page))
+	put_u16(page, 14, 0)
+	put_u32(page, 16, 0)
+}

@@ -1,0 +1,933 @@
+import (
+	"emsql/dberr"
+	"emsql/storage"
+	"emsql/types"
+	"slices"
+	"task"
+)
+
+// ---- Reading one source ----
+
+// A part of a tree: keys from start (included) up to end (not included).
+type Range struct {
+	start []u8 // nil from the first key
+	end   []u8 // nil to the last key
+}
+
+// LevelState reads the source of a level for the current rows of the levels before it.
+type LevelState struct {
+	level     *Level
+	x         *CoreRun
+	cursor    *storage.Cursor
+	ranges    []Range
+	at        i64  // the next range
+	in_range  bool
+	point     []u8 // the key, when the access is a point
+	has_point bool
+	matched   bool // whether a LEFT JOIN found a row
+	is_done   bool
+	// Rows of a subquery, the catalog or a hash join.
+	rows      [][]types.Value
+	is_loaded bool
+	next_row  i64
+	// Hash join: rows with the same key form a list.
+	buckets   map[str]i64
+	links     []i64
+	scanned   i64
+}
+
+fn append_bound(prefix []u8, v types.Value) []u8 {
+	out := make([]u8, 0, len(prefix) + 12)
+	out = append(out, ...prefix)
+	return types.append_key(out, v)
+}
+
+fn after(key []u8) []u8 {
+	out := make([]u8, 0, len(key) + 1)
+	out = append(out, ...key)
+	return append(out, types.key_end)
+}
+
+// Converts a value that a column is compared with to the type of the column.
+// is_exact says whether the result is equal to the value. Otherwise the result
+// is a neighbor of it.
+fn convert_bound(v types.Value, kind types.Type) (types.Value, bool, error) {
+	switch v {
+	case .integer(n):
+		if kind == .real {
+			f := f64(n)
+			return .real(f), types.compare_integer_real(n, f) == 0, nil
+		}
+	case .real(f):
+		if kind == .integer {
+			if f >= 9223372036854775808.0 {
+				return .integer(9223372036854775807), false, nil
+			}
+			if f < -9223372036854775808.0 {
+				return .integer(types.min_integer), false, nil
+			}
+			n := i64(f)
+			return .integer(n), types.compare_integer_real(n, f) == 0, nil
+		}
+	default:
+	}
+	if v.type_of() != kind {
+		return v, false, not_comparable(kind, v.type_of())
+	}
+	return v, true, nil
+}
+
+// Works out which keys to read. The conditions are checked again on each row,
+// so a range may be too large, but never too small.
+fn (s *LevelState) open_ranges() error {
+	a := &s.level.access
+	t := s.level.source.table
+	f := s.x.frame
+	path := t.primary_key
+	if a.index != nil {
+		path = a.index.columns
+	}
+	column := (i i64) i64 => {
+		if i < len(path) {
+			return path[i]
+		}
+		return t.primary_key[i - len(path)]
+	}
+	s.ranges = s.ranges[:0]
+	s.at = 0
+	s.in_range = false
+	s.has_point = false
+	prefix := make([]u8, 0, 24)
+	for i, n := range a.equal {
+		v := try eval(n, f)
+		if v.is_null() {
+			if !a.null_ok[i] {
+				return nil
+			}
+		} else {
+			converted, is_exact := try convert_bound(v, t.columns[column(i)].kind)
+			if !is_exact {
+				return nil
+			}
+			v = converted
+		}
+		prefix = types.append_key(prefix, v)
+	}
+	if a.is_point {
+		s.point = prefix
+		s.has_point = true
+		return nil
+	}
+	if a.one_of != nil {
+		keys := [][]u8{}
+		for _, n := range a.one_of {
+			v := try eval(n, f)
+			if v.is_null() {
+				continue
+			}
+			converted, is_exact := try convert_bound(v, t.columns[column(len(a.equal))].kind)
+			if is_exact {
+				keys = append(keys, append_bound(prefix, converted))
+			}
+		}
+		slices.sort_func(keys, storage.compare_keys)
+		keys = slices.compact_func(keys, (p, q []u8) => storage.compare_keys(p, q) == 0)
+		if a.is_reverse {
+			slices.reverse(keys)
+		}
+		for _, k := range keys {
+			s.ranges = append(s.ranges, Range{start: k, end: after(k)})
+		}
+		return nil
+	}
+
+	r := Range{}
+	if len(prefix) > 0 {
+		r.start = prefix
+		r.end = after(prefix)
+	}
+	if a.low != nil || a.high != nil {
+		kind := t.columns[column(len(a.equal))].kind
+		// NULL sorts first and is never inside a range.
+		r.start = after_null(prefix)
+		if a.low != nil {
+			v := try eval(a.low, f)
+			if v.is_null() {
+				return nil
+			}
+			converted, is_exact := try convert_bound(v, kind)
+			r.start = append_bound(prefix, converted)
+			if is_exact && a.low_op == .gt {
+				r.start = after(r.start)
+			}
+		}
+		if a.high != nil {
+			v := try eval(a.high, f)
+			if v.is_null() {
+				return nil
+			}
+			converted, is_exact := try convert_bound(v, kind)
+			r.end = append_bound(prefix, converted)
+			if !is_exact || a.high_op == .le {
+				r.end = after(r.end)
+			}
+		}
+	}
+	s.ranges = append(s.ranges, r)
+	return nil
+}
+
+fn after_null(prefix []u8) []u8 {
+	return after(types.append_key(append([]u8{}, ...prefix), .null))
+}
+
+// Prepares to read the rows that go with the current rows of the levels before.
+fn (s *LevelState) open() error {
+	s.matched = false
+	s.is_done = false
+	src := s.level.source
+	if len(s.level.hash_outer) > 0 {
+		if !s.is_loaded {
+			try s.build_hash()
+			s.is_loaded = true
+		}
+		s.next_row = -1
+		key := []u8{}
+		for i, n := range s.level.hash_outer {
+			v := try eval(n, s.x.frame)
+			if v.is_null() {
+				return nil
+			}
+			kind := s.level.hash_inner[i].kind
+			if !types.are_comparable(v.type_of(), kind) {
+				return not_comparable(v.type_of(), kind)
+			}
+			key = types.append_group_key(key, v)
+		}
+		s.next_row = s.buckets[str(key)] or -1
+		return nil
+	}
+	if src.table == nil || src.table.is_system {
+		try s.load_rows()
+		s.next_row = 0
+		return nil
+	}
+	return s.open_ranges()
+}
+
+fn (s *LevelState) load_rows() error {
+	if s.is_loaded {
+		return nil
+	}
+	s.is_loaded = true
+	src := s.level.source
+	if src.table != nil {
+		s.rows = s.x.run.schema.rows()
+		return nil
+	}
+	inner := try open_select(src.plan, s.x.run, s.x.frame.outer)
+	for {
+		row := try inner.next()
+		if row == nil {
+			return nil
+		}
+		s.rows = append(s.rows, row)
+	}
+	return nil
+}
+
+fn (s *LevelState) build_hash() error {
+	src := s.level.source
+	regs := s.x.frame.regs[src.base:src.base + len(src.columns)]
+	s.buckets = make(map[str]i64)
+	is_stored := src.table != nil && !src.table.is_system
+	kept := [][]types.Value{}
+	tails := []i64{} // for the first row of a list, its last row
+	if is_stored {
+		try s.open_ranges()
+	} else {
+		try s.load_rows()
+		s.next_row = 0
+	}
+	for {
+		if is_stored {
+			if !(try s.next_stored()) {
+				break
+			}
+		} else {
+			if s.next_row >= len(s.rows) {
+				break
+			}
+			copy(regs, s.rows[s.next_row])
+			s.next_row++
+		}
+		is_wanted := true
+		for _, c := range s.level.hash_filters {
+			if !(try is_true(c, s.x.frame)) {
+				is_wanted = false
+				break
+			}
+		}
+		key := []u8{}
+		for _, n := range s.level.hash_inner {
+			if !is_wanted {
+				break
+			}
+			v := try eval(n, s.x.frame)
+			is_wanted = !v.is_null()
+			key = types.append_group_key(key, v)
+		}
+		if !is_wanted {
+			continue
+		}
+		row := make([]types.Value, len(regs))
+		copy(row, regs)
+		at := len(kept)
+		kept = append(kept, row)
+		s.links = append(s.links, -1)
+		// Lists keep the order in which rows were read.
+		tails = append(tails, at)
+		first, found := s.buckets[str(key)]
+		if found {
+			s.links[tails[first]] = at
+			tails[first] = at
+		} else {
+			s.buckets[str(key)] = at
+		}
+	}
+	s.rows = kept
+	return nil
+}
+
+// Moves to the next row of the table and decodes it into the frame.
+fn (s *LevelState) next_stored() (bool, error) {
+	a := &s.level.access
+	src := s.level.source
+	t := src.table
+	regs := s.x.frame.regs[src.base:src.base + len(src.columns)]
+	tx := s.x.run.tx
+	if a.is_point {
+		if !s.has_point {
+			return false, nil
+		}
+		s.has_point = false
+		b, found := try storage.get(tx, t.root, s.point)
+		if !found {
+			return false, nil
+		}
+		try t.decode(b, src.needed, regs)
+		return true, nil
+	}
+	if s.cursor == nil {
+		root := t.root
+		if a.index != nil {
+			root = a.index.root
+		}
+		s.cursor = storage.new_cursor(tx, root)
+	}
+	c := s.cursor
+	for {
+		if s.in_range {
+			if a.is_reverse {
+				try c.prev()
+			} else {
+				try c.next()
+			}
+		} else {
+			if s.at >= len(s.ranges) {
+				return false, nil
+			}
+			r := s.ranges[s.at]
+			s.at++
+			s.in_range = true
+			if a.is_reverse {
+				if r.end == nil {
+					try c.last()
+				} else {
+					try c.seek_before(r.end)
+				}
+			} else if r.start == nil {
+				try c.first()
+			} else {
+				try c.seek(r.start)
+			}
+		}
+		if !c.is_valid {
+			s.in_range = false
+			continue
+		}
+		r := s.ranges[s.at - 1]
+		key := c.key()
+		if a.is_reverse && r.start != nil && storage.compare_keys(key, r.start) < 0 || !a.is_reverse && r.end != nil && storage.compare_keys(key, r.end) >= 0 {
+			s.in_range = false
+			continue
+		}
+		s.scanned++
+		if s.scanned & 1023 == 0 {
+			try task.check_canceled()
+		}
+		if a.index == nil {
+			try t.decode(try c.value(), src.needed, regs)
+			return true, nil
+		}
+		if a.is_covering {
+			for _, column := range a.index.columns {
+				v, n := try types.decode_key(key)
+				regs[column] = v
+				key = key[n:]
+			}
+			for _, column := range t.primary_key {
+				v, n := try types.decode_key(key)
+				regs[column] = v
+				key = key[n:]
+			}
+			return true, nil
+		}
+		for range len(a.index.columns) {
+			key = key[try types.key_size(key):]
+		}
+		b, found := try storage.get(tx, t.root, key)
+		if !found {
+			return false, dberr.new(.corrupt, "index " + a.index.name + " refers to a row that does not exist")
+		}
+		try t.decode(b, src.needed, regs)
+		return true, nil
+	}
+	return false, nil
+}
+
+fn (s *LevelState) next_candidate() (bool, error) {
+	src := s.level.source
+	if len(s.level.hash_outer) > 0 {
+		if s.next_row < 0 {
+			return false, nil
+		}
+		copy(s.x.frame.regs[src.base:], s.rows[s.next_row])
+		s.next_row = s.links[s.next_row]
+		return true, nil
+	}
+	if src.table == nil || src.table.is_system {
+		if s.next_row >= len(s.rows) {
+			return false, nil
+		}
+		copy(s.x.frame.regs[src.base:], s.rows[s.next_row])
+		s.next_row++
+		return true, nil
+	}
+	return s.next_stored()
+}
+
+fn all_true(nodes []*Node, f *Frame) (bool, error) {
+	for _, n := range nodes {
+		if !(try is_true(n, f)) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Moves to the next row that meets the conditions of the level.
+fn (s *LevelState) next() (bool, error) {
+	l := s.level
+	f := s.x.frame
+	for !s.is_done {
+		if try s.next_candidate() {
+			if l.is_left {
+				if !(try all_true(l.on, f)) {
+					continue
+				}
+				s.matched = true
+			}
+		} else {
+			s.is_done = true
+			if !l.is_left || s.matched {
+				return false, nil
+			}
+			// No match: a row of NULLs.
+			for i := range len(l.source.columns) {
+				f.regs[l.source.base + i] = .null
+			}
+		}
+		if try all_true(l.filters, f) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ---- One SELECT without UNION ----
+
+type CoreRun struct {
+	plan     *CorePlan
+	run      *Run
+	frame    *Frame
+	levels   []*LevelState
+	depth    i64
+	is_open  bool
+	is_done  bool
+	// Groups that were not returned yet.
+	groups   []*Group
+	at       i64
+	seen     map[str]bool // for DISTINCT
+	next_values i64
+}
+
+type Group struct {
+	keys   []types.Value
+	states []AggregateState
+}
+
+type AggregateState struct {
+	count    i64
+	whole    i64 // sum of integers
+	real     f64
+	lost     f64 // what rounding took from real
+	has_real bool
+	is_lossy bool // whole overflowed
+	best     types.Value
+	text     []u8
+	seen     map[str]bool
+}
+
+fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
+	x := &CoreRun{plan: plan, run: run, frame: &Frame{regs: make([]types.Value, plan.slots), outer: outer, run: run}}
+	x.levels = make([]*LevelState, len(plan.levels))
+	for i, l := range plan.levels {
+		x.levels[i] = &LevelState{level: l, x: x}
+	}
+	return x
+}
+
+// Moves to the next row of the join.
+fn (x *CoreRun) advance() (bool, error) {
+	if x.is_done {
+		return false, nil
+	}
+	if !x.is_open {
+		x.is_open = true
+		if !(try all_true(x.plan.filters, x.frame)) {
+			x.is_done = true
+			return false, nil
+		}
+		if len(x.levels) == 0 {
+			x.is_done = true
+			return true, nil
+		}
+		try x.levels[0].open()
+		x.depth = 0
+	}
+	for x.depth >= 0 {
+		if try x.levels[x.depth].next() {
+			if x.depth == len(x.levels) - 1 {
+				return true, nil
+			}
+			x.depth++
+			try x.levels[x.depth].open()
+		} else {
+			x.depth--
+		}
+	}
+	x.is_done = true
+	return false, nil
+}
+
+fn (x *CoreRun) next() ([]types.Value, error) {
+	p := x.plan
+	if len(p.values) > 0 {
+		if x.next_values >= len(p.values) {
+			return nil, nil
+		}
+		nodes := p.values[x.next_values]
+		x.next_values++
+		return x.output(nodes)
+	}
+	for {
+		if p.grouping != nil {
+			if !(try x.next_group()) {
+				return nil, nil
+			}
+			if p.having != nil && !(try is_true(p.having, x.frame)) {
+				continue
+			}
+		} else if !(try x.advance()) {
+			return nil, nil
+		}
+		row := try x.output(p.items)
+		if p.is_distinct {
+			key := row_text(row)
+			if x.seen == nil {
+				x.seen = make(map[str]bool)
+			}
+			if x.seen[key] or false {
+				continue
+			}
+			x.seen[key] = true
+		}
+		return row, nil
+	}
+	return nil, nil
+}
+
+fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
+	row := make([]types.Value, len(nodes))
+	for i, n := range nodes {
+		row[i] = try eval(n, x.frame)
+	}
+	return row, nil
+}
+
+fn row_text(row []types.Value) str {
+	key := make([]u8, 0, len(row) * 10)
+	for _, v := range row {
+		key = types.append_group_key(key, v)
+	}
+	return str(key)
+}
+
+fn (x *CoreRun) next_group() (bool, error) {
+	g := x.plan.grouping
+	if x.groups == nil {
+		try x.build_groups()
+	}
+	if x.at >= len(x.groups) {
+		return false, nil
+	}
+	group := x.groups[x.at]
+	x.at++
+	for i, k := range g.keys {
+		x.frame.regs[k.slot] = group.keys[i]
+	}
+	for i, c := range g.calls {
+		x.frame.regs[c.slot] = try group.states[i].result(c)
+	}
+	return true, nil
+}
+
+fn (x *CoreRun) build_groups() error {
+	p := x.plan
+	g := p.grouping
+	x.groups = []*Group{}
+	by_key := make(map[str]*Group)
+	if !p.is_grouped {
+		x.groups = append(x.groups, &Group{states: make([]AggregateState, len(g.calls))})
+	}
+	if p.count_only {
+		if try all_true(p.filters, x.frame) {
+			x.groups[0].states[0].count = try storage.count(x.run.tx, p.levels[0].source.table.root)
+		}
+		return nil
+	}
+	key := []u8{}
+	for {
+		if !(try x.advance()) {
+			break
+		}
+		var group *Group
+		if p.is_grouped {
+			key = key[:0]
+			values := make([]types.Value, len(g.keys))
+			for i, k := range g.keys {
+				values[i] = try eval(k.node, x.frame)
+				key = types.append_group_key(key, values[i])
+			}
+			group = by_key[str(key)] or nil
+			if group == nil {
+				group = &Group{keys: values, states: make([]AggregateState, len(g.calls))}
+				by_key[str(key)] = group
+				x.groups = append(x.groups, group)
+			}
+		} else {
+			group = x.groups[0]
+		}
+		for i, c := range g.calls {
+			try group.states[i].add(c, x.frame)
+		}
+		if p.first_only && group.states[0].count > 0 {
+			break
+		}
+	}
+	return nil
+}
+
+fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
+	if c.func == .count_rows {
+		s.count++
+		return nil
+	}
+	v := try eval(c.arg, f)
+	if v.is_null() {
+		return nil
+	}
+	if c.is_distinct {
+		key := str(types.append_group_key(nil, v))
+		if s.seen == nil {
+			s.seen = make(map[str]bool)
+		}
+		if s.seen[key] or false {
+			return nil
+		}
+		s.seen[key] = true
+	}
+	s.count++
+	switch c.func {
+	case .sum, .avg:
+		switch v {
+		case .integer(n):
+			if !s.is_lossy {
+				sum := s.whole + n
+				if (s.whole ^ sum) & (n ^ sum) < 0 {
+					if c.func == .sum {
+						return overflow("sum")
+					}
+					// An average is REAL anyway, so it goes on with that.
+					s.is_lossy = true
+					s.add_real(f64(s.whole))
+					s.add_real(f64(n))
+					s.whole = 0
+				} else {
+					s.whole = sum
+				}
+			} else {
+				s.add_real(f64(n))
+			}
+		case .real(r):
+			s.has_real = true
+			s.add_real(r)
+		default: return mismatch(c.func.name() + " needs numbers, not " + v.type_of().sql())
+		}
+	case .min, .max:
+		if s.count > 1 && !types.are_comparable(s.best.type_of(), v.type_of()) {
+			return not_comparable(s.best.type_of(), v.type_of())
+		}
+		if s.count == 1 || (types.compare(v, s.best) > 0) == (c.func == .max) && types.compare(v, s.best) != 0 {
+			s.best = v
+		}
+	case .group_concat:
+		if s.count > 1 {
+			separator := ","
+			if c.separator != nil {
+				separator = try text_of(try eval(c.separator, f), "group_concat")
+			}
+			s.text = append(s.text, ...separator)
+		}
+		s.text = append(s.text, ...(try text_of(v, "group_concat")))
+	default:
+	}
+	return nil
+}
+
+// Adds with Neumaier's method, so that small numbers are not lost next to large ones.
+fn (s *AggregateState) add_real(r f64) void {
+	sum := s.real + r
+	if s.real * s.real >= r * r {
+		s.lost += s.real - sum + r
+	} else {
+		s.lost += r - sum + s.real
+	}
+	s.real = sum
+}
+
+fn (s *AggregateState) result(c *AggregateCall) (types.Value, error) {
+	switch c.func {
+	case .count_rows, .count: return .integer(s.count), nil
+	default:
+	}
+	if s.count == 0 {
+		return .null, nil
+	}
+	switch c.func {
+	case .sum:
+		if s.has_real {
+			return finite(s.real + (s.lost + f64(s.whole)))
+		}
+		return .integer(s.whole), nil
+	case .avg: return finite((s.real + (s.lost + f64(s.whole))) / f64(s.count))
+	case .group_concat: return .text(str(s.text)), nil
+	default: return s.best, nil
+	}
+}
+
+// ---- A whole query ----
+
+// SelectRun returns the rows of a query one at a time.
+type SelectRun struct {
+	plan   *SelectPlan
+	run    *Run
+	outer  *Frame
+	core   *CoreRun
+	at     i64 // the core being read
+	seen   map[str]bool // for UNION without ALL
+	skip   i64
+	left   i64 // rows until the limit, or -1
+	sorted []*SortedRow
+	next_sorted i64
+	is_sorted   bool
+}
+
+type SortedRow struct {
+	row  []types.Value
+	keys []types.Value
+}
+
+fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
+	if n == nil {
+		return -1, nil
+	}
+	v := try eval(n, &Frame{outer: outer, run: run})
+	switch v {
+	case .null: return -1, nil
+	case .integer(i):
+		if i < 0 {
+			return 0, dberr.new(.out_of_range, what + " cannot be negative")
+		}
+		return i, nil
+	default: return 0, mismatch(what + " must be INTEGER, not " + v.type_of().sql())
+	}
+}
+
+fn open_select(plan *SelectPlan, run *Run, outer *Frame) (*SelectRun, error) {
+	x := &SelectRun{plan: plan, run: run, outer: outer}
+	x.left = try limit_value(plan.limit, run, outer, "LIMIT")
+	x.skip = try limit_value(plan.offset, run, outer, "OFFSET")
+	if x.skip < 0 {
+		x.skip = 0
+	}
+	return x, nil
+}
+
+fn (x *SelectRun) order() []SortKey {
+	if len(x.plan.cores) > 1 {
+		return x.plan.order
+	}
+	c := x.plan.cores[0]
+	if c.is_ordered {
+		return nil
+	}
+	return c.order
+}
+
+// Returns the next row, or nil after the last.
+fn (x *SelectRun) next() ([]types.Value, error) {
+	if x.left == 0 {
+		return nil, nil
+	}
+	order := x.order()
+	for {
+		var row []types.Value
+		if len(order) > 0 {
+			if !x.is_sorted {
+				try x.sort(order)
+			}
+			if x.next_sorted < len(x.sorted) {
+				row = x.sorted[x.next_sorted].row
+				x.sorted[x.next_sorted] = nil
+				x.next_sorted++
+			}
+		} else {
+			row = try x.next_unsorted()
+		}
+		if row == nil {
+			return nil, nil
+		}
+		if x.skip > 0 {
+			x.skip--
+			continue
+		}
+		if x.left > 0 {
+			x.left--
+		}
+		return row, nil
+	}
+	return nil, nil
+}
+
+fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
+	for x.at < len(x.plan.cores) {
+		if x.core == nil {
+			x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
+		}
+		row := try x.core.next()
+		if row == nil {
+			x.core = nil
+			x.at++
+			continue
+		}
+		if x.at <= x.last_distinct() {
+			key := row_text(row)
+			if x.seen == nil {
+				x.seen = make(map[str]bool)
+			}
+			if x.seen[key] or false {
+				continue
+			}
+			x.seen[key] = true
+		}
+		return row, nil
+	}
+	return nil, nil
+}
+
+// A UNION without ALL removes duplicates from everything before it too. Returns
+// the last query that takes part in that, or -1.
+fn (x *SelectRun) last_distinct() i64 {
+	for i := len(x.plan.union_all) - 1; i >= 0; i-- {
+		if !x.plan.union_all[i] {
+			return i + 1
+		}
+	}
+	return -1
+}
+
+fn compare_sorted(a *SortedRow, b *SortedRow, order []SortKey) i64 {
+	for i, k := range order {
+		x := a.keys[i]
+		y := b.keys[i]
+		if x.is_null() || y.is_null() {
+			if x.is_null() && y.is_null() {
+				continue
+			}
+			if x.is_null() == k.nulls_first {
+				return -1
+			}
+			return 1
+		}
+		c := types.compare(x, y)
+		if c != 0 {
+			if k.descending {
+				return -c
+			}
+			return c
+		}
+	}
+	return 0
+}
+
+fn (x *SelectRun) sort(order []SortKey) error {
+	x.is_sorted = true
+	// With a limit only so many rows have to be kept.
+	keep := -1
+	if x.left >= 0 && x.left < 100000 && x.skip < 100000 {
+		keep = x.left + x.skip
+	}
+	for {
+		row := try x.next_unsorted()
+		if row == nil {
+			break
+		}
+		keys := make([]types.Value, len(order))
+		for i, k := range order {
+			if k.column >= 0 {
+				keys[i] = row[k.column]
+			} else {
+				keys[i] = try eval(k.node, x.core.frame)
+			}
+		}
+		x.sorted = append(x.sorted, &SortedRow{row: row, keys: keys})
+		if keep >= 0 && len(x.sorted) >= 2 * keep + 1000 {
+			slices.sort_stable_func(x.sorted, (a, b *SortedRow) => compare_sorted(a, b, order))
+			x.sorted = x.sorted[:keep]
+		}
+	}
+	slices.sort_stable_func(x.sorted, (a, b *SortedRow) => compare_sorted(a, b, order))
+	return nil
+}

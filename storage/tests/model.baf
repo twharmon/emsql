@@ -1,0 +1,61 @@
+//! Tests of the storage engine against a model, with simulated crashes.
+
+import (
+	"emsql/storage"
+)
+
+pub fn options(vfs storage.Vfs) storage.Options {
+	return storage.Options{
+		page_size: 4096,
+		cache_bytes: 1 << 20,
+		sync: .full,
+		checkpoint_pages: 1000,
+		max_wal_bytes: 64 << 20,
+		max_reader_age_ns: 60000000000,
+		write_timeout_ns: 5000000000,
+		lock_timeout_ns: 100000000,
+		vfs: vfs,
+	}
+}
+
+pub type Rng struct {
+	pub state u64
+}
+
+pub fn (r *Rng) next(n i64) i64 {
+	r.state = r.state ^ (r.state << 13)
+	r.state = r.state ^ (r.state >> 7)
+	r.state = r.state ^ (r.state << 17)
+	return i64((r.state >> 11) % u64(n))
+}
+
+// Returns a key of varied length that depends only on i.
+pub fn make_key(i i64) []u8 {
+	r := Rng{state: u64(i) * 0x9e3779b97f4a7c15 + 7}
+	n := 4 + r.next(24)
+	if r.next(20) == 0 {
+		n = 400 + r.next(500)
+	}
+	out := make([]u8, n)
+	for j := range n {
+		out[j] = u8(r.next(256))
+	}
+	out[0] = u8(i & 255)
+	out[1] = u8(i >> 8 & 255)
+	return out
+}
+
+pub fn make_value(r *Rng) []u8 {
+	n := r.next(60)
+	switch r.next(30) {
+	case 0: n = r.next(20000)
+	case 1, 2: n = 800 + r.next(600)
+	default:
+	}
+	out := make([]u8, n)
+	seed := u8(r.next(256))
+	for j := range n {
+		out[j] = seed + u8(j)
+	}
+	return out
+}

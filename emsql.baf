@@ -1,0 +1,407 @@
+//! An embedded SQL database in pure Baf.
+//!
+//! ```baf
+//! import (
+//!     "emsql"
+//!     "fmt"
+//! )
+//!
+//! type User struct {
+//!     pub id    i64
+//!     pub email str
+//! }
+//!
+//! fn main() error {
+//!     db := try emsql.open("app.emsql")
+//!     defer db.close()
+//!     try db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT NOT NULL UNIQUE)")
+//!     try db.write(tx => {
+//!         try tx.exec("INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO NOTHING", "ada@example.com")
+//!         return nil
+//!     })
+//!     return db.read(tx => {
+//!         try for u := range emsql.query<User>(tx, "SELECT id, email FROM users WHERE id > $1", 0) {
+//!             fmt.println(u.email)
+//!         }
+//!         return nil
+//!     })
+//! }
+//! ```
+
+import (
+	"emsql/dberr"
+	"emsql/engine"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"io"
+	"iter"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+// Value is any SQL value.
+pub type Value = types.Value
+
+// SyncMode says when commits wait for the disk.
+pub type SyncMode = storage.SyncMode
+
+// Vfs is where a database keeps its files.
+pub type Vfs = storage.Vfs
+
+// Stats describes the files of a database.
+pub type Stats = storage.Stats
+
+// Options change how a database is opened. Zero fields have the default.
+pub type Options struct {
+	// Size of the pages of a new database: 4096 (the default), 8192 or 16384.
+	pub page_size        i64
+	// Memory for cached pages. The default is 64 MiB.
+	pub cache_bytes      i64
+	// The default is `.full`: a commit is durable when it returns.
+	pub sync             SyncMode
+	// Opens an existing database for reading only. Other processes can then read it too.
+	pub read_only        bool
+	// Pages in the log after which a commit copies them to the database file. The default is 1000.
+	pub checkpoint_pages i64
+	// Log size after which read transactions older than `max_reader_age` are
+	// ended, so that the log can start over. The default is 256 MiB.
+	pub max_wal_bytes    i64
+	// The default is one minute.
+	pub max_reader_age   time.Duration
+	// How long a write transaction waits for its turn. The default is 10 seconds.
+	pub write_timeout    time.Duration
+	// How long opening waits for another process to close the database. The default is 2 seconds.
+	pub lock_timeout     time.Duration
+	// The default is the file system of the operating system.
+	pub vfs              Vfs
+}
+
+// DB is an open database. All tasks can share it.
+pub type DB struct {
+	db      *engine.Database
+	path    str
+	vfs     Vfs
+	// Set in a task while it is inside `write`.
+	writing task.Local<bool>
+}
+
+// Opens the database file at path, and creates it if there is none. The path
+// `:memory:` gives a new database in memory.
+pub fn open(path str) (*DB, error) {
+	return open_with(path, Options{})
+}
+
+fn or_default(v i64, fallback i64) i64 {
+	if v == 0 {
+		return fallback
+	}
+	return v
+}
+
+pub fn open_with(path str, options Options) (*DB, error) {
+	vfs := options.vfs
+	if vfs == nil {
+		if path == ":memory:" {
+			vfs = storage.new_mem_vfs()
+		} else {
+			vfs = &storage.OsVfs{}
+		}
+	}
+	opts := storage.Options{
+		page_size: or_default(options.page_size, storage.default_page_size),
+		cache_bytes: or_default(options.cache_bytes, 64 << 20),
+		sync: options.sync,
+		read_only: options.read_only,
+		checkpoint_pages: or_default(options.checkpoint_pages, 1000),
+		max_wal_bytes: or_default(options.max_wal_bytes, 256 << 20),
+		max_reader_age_ns: or_default(options.max_reader_age.nanoseconds(), time.minute),
+		write_timeout_ns: or_default(options.write_timeout.nanoseconds(), 10 * time.second),
+		lock_timeout_ns: or_default(options.lock_timeout.nanoseconds(), 2 * time.second),
+		vfs: vfs,
+	}
+	db := try engine.open_database(path, opts)
+	return &DB{db: db, path: path, vfs: vfs}, nil
+}
+
+// Copies the log into the database file and closes it. Fails while a
+// transaction is open.
+pub fn (db *DB) close() error {
+	return db.db.close()
+}
+
+// Runs f in a read transaction, which sees the database as it is now, whatever
+// others write meanwhile. It never waits.
+pub fn (db *DB) read(f fn(*Tx) error) error {
+	tx := try db.begin_read()
+	defer tx.rollback()
+	return f(tx)
+}
+
+// Runs f in the write transaction. There is one at a time; tasks that ask for it
+// wait in line. If f returns an error, nothing changes. Otherwise the changes are
+// durable when `write` returns nil.
+pub fn (db *DB) write(f fn(*Tx) error) error {
+	if db.writing.get() {
+		return dberr.new(.misuse, "db.write inside db.write would wait for itself; use the transaction you have")
+	}
+	tx := try db.begin_write()
+	defer tx.rollback()
+	try db.writing.with(true, () => f(tx))
+	try task.check_canceled()
+	return tx.commit()
+}
+
+// Starts a read transaction. Prefer `read`, which ends it in every case.
+pub fn (db *DB) begin_read() (*Tx, error) {
+	return &Tx{txn: try db.db.begin(false)}, nil
+}
+
+// Starts the write transaction. Prefer `write`, which ends it in every case.
+pub fn (db *DB) begin_write() (*Tx, error) {
+	return &Tx{txn: try db.db.begin(true)}, nil
+}
+
+// Runs one statement in a write transaction of its own.
+pub fn (db *DB) exec(statement str, args ...any) (Result, error) {
+	var result Result
+	parsed := try sql.parse(statement)
+	switch parsed.statement {
+	case .checkpoint:
+		_ = try db.checkpoint()
+		return result, nil
+	case .vacuum: return result, db.vacuum()
+	default:
+	}
+	try db.write(tx => {
+		result = try tx.exec(statement, ...args)
+		return nil
+	})
+	return result, nil
+}
+
+// Copies the log into the database file, up to what open read transactions still
+// need. Returns whether that was everything. Commits do this by themselves.
+pub fn (db *DB) checkpoint() (bool, error) {
+	return db.db.checkpoint()
+}
+
+// Rewrites the database without free pages and shrinks its file. It needs memory
+// for a copy of the database.
+pub fn (db *DB) vacuum() error {
+	try db.write(tx => {
+		try tx.exec("VACUUM")
+		return nil
+	})
+	_ = try db.checkpoint()
+	return nil
+}
+
+// Checks all pages, rows, indexes and constraints. Returns the problems, so an
+// empty list is good news.
+pub fn (db *DB) integrity_check() ([]str, error) {
+	var problems []str
+	try db.read(tx => {
+		problems = try query_all<str>(tx, "INTEGRITY CHECK")
+		return nil
+	})
+	return problems, nil
+}
+
+// Writes a copy of the database to a new file, while others go on reading and writing.
+pub fn (db *DB) backup(path str) error {
+	return db.read(tx => tx.txn.tx.backup(db.vfs, path))
+}
+
+pub fn (db *DB) stats() Stats {
+	return db.db.stats()
+}
+
+// Tx is a transaction. Only one task can use it at a time.
+pub type Tx struct {
+	txn *engine.Txn
+}
+
+// Result says what a statement did.
+pub type Result struct {
+	// How many rows it inserted, updated or deleted, without those of foreign key actions.
+	pub rows_affected i64
+}
+
+// Makes the changes durable. For transactions from `begin_write`.
+pub fn (tx *Tx) commit() error {
+	return tx.txn.commit()
+}
+
+// Ends the transaction without changes. Does nothing if it has ended already.
+pub fn (tx *Tx) rollback() void {
+	tx.txn.rollback()
+}
+
+// Runs one statement. If it fails, the transaction is as it was before, and can go on.
+pub fn (tx *Tx) exec(statement str, args ...any) (Result, error) {
+	rows := try tx.start(statement, args)
+	return Result{rows_affected: rows.affected}, nil
+}
+
+// Runs statements separated by semicolons, without parameters.
+pub fn (tx *Tx) exec_script(script str) error {
+	for _, parsed := range try sql.parse_all(script) {
+		p := tx.txn.plan(parsed) catch err { return in_statement(err, parsed.text) }
+		tx.txn.execute(p, nil) catch err { return in_statement(err, parsed.text) }
+	}
+	return nil
+}
+
+fn in_statement(err error, text str) error {
+	short := text
+	if len(short) > 100 {
+		short = short[:100] + "..."
+	}
+	switch type e := err {
+	case *dberr.Error:
+		copy_of := *e
+		copy_of.message += ", in: " + short
+		return &copy_of
+	default: return err
+	}
+}
+
+fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
+	p := try tx.txn.prepare(statement)
+	return tx.txn.execute(p, try to_params(p, args))
+}
+
+// Returns the rows of a statement. The statement runs when the loop over them
+// starts, and ends with the loop.
+pub fn (tx *Tx) query(statement str, args ...any) iter.TrySeq<Row> {
+	return yield => {
+		rows := try tx.start(statement, args)
+		columns := column_names(rows)
+		for {
+			values := try rows.next()
+			if values == nil || !yield(Row{columns: columns, values: values}) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+fn column_names(rows *engine.Rows) []str {
+	out := make([]str, len(rows.columns))
+	for i, c := range rows.columns {
+		out[i] = c.name
+	}
+	return out
+}
+
+// Returns the names of the columns that a statement returns, without running
+// it. A statement that returns no rows has none.
+pub fn (tx *Tx) columns(statement str) ([]str, error) {
+	p := try tx.txn.prepare(statement)
+	out := make([]str, len(p.columns))
+	for i, c := range p.columns {
+		out[i] = c.name
+	}
+	return out, nil
+}
+
+// Row is a row whose columns are only known at run time.
+pub type Row struct {
+	pub columns []str
+	pub values  []Value
+}
+
+// Returns the value of a column converted to T, as `query` converts fields.
+pub fn (r Row) get<T>(column str) (T, error) {
+	var out T
+	i := find_column(r.columns, column)
+	if i < 0 {
+		return out, dberr.new(.schema, "the result has no column " + column)
+	}
+	try scan_value(&out, r.values[i], column)
+	return out, nil
+}
+
+fn find_column(columns []str, name str) i64 {
+	for i, c := range columns {
+		if strings.equal_fold(c, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+// Writes the database as an SQL script that recreates it.
+pub fn (db *DB) dump(w io.Writer) error {
+	return db.read(tx => {
+		_ = try io.write_string(w, "BEGIN;\nSET CONSTRAINTS ALL DEFERRED;\n")
+		objects := try query_all<SchemaRow>(tx, "SELECT type, sql FROM emsql_schema")
+		for _, o := range objects {
+			if o.kind == "table" {
+				_ = try io.write_string(w, o.sql + ";\n")
+			}
+		}
+		for _, t := range tx.txn.schema.tables {
+			try dump_rows(tx, t, w)
+		}
+		for _, o := range objects {
+			if o.kind == "index" {
+				_ = try io.write_string(w, o.sql + ";\n")
+			}
+		}
+		_ = try io.write_string(w, "COMMIT;\n")
+		return nil
+	})
+}
+
+type SchemaRow struct {
+	@col("type")
+	pub kind str
+	pub sql  str
+}
+
+fn dump_rows(tx *Tx, t *engine.Table, w io.Writer) error {
+	names := ""
+	overriding := ""
+	for i, c := range t.columns {
+		if i > 0 {
+			names += ", "
+		}
+		names += sql.quote_name(c.name)
+		if c.identity == .always {
+			overriding = " OVERRIDING SYSTEM VALUE"
+		}
+	}
+	n := 0
+	try for row := range tx.query("SELECT " + names + " FROM " + sql.quote_name(t.name)) {
+		line := ",\n  ("
+		if n % 100 == 0 {
+			line = "INSERT INTO " + sql.quote_name(t.name) + " (" + names + ")" + overriding + " VALUES\n  ("
+			if n > 0 {
+				line = ";\n" + line
+			}
+		}
+		for i, v := range row.values {
+			if i > 0 {
+				line += ", "
+			}
+			line += v.sql()
+		}
+		_ = try io.write_string(w, line + ")")
+		n++
+	}
+	if n > 0 {
+		_ = try io.write_string(w, ";\n")
+	}
+	if t.identity >= 0 {
+		next := try tx.txn.next_identity(t)
+		if next != 1 {
+			_ = try io.write_string(w, "ALTER TABLE " + sql.quote_name(t.name) + " ALTER COLUMN " + sql.quote_name(t.columns[t.identity].name) + " RESTART WITH " + strconv.itoa(next) + ";\n")
+		}
+	}
+	return nil
+}

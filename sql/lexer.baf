@@ -1,0 +1,185 @@
+//! The SQL parser.
+
+import (
+	"emsql/dberr"
+	"encoding/hex"
+	"strconv"
+	"strings"
+)
+
+type Kind enum {
+	end
+	word     // a keyword or name
+	name     // "quoted name"
+	number
+	text
+	blob
+	param    // $1
+	named    // :name
+	symbol
+}
+
+type Token struct {
+	kind  Kind
+	text  str // names without quotes, words in upper case
+	raw   str // words as written
+	start i64
+	end   i64
+}
+
+fn is_letter(c u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c >= 0x80
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn syntax_at(source str, at i64, message str) error {
+	line := 1
+	column := 1
+	for i := 0; i < at && i < len(source); i++ {
+		if source[i] == '\n' {
+			line++
+			column = 1
+		} else {
+			column++
+		}
+	}
+	return dberr.new(.syntax, message + " at line " + strconv.itoa(line) + ", column " + strconv.itoa(column))
+}
+
+// With is_sqlite, names can also be quoted as `name` and [name].
+fn tokenize(s str, is_sqlite bool) ([]Token, error) {
+	out := make([]Token, 0, len(s) / 5 + 2)
+	i := 0
+	n := len(s)
+	for i < n {
+		c := s[i]
+		start := i
+		switch {
+		case c == ' ', c == '\t', c == '\n', c == '\r': i++
+		case c == '-' && i + 1 < n && s[i + 1] == '-':
+			for i < n && s[i] != '\n' {
+				i++
+			}
+		case c == '/' && i + 1 < n && s[i + 1] == '*':
+			close := strings.index(s[i + 2:], "*/")
+			if close < 0 {
+				return nil, syntax_at(s, start, "a comment is not closed")
+			}
+			i += close + 4
+		case (c == 'x' || c == 'X') && i + 1 < n && s[i + 1] == '\'':
+			close := strings.index_byte(s[i + 2:], '\'')
+			if close < 0 {
+				return nil, syntax_at(s, start, "a blob is not closed")
+			}
+			b := hex.decode_string(s[i + 2:i + 2 + close]) catch {
+				return nil, syntax_at(s, start, "a blob needs pairs of hexadecimal digits")
+			}
+			i += close + 3
+			out = append(out, Token{kind: .blob, text: str(b), start: start, end: i})
+		case is_letter(c):
+			for i < n && (is_letter(s[i]) || is_digit(s[i])) {
+				i++
+			}
+			out = append(out, Token{kind: .word, text: strings.to_upper(s[start:i]), raw: s[start:i], start: start, end: i})
+		case is_digit(c) || c == '.' && i + 1 < n && is_digit(s[i + 1]):
+			for i < n && is_digit(s[i]) {
+				i++
+			}
+			if i < n && s[i] == '.' {
+				i++
+				for i < n && is_digit(s[i]) {
+					i++
+				}
+			}
+			if i < n && (s[i] == 'e' || s[i] == 'E') {
+				j := i + 1
+				if j < n && (s[j] == '+' || s[j] == '-') {
+					j++
+				}
+				if j < n && is_digit(s[j]) {
+					i = j
+					for i < n && is_digit(s[i]) {
+						i++
+					}
+				}
+			}
+			if i < n && is_letter(s[i]) {
+				return nil, syntax_at(s, start, "a number runs into a name")
+			}
+			out = append(out, Token{kind: .number, text: s[start:i], start: start, end: i})
+		case c == '\'' || c == '"':
+			body, after := try quoted(s, i, c)
+			i = after
+			kind := Kind.text
+			if c == '"' {
+				kind = .name
+				if body == "" {
+					return nil, syntax_at(s, start, "a name is empty")
+				}
+			}
+			out = append(out, Token{kind: kind, text: body, raw: body, start: start, end: i})
+		case is_sqlite && (c == '`' || c == '['):
+			last := c
+			if c == '[' {
+				last = ']'
+			}
+			body, after := try quoted(s, i, last)
+			i = after
+			out = append(out, Token{kind: .name, text: body, raw: body, start: start, end: i})
+		case c == '$':
+			i++
+			for i < n && is_digit(s[i]) {
+				i++
+			}
+			if i == start + 1 {
+				return nil, syntax_at(s, start, "expected a number after $")
+			}
+			out = append(out, Token{kind: .param, text: s[start + 1:i], start: start, end: i})
+		case c == ':' && i + 1 < n && is_letter(s[i + 1]):
+			i++
+			for i < n && (is_letter(s[i]) || is_digit(s[i])) {
+				i++
+			}
+			out = append(out, Token{kind: .named, text: s[start + 1:i], start: start, end: i})
+		default:
+			size := 1
+			if i + 1 < n {
+				two := s[i:i + 2]
+				if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "==" {
+					size = 2
+				}
+			}
+			if strings.index_byte("+-*/%<>=(),.;|!", c) < 0 {
+				if c == '?' {
+					return nil, syntax_at(s, start, "write parameters as $1 or :name, not ?")
+				}
+				return nil, syntax_at(s, start, "unexpected character " + s[i:i + 1])
+			}
+			i += size
+			out = append(out, Token{kind: .symbol, text: s[start:i], start: start, end: i})
+		}
+	}
+	return append(out, Token{kind: .end, start: n, end: n}), nil
+}
+
+fn quoted(s str, start i64, quote u8) (str, i64, error) {
+	i := start + 1
+	from := i
+	out := ""
+	for i < len(s) {
+		if s[i] == quote {
+			if i + 1 < len(s) && s[i + 1] == quote {
+				out += s[from:i + 1]
+				i += 2
+				from = i
+				continue
+			}
+			return out + s[from:i], i + 1, nil
+		}
+		i++
+	}
+	return "", 0, syntax_at(s, start, "a quote is not closed")
+}

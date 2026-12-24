@@ -1,0 +1,335 @@
+//! SQL values and their encodings.
+
+import (
+	"emsql/dberr"
+	"encoding/hex"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Value is any SQL value.
+pub type Value enum {
+	null
+	integer(i64)
+	real(f64)
+	text(str)
+	blob([]u8)
+	boolean(bool)
+	timestamp(i64) // nanoseconds since 1970 in UTC
+}
+
+// Type is the type of a column or expression.
+pub type Type enum {
+	any     // holds values of every type
+	null    // what the literal NULL has; fits everywhere
+	integer
+	real
+	text
+	blob
+	boolean
+	timestamp
+}
+
+pub fn (t Type) sql() str {
+	return strings.to_upper(t.name())
+}
+
+pub fn (v Value) is_null() bool {
+	switch v {
+	case .null: return true
+	default: return false
+	}
+}
+
+pub fn (v Value) type_of() Type {
+	switch v {
+	case .null: return .null
+	case .integer: return .integer
+	case .real: return .real
+	case .text: return .text
+	case .blob: return .blob
+	case .boolean: return .boolean
+	case .timestamp: return .timestamp
+	}
+}
+
+// Returns the value as people read it.
+pub fn (v Value) string() str {
+	switch v {
+	case .null: return "NULL"
+	case .integer(n): return strconv.itoa(n)
+	case .real(f): return format_real(f)
+	case .text(s): return s
+	case .blob(b): return "x'" + hex.encode_to_string(b) + "'"
+	case .boolean(b):
+		if b {
+			return "true"
+		}
+		return "false"
+	case .timestamp(ns): return format_timestamp(ns)
+	}
+}
+
+// Returns the value as an SQL literal.
+pub fn (v Value) sql() str {
+	switch v {
+	case .text(s): return quote_text(s)
+	case .timestamp(ns): return "TIMESTAMP '" + format_timestamp(ns) + "'"
+	case .integer(n):
+		if n == min_integer {
+			return "(-9223372036854775807 - 1)"
+		}
+		return strconv.itoa(n)
+	default: return v.string()
+	}
+}
+
+pub const min_integer i64 = -9223372036854775807 - 1
+
+pub fn quote_text(s str) str {
+	return "'" + strings.replace(s, "'", "''") + "'"
+}
+
+// Returns the shortest text that reads back as the same number, and always looks like a REAL.
+pub fn format_real(f f64) str {
+	size := f
+	if size < 0.0 {
+		size = -size
+	}
+	if size != 0.0 && (size >= 1e15 || size < 1e-4) {
+		s := strconv.format_f64(f, 'e', -1)
+		return s
+	}
+	s := strconv.format_f64(f, 'f', -1)
+	if strings.index_byte(s, '.') < 0 {
+		s += ".0"
+	}
+	return s
+}
+
+pub fn format_timestamp(ns i64) str {
+	return time.format_rfc3339(time.unix_nano(ns))
+}
+
+fn is_digits(s str) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+// Reads `2024-05-01`, `2024-05-01 10:30`, `2024-05-01T10:30:15.25Z` and
+// `2024-05-01T10:30:15+02:00`. Without a zone the time is in UTC.
+pub fn parse_timestamp(text str) (i64, error) {
+	s := strings.trim_space(text)
+	bad := dberr.new(.type_mismatch, "not a timestamp: " + quote_text(text))
+	if len(s) < 10 {
+		return 0, bad
+	}
+	full := s[:10]
+	rest := s[10:]
+	if rest == "" {
+		full += "T00:00:00Z"
+	} else {
+		if rest[0] != 'T' && rest[0] != 't' && rest[0] != ' ' || len(rest) < 6 {
+			return 0, bad
+		}
+		clock := rest[1:]
+		zone := "Z"
+		for i := range len(clock) {
+			c := clock[i]
+			if c == 'Z' || c == 'z' || c == '+' || c == '-' {
+				zone = strings.to_upper(clock[i:])
+				clock = clock[:i]
+				break
+			}
+		}
+		if len(clock) == 5 {
+			clock += ":00"
+		}
+		if len(zone) == 3 {
+			zone += ":00"
+		}
+		full += "T" + clock + zone
+	}
+	t := time.parse_rfc3339(full) catch { return 0, bad }
+	sec := t.unix()
+	if sec > 9223372036 || sec < -9223372036 || sec == 9223372036 && t.unix_nano() < 0 {
+		return 0, dberr.new(.out_of_range, "the timestamp " + quote_text(text) + " is outside 1677-09-21 to 2262-04-11")
+	}
+	return t.unix_nano(), nil
+}
+
+// Orders a number of each kind exactly, without rounding the integer.
+pub fn compare_integer_real(n i64, f f64) i64 {
+	if f >= 9223372036854775808.0 {
+		return -1
+	}
+	if f < -9223372036854775808.0 {
+		return 1
+	}
+	whole := i64(f)
+	if n != whole {
+		if n < whole {
+			return -1
+		}
+		return 1
+	}
+	part := f - f64(whole)
+	if part > 0.0 {
+		return -1
+	}
+	if part < 0.0 {
+		return 1
+	}
+	return 0
+}
+
+fn order<T ordered>(a T, b T) i64 {
+	if a < b {
+		return -1
+	}
+	if a > b {
+		return 1
+	}
+	return 0
+}
+
+fn rank(v Value) i64 {
+	switch v {
+	case .null: return 0
+	case .boolean: return 1
+	case .integer, .real: return 2
+	case .timestamp: return 3
+	case .text: return 4
+	case .blob: return 5
+	}
+}
+
+// Orders any two values. NULL comes first, and types that cannot be compared
+// in SQL have a fixed order.
+pub fn compare(a Value, b Value) i64 {
+	switch a {
+	case .integer(x):
+		switch b {
+		case .integer(y): return order(x, y)
+		case .real(y): return compare_integer_real(x, y)
+		default:
+		}
+	case .real(x):
+		switch b {
+		case .real(y): return order(x, y)
+		case .integer(y): return -compare_integer_real(y, x)
+		default:
+		}
+	case .text(x):
+		switch b {
+		case .text(y): return strings.compare(x, y)
+		default:
+		}
+	case .timestamp(x):
+		switch b {
+		case .timestamp(y): return order(x, y)
+		default:
+		}
+	case .blob(x):
+		switch b {
+		case .blob(y): return compare_bytes(x, y)
+		default:
+		}
+	case .boolean(x):
+		switch b {
+		case .boolean(y):
+			if x == y {
+				return 0
+			}
+			if y {
+				return -1
+			}
+			return 1
+		default:
+		}
+	default:
+	}
+	return order(rank(a), rank(b))
+}
+
+// Reports whether values of the two types can be compared.
+pub fn are_comparable(a Type, b Type) bool {
+	if a == b || a == .any || b == .any || a == .null || b == .null {
+		return true
+	}
+	return is_numeric(a) && is_numeric(b)
+}
+
+pub fn is_numeric(t Type) bool {
+	return t == .integer || t == .real
+}
+
+// Converts v for storage in a column of type t. Only INTEGER to REAL converts,
+// and only without loss.
+pub fn coerce(v Value, t Type) (Value, bool) {
+	switch v {
+	case .null: return v, true
+	case .integer(n):
+		if t == .real {
+			f := f64(n)
+			return .real(f), compare_integer_real(n, f) == 0
+		}
+	case .real(f):
+		if f == 0.0 && (t == .real || t == .any) {
+			return .real(0.0), true // not -0.0, which would be a second key for the same number
+		}
+	default:
+	}
+	return v, t == .any || v.type_of() == t
+}
+
+// Reports whether s is valid UTF-8.
+pub fn is_utf8(s str) bool {
+	i := 0
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c < 0x80 {
+			i++
+			continue
+		}
+		size := 0
+		low := u8(0x80)
+		high := u8(0xbf)
+		switch {
+		case c >= 0xc2 && c <= 0xdf: size = 2
+		case c >= 0xe0 && c <= 0xef:
+			size = 3
+			if c == 0xe0 {
+				low = 0xa0
+			}
+			if c == 0xed {
+				high = 0x9f
+			}
+		case c >= 0xf0 && c <= 0xf4:
+			size = 4
+			if c == 0xf0 {
+				low = 0x90
+			}
+			if c == 0xf4 {
+				high = 0x8f
+			}
+		default: return false
+		}
+		if i + size > n || s[i + 1] < low || s[i + 1] > high {
+			return false
+		}
+		for j := i + 2; j < i + size; j++ {
+			if s[j] & 0xc0 != 0x80 {
+				return false
+			}
+		}
+		i += size
+	}
+	return true
+}

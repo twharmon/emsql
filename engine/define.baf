@@ -1,0 +1,669 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+// Reloads the schema after a change to the catalog.
+fn (x *Txn) changed_schema() error {
+	x.tx.meta.schema_version++
+	x.schema = try load_schema(x.tx)
+	x.is_schema_changed = true
+	return nil
+}
+
+fn (x *Txn) new_id() u32 {
+	id := x.tx.meta.next_id
+	x.tx.meta.next_id++
+	return id
+}
+
+fn check_new_name(name str) error {
+	if strings.has_prefix(strings.to_lower(name), "emsql_") {
+		return dberr.new(.schema, "names that start with emsql_ are reserved")
+	}
+	return nil
+}
+
+// Gives every constraint a name that is unique in its table, and in the
+// database for those that become indexes.
+fn (x *Txn) name_constraints(def *sql.CreateTable) error {
+	used := make(map[str]bool)
+	claim := (given str, base str, is_index bool) (str, error) => {
+		if given != "" {
+			if (used[strings.to_lower(given)] or false) || is_index && (x.schema.indexes[strings.to_lower(given)] or nil) != nil {
+				return "", dberr.new(.schema, "there is already a constraint or index named " + given)
+			}
+			used[strings.to_lower(given)] = true
+			return given, nil
+		}
+		name := base
+		for n := 1; (used[strings.to_lower(name)] or false) || is_index && (x.schema.indexes[strings.to_lower(name)] or nil) != nil; n++ {
+			name = base + strconv.itoa(n)
+		}
+		used[strings.to_lower(name)] = true
+		return name, nil
+	}
+	for i, u := range def.uniques {
+		def.uniques[i].name = try claim(u.name, def.name + "_" + strings.join(u.columns, "_") + "_key", true)
+	}
+	for i, fk := range def.foreign_keys {
+		def.foreign_keys[i].name = try claim(fk.name, def.name + "_" + strings.join(fk.columns, "_") + "_fkey", false)
+	}
+	for i, c := range def.checks {
+		def.checks[i].name = try claim(c.name, def.name + "_check", false)
+	}
+	return nil
+}
+
+fn unique_index(table str, u sql.UniqueDef) *sql.CreateIndex {
+	return &sql.CreateIndex{name: u.name, is_unique: true, table: table, columns: u.columns, nulls_not_distinct: u.nulls_not_distinct}
+}
+
+fn (x *Txn) create_table(def *sql.CreateTable) error {
+	try check_new_name(def.name)
+	if x.schema.find(def.name) != nil {
+		if def.if_not_exists {
+			return nil
+		}
+		return dberr.new(.schema, "there is already a table " + def.name)
+	}
+	copy_of := *def
+	fresh := &copy_of
+	fresh.uniques = append([]sql.UniqueDef{}, ...def.uniques)
+	fresh.foreign_keys = append([]sql.ForeignKey{}, ...def.foreign_keys)
+	fresh.checks = append([]sql.CheckDef{}, ...def.checks)
+	fresh.if_not_exists = false
+	try x.name_constraints(fresh)
+	t := try make_table(fresh)
+	root := try storage.create_tree(x.tx)
+	try save_object(x.tx, ObjectRow{id: x.new_id(), is_table: true, name: t.name, root: root, text: sql.print_create_table(fresh)})
+	for _, u := range fresh.uniques {
+		try x.add_index(unique_index(t.name, u), t, true)
+	}
+	try x.changed_schema()
+	return check_foreign_keys(x.schema.find(def.name))
+}
+
+// A missing parent table may still come, but a wrong key would never work.
+fn check_foreign_keys(t *Table) error {
+	for _, fk := range t.foreign_keys {
+		if fk.problem != "" && fk.parent != nil {
+			return dberr.new(.schema, fk.problem)
+		}
+	}
+	return nil
+}
+
+// Stores an index and its entries for the rows that exist. t.root is 0 for a new table.
+fn (x *Txn) add_index(def *sql.CreateIndex, t *Table, is_constraint bool) error {
+	index := try make_index(def, t)
+	index.root = try storage.create_tree(x.tx)
+	try save_object(x.tx, ObjectRow{id: x.new_id(), name: def.name, root: index.root, text: sql.print_create_index(def), is_constraint: is_constraint})
+	if t.root == 0 {
+		return nil
+	}
+	return x.fill_index(index)
+}
+
+fn (x *Txn) fill_index(index *Index) error {
+	t := index.table
+	run := x.new_run(nil)
+	keys := [][]u8{}
+	c := storage.new_cursor(x.tx, t.root)
+	try c.first()
+	for c.is_valid {
+		row := try t.read(try c.value())
+		if try index.covers_row(run, row) {
+			keys = append(keys, entry_key(index, row, c.key()))
+		}
+		try c.next()
+	}
+	// Sorted entries fill the pages from left to right.
+	slices.sort_func(keys, storage.compare_keys)
+	var before []u8
+	for _, key := range keys {
+		if index.is_unique {
+			size := 0
+			is_null := false
+			for range len(index.columns) {
+				v, n := try types.decode_key(key[size:])
+				is_null = is_null || v.is_null()
+				size += n
+			}
+			if !is_null || index.nulls_not_distinct {
+				if before != nil && storage.compare_keys(before, key[:size]) == 0 {
+					b, _ := try storage.get(x.tx, t.root, key[size:])
+					return unique_error(t, index, try t.read(b))
+				}
+				before = key[:size]
+			}
+		}
+		try storage.put(x.tx, index.root, key, nil)
+	}
+	return nil
+}
+
+fn (x *Txn) create_index(def *sql.CreateIndex) error {
+	try check_new_name(def.name)
+	if (x.schema.indexes[strings.to_lower(def.name)] or nil) != nil {
+		if def.if_not_exists {
+			return nil
+		}
+		return dberr.new(.schema, "there is already an index " + def.name)
+	}
+	t := try x.schema.table(def.table)
+	if t.is_system {
+		return dberr.new(.schema, "table " + t.name + " cannot be changed")
+	}
+	try x.add_index(def, t, false)
+	return x.changed_schema()
+}
+
+fn (x *Txn) remove_object(id u32) error {
+	_ = try storage.remove(x.tx, storage.catalog_root, object_key(entry_object, id))
+	return nil
+}
+
+fn (x *Txn) drop_index(d *sql.Drop) error {
+	index := x.schema.indexes[strings.to_lower(d.name)] or nil
+	if index == nil {
+		if d.if_exists {
+			return nil
+		}
+		return dberr.new(.schema, "there is no index " + d.name)
+	}
+	if index.is_constraint {
+		return dberr.new(.schema, "index " + index.name + " belongs to a UNIQUE constraint of table " + index.table.name)
+	}
+	for _, fk := range index.table.referenced_by {
+		if fk.target == index {
+			return dberr.new(.schema, "foreign key " + fk.name + " of table " + fk.child.name + " needs index " + index.name)
+		}
+	}
+	try storage.drop_tree(x.tx, index.root)
+	try x.remove_object(index.id)
+	return x.changed_schema()
+}
+
+fn (x *Txn) drop_table(d *sql.Drop) error {
+	t := x.schema.find(d.name)
+	if t == nil {
+		if d.if_exists {
+			return nil
+		}
+		return dberr.new(.schema, "there is no table " + d.name)
+	}
+	if t.is_system {
+		return dberr.new(.schema, "table " + t.name + " cannot be dropped")
+	}
+	for _, fk := range t.referenced_by {
+		if fk.child == t {
+			continue
+		}
+		c := storage.new_cursor(x.tx, fk.child.root)
+		try c.first()
+		for c.is_valid {
+			if !has_null(try fk.child.read(try c.value()), fk.columns) {
+				return &dberr.Error{code: .foreign_key, message: "rows of table " + fk.child.name + " refer to table " + t.name, table: fk.child.name, constraint: fk.name}
+			}
+			try c.next()
+		}
+	}
+	for _, index := range t.indexes {
+		try storage.drop_tree(x.tx, index.root)
+		try x.remove_object(index.id)
+	}
+	try storage.drop_tree(x.tx, t.root)
+	try x.remove_object(t.id)
+	_ = try storage.remove(x.tx, storage.catalog_root, object_key(entry_sequence, t.id))
+	return x.changed_schema()
+}
+
+// Returns a copy of a definition that can be changed. The schema is shared by all tasks.
+fn copy_table_def(t *Table) (*sql.CreateTable, error) {
+	parsed := try sql.parse(sql.print_create_table(t.def))
+	switch parsed.statement {
+	case .create_table(def): return def, nil
+	default: return nil, damaged_catalog()
+	}
+}
+
+fn copy_index_def(i *Index) (*sql.CreateIndex, error) {
+	parsed := try sql.parse(sql.print_create_index(i.def))
+	switch parsed.statement {
+	case .create_index(def): return def, nil
+	default: return nil, damaged_catalog()
+	}
+}
+
+fn (x *Txn) save_table(t *Table, def *sql.CreateTable, root u32) error {
+	return save_object(x.tx, ObjectRow{id: t.id, is_table: true, name: def.name, root: root, text: sql.print_create_table(def)})
+}
+
+fn (x *Txn) save_index(i *Index, def *sql.CreateIndex) error {
+	return save_object(x.tx, ObjectRow{id: i.id, name: def.name, root: i.root, text: sql.print_create_index(def), is_constraint: i.is_constraint})
+}
+
+fn uses_column(e sql.Expr, name str) bool {
+	found := false
+	sql.walk(e, x => {
+		switch x {
+		case .column(c): found = found || strings.equal_fold(c.name, name)
+		default:
+		}
+	})
+	return found
+}
+
+fn rename_in(list []str, old str, name str) void {
+	for i, n := range list {
+		if strings.equal_fold(n, old) {
+			list[i] = name
+		}
+	}
+}
+
+// Changes the names of columns and tables inside an expression, in place.
+fn rename_columns(e sql.Expr, change fn(*sql.Column) void) void {
+	sql.walk(e, x => {
+		switch x {
+		case .column(c): change(c)
+		default:
+		}
+	})
+}
+
+fn (x *Txn) alter_table(a *sql.AlterTable) error {
+	t := try x.schema.table(a.table)
+	if t.is_system {
+		return dberr.new(.schema, "table " + t.name + " cannot be changed")
+	}
+	def := try copy_table_def(t)
+	switch a.kind {
+	case .rename_table: return x.rename_table(t, def, a.new_name)
+	case .rename_column: return x.rename_column(t, def, a.column, a.new_name)
+	case .drop_column: return x.drop_column(t, def, a.column)
+	case .add_column: return x.add_column(t, def, a.addition)
+	case .restart_identity:
+		at := try t.need_column(a.column)
+		if at != t.identity {
+			return dberr.new(.schema, "column " + a.column + " is not an identity column")
+		}
+		run := x.new_run(nil)
+		run.sequence = a.number
+		run.has_sequence = true
+		return run.save_identity(t)
+	}
+}
+
+fn (x *Txn) rename_table(t *Table, def *sql.CreateTable, name str) error {
+	try check_new_name(name)
+	other := x.schema.find(name)
+	if other != nil && other != t {
+		return dberr.new(.schema, "there is already a table " + name)
+	}
+	for i := range len(def.foreign_keys) {
+		if strings.equal_fold(def.foreign_keys[i].parent, t.name) {
+			def.foreign_keys[i].parent = name
+		}
+	}
+	change := (c *sql.Column) => {
+		if strings.equal_fold(c.table, t.name) {
+			c.table = name
+		}
+	}
+	for _, c := range def.checks {
+		rename_columns(c.test, change)
+	}
+	def.name = name
+	try x.save_table(t, def, t.root)
+	for _, i := range t.indexes {
+		index := try copy_index_def(i)
+		index.table = name
+		if index.where != nil {
+			rename_columns(*index.where, change)
+		}
+		try x.save_index(i, index)
+	}
+	for _, child := range x.schema.tables {
+		if child == t {
+			continue
+		}
+		refers := false
+		for _, fk := range child.foreign_keys {
+			refers = refers || fk.parent == t
+		}
+		if !refers {
+			continue
+		}
+		child_def := try copy_table_def(child)
+		for i := range len(child_def.foreign_keys) {
+			if strings.equal_fold(child_def.foreign_keys[i].parent, t.name) {
+				child_def.foreign_keys[i].parent = name
+			}
+		}
+		try x.save_table(child, child_def, child.root)
+	}
+	return x.changed_schema()
+}
+
+fn (x *Txn) rename_column(t *Table, def *sql.CreateTable, old str, name str) error {
+	at := try t.need_column(old)
+	taken := t.column(name)
+	if taken >= 0 && taken != at {
+		return dberr.new(.schema, "table " + t.name + " already has a column " + name)
+	}
+	def.columns[at].name = name
+	rename_in(def.primary_key, old, name)
+	for _, u := range def.uniques {
+		rename_in(u.columns, old, name)
+	}
+	change := (c *sql.Column) => {
+		if strings.equal_fold(c.name, old) {
+			c.name = name
+		}
+	}
+	for _, c := range def.checks {
+		rename_columns(c.test, change)
+	}
+	for _, fk := range def.foreign_keys {
+		rename_in(fk.columns, old, name)
+		if strings.equal_fold(fk.parent, t.name) {
+			rename_in(fk.parent_columns, old, name)
+		}
+	}
+	try x.save_table(t, def, t.root)
+	for _, i := range t.indexes {
+		index := try copy_index_def(i)
+		rename_in(index.columns, old, name)
+		if index.where != nil {
+			rename_columns(*index.where, change)
+		}
+		try x.save_index(i, index)
+	}
+	for _, child := range x.schema.tables {
+		if child == t {
+			continue
+		}
+		refers := false
+		child_def := try copy_table_def(child)
+		for _, fk := range child_def.foreign_keys {
+			if strings.equal_fold(fk.parent, t.name) {
+				rename_in(fk.parent_columns, old, name)
+				refers = true
+			}
+		}
+		if refers {
+			try x.save_table(child, child_def, child.root)
+		}
+	}
+	return x.changed_schema()
+}
+
+fn (x *Txn) drop_column(t *Table, def *sql.CreateTable, name str) error {
+	at := try t.need_column(name)
+	in_use := (what str) => dberr.new(.schema, "column " + name + " is used by " + what + ", so it cannot be dropped")
+	if has_column(t.primary_key, at) {
+		return in_use("the PRIMARY KEY")
+	}
+	for _, i := range t.indexes {
+		if has_column(i.columns, at) || i.def.where != nil && uses_column(*i.def.where, name) {
+			return in_use("index " + i.name)
+		}
+	}
+	for _, fk := range t.foreign_keys {
+		if has_column(fk.columns, at) {
+			return in_use("foreign key " + fk.name)
+		}
+	}
+	kept := []sql.CheckDef{}
+	for _, c := range def.checks {
+		if !uses_column(c.test, name) {
+			kept = append(kept, c)
+			continue
+		}
+		is_alone := true
+		for _, other := range t.columns {
+			if !strings.equal_fold(other.name, name) && uses_column(c.test, other.name) {
+				is_alone = false
+			}
+		}
+		if !is_alone {
+			return in_use("constraint " + c.name)
+		}
+	}
+	def.checks = kept
+	def.columns = slices.delete(def.columns, at, at + 1)
+	root := try x.rewrite(t, row => {
+		return append(append([]types.Value{}, ...row[:at]), ...row[at + 1:]), nil
+	})
+	try x.save_table(t, def, root)
+	return x.changed_schema()
+}
+
+// Writes all rows to a new tree, changed by f, and returns its root.
+fn (x *Txn) rewrite(t *Table, f fn([]types.Value) ([]types.Value, error)) (u32, error) {
+	root := try storage.create_tree(x.tx)
+	c := storage.new_cursor(x.tx, t.root)
+	try c.first()
+	for c.is_valid {
+		row := try f(try t.read(try c.value()))
+		try storage.put(x.tx, root, c.key(), types.encode_row(row))
+		try c.next()
+	}
+	try storage.drop_tree(x.tx, t.root)
+	return root, nil
+}
+
+fn (x *Txn) add_column(t *Table, def *sql.CreateTable, addition *sql.CreateTable) error {
+	column := addition.columns[0]
+	if t.column(column.name) >= 0 {
+		return dberr.new(.schema, "table " + t.name + " already has a column " + column.name)
+	}
+	if len(addition.primary_key) > 0 {
+		return dberr.new(.unsupported, "ADD COLUMN cannot add a PRIMARY KEY")
+	}
+	if column.identity != .none {
+		return dberr.new(.unsupported, "ADD COLUMN cannot add an identity column")
+	}
+	def.columns = append(def.columns, column)
+	def.checks = append(def.checks, ...addition.checks)
+	def.foreign_keys = append(def.foreign_keys, ...addition.foreign_keys)
+	for _, u := range addition.uniques {
+		// Constraints that have names already keep them, so only new ones are looked up.
+		def.uniques = append(def.uniques, u)
+	}
+	try x.name_new_constraints(def, len(t.def.uniques))
+
+	fresh := try make_table(def)
+	fresh.id = t.id
+	fresh.root = t.root
+	at := len(t.columns)
+	run := x.new_run(nil)
+	info := fresh.columns[at]
+	if info.default_to != nil && !is_constant(info.default_to) {
+		v := try convert_for(try eval(info.default_to, &Frame{run: run}), fresh, at)
+		fresh.root = try x.rewrite(t, row => {
+			return append(append([]types.Value{}, ...row), v), nil
+		})
+	}
+	// Existing rows must meet the constraints of the new column.
+	if info.not_null || len(addition.checks) > 0 || len(addition.foreign_keys) > 0 {
+		c := storage.new_cursor(x.tx, fresh.root)
+		try c.first()
+		for c.is_valid {
+			try run.check_row(fresh, try fresh.read(try c.value()))
+			try c.next()
+		}
+	}
+	try x.save_table(t, def, fresh.root)
+	for _, u := range def.uniques[len(t.def.uniques):] {
+		try x.add_index(unique_index(t.name, u), fresh, true)
+	}
+	try x.changed_schema()
+	now := x.schema.find(t.name)
+	try check_foreign_keys(now)
+	if len(addition.foreign_keys) > 0 {
+		c := storage.new_cursor(x.tx, now.root)
+		try c.first()
+		check := x.new_run(nil)
+		if c.is_valid {
+			check.note_child(now, try now.read(try c.value()), nil)
+		}
+		return check.settle(x)
+	}
+	return nil
+}
+
+// Like name_constraints, for a table whose first uniques already have indexes.
+fn (x *Txn) name_new_constraints(def *sql.CreateTable, old_uniques i64) error {
+	old := def.uniques[:old_uniques]
+	def.uniques = append([]sql.UniqueDef{}, ...def.uniques[old_uniques:])
+	try x.name_constraints(def)
+	def.uniques = append(append([]sql.UniqueDef{}, ...old), ...def.uniques)
+	return nil
+}
+
+// Rewrites the database without free space. Trees are copied in order, so
+// their pages are full and next to each other.
+fn (x *Txn) vacuum() error {
+	tmp := try storage.open("vacuum", storage.Options{
+		page_size: x.tx.page_size(),
+		cache_bytes: 1 << 20,
+		sync: .off,
+		checkpoint_pages: 1000000000,
+		max_wal_bytes: 1 << 60,
+		max_reader_age_ns: 1 << 60,
+		write_timeout_ns: 1000000000,
+		vfs: storage.new_mem_vfs(),
+	})
+	to := try tmp.begin_write()
+	err := x.copy_into(to)
+	if err == nil {
+		err = x.tx.replace_with(to)
+	}
+	to.rollback()
+	if err != nil {
+		return err
+	}
+	return x.changed_schema()
+}
+
+fn (x *Txn) copy_into(to *storage.Tx) error {
+	copy_tree := (root u32) (u32, error) => {
+		fresh := try storage.create_tree(to)
+		c := storage.new_cursor(x.tx, root)
+		try c.first()
+		for c.is_valid {
+			try storage.put(to, fresh, c.key(), try c.value())
+			try c.next()
+		}
+		return fresh, nil
+	}
+	for _, o := range try read_objects(x.tx) {
+		o.root = try copy_tree(o.root)
+		try save_object(to, o)
+		b, found := try storage.get(x.tx, storage.catalog_root, object_key(entry_sequence, o.id))
+		if found {
+			try storage.put(to, storage.catalog_root, object_key(entry_sequence, o.id), b)
+		}
+	}
+	return nil
+}
+
+// Checks everything that can be checked and returns a list of problems.
+fn (x *Txn) integrity_check() ([]str, error) {
+	report := storage.check_start(x.tx)
+	report.check_tree(storage.catalog_root, "the catalog")
+	for _, t := range x.schema.tables {
+		report.check_tree(t.root, "table " + t.name)
+		for _, i := range t.indexes {
+			report.check_tree(i.root, "index " + i.name)
+		}
+	}
+	report.finish()
+	if len(report.problems) > 0 {
+		// Damaged pages would only give follow-up errors below.
+		return report.problems, nil
+	}
+	for _, t := range x.schema.tables {
+		x.check_table(t, report) catch err { report.add("table " + t.name + ": " + err.error()) }
+	}
+	return report.problems, nil
+}
+
+fn (x *Txn) check_table(t *Table, report *storage.Report) error {
+	run := x.new_run(nil)
+	entries := make([]i64, len(t.indexes))
+	c := storage.new_cursor(x.tx, t.root)
+	try c.first()
+	for c.is_valid {
+		row := try t.read(try c.value())
+		key := t.row_key(row)
+		if storage.compare_keys(key, c.key()) != 0 {
+			report.add("a row of table " + t.name + " is stored under the wrong key")
+		}
+		for i, v := range row {
+			kind := t.columns[i].kind
+			if !v.is_null() && kind != .any && v.type_of() != kind {
+				report.add("column " + t.name + "." + t.columns[i].name + " holds " + v.type_of().sql())
+			}
+		}
+		run.check_row(t, row) catch err { report.add(err.error()) }
+		for i, index := range t.indexes {
+			if !(try index.covers_row(run, row)) {
+				continue
+			}
+			entries[i]++
+			_, found := try storage.get(x.tx, index.root, entry_key(index, row, key))
+			if !found {
+				report.add("index " + index.name + " lacks an entry for a row of " + t.name)
+			}
+		}
+		for _, fk := range t.foreign_keys {
+			if !has_null(row, fk.columns) {
+				run.verify_key(KeyCheck{fk: fk, values: pick(row, fk.columns)}) catch err { report.add(err.error()) }
+			}
+		}
+		try c.next()
+	}
+	for i, index := range t.indexes {
+		n := try storage.count(x.tx, index.root)
+		if n != entries[i] {
+			report.add("index " + index.name + " has " + strconv.itoa(n) + " entries for " + plural(entries[i], "row"))
+		}
+		if index.is_unique {
+			try x.check_unique(index, report)
+		}
+	}
+	return nil
+}
+
+fn (x *Txn) check_unique(index *Index, report *storage.Report) error {
+	var before []u8
+	c := storage.new_cursor(x.tx, index.root)
+	try c.first()
+	for c.is_valid {
+		key := c.key()
+		size := 0
+		is_null := false
+		for range len(index.columns) {
+			v, n := try types.decode_key(key[size:])
+			is_null = is_null || v.is_null()
+			size += n
+		}
+		if !is_null || index.nulls_not_distinct {
+			if before != nil && storage.compare_keys(before, key[:size]) == 0 {
+				report.add("unique index " + index.name + " has a value twice")
+			}
+			before = key[:size]
+		}
+		try c.next()
+	}
+	return nil
+}

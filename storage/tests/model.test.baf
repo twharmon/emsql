@@ -1,0 +1,489 @@
+import (
+	"emsql/dberr"
+	"emsql/storage"
+	"emsql/storage/simfs"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Compares a tree with the model in both directions and checks the file's structure.
+fn verify(tx *storage.Tx, root u32, model map[str]str) error {
+	keys := []str{}
+	for k, _ := range model {
+		keys = append(keys, k)
+	}
+	slices.sort(keys)
+	c := storage.new_cursor(tx, root)
+	try c.first()
+	for _, k := range keys {
+		if !c.is_valid {
+			return errors.new("the tree ends early")
+		}
+		if str(c.key()) != k {
+			return errors.new("wrong key")
+		}
+		if str(try c.value()) != (model[k] or "") {
+			return errors.new("wrong value")
+		}
+		try c.next()
+	}
+	if c.is_valid {
+		return errors.new("the tree has extra keys")
+	}
+	try c.last()
+	for i := len(keys) - 1; i >= 0; i-- {
+		if !c.is_valid || str(c.key()) != keys[i] {
+			return errors.new("wrong key backward")
+		}
+		try c.prev()
+	}
+	if c.is_valid {
+		return errors.new("the tree has extra keys backward")
+	}
+	return check(tx, []u32{root})
+}
+
+fn check(tx *storage.Tx, roots []u32) error {
+	r := storage.check_start(tx)
+	r.check_tree(storage.catalog_root, "catalog")
+	for _, root := range roots {
+		r.check_tree(root, "tree")
+	}
+	r.finish()
+	if len(r.problems) > 0 {
+		return errors.new(r.problems[0])
+	}
+	return nil
+}
+
+fn clone_model(m map[str]str) map[str]str {
+	out := make(map[str]str)
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+fn change(tx *storage.Tx, root u32, model map[str]str, r *Rng, keys i64) error {
+	key := make_key(r.next(keys))
+	if r.next(5) < 2 {
+		found := try storage.remove(tx, root, key)
+		_, had := model[str(key)]
+		if found != had {
+			return errors.new("remove gave a wrong result")
+		}
+		delete(model, str(key))
+		return nil
+	}
+	value := make_value(r)
+	try storage.put(tx, root, key, value)
+	model[str(key)] = str(value)
+	return nil
+}
+
+fn random_ops(seed u64) error {
+	vfs := storage.new_mem_vfs()
+	opts := options(vfs)
+	opts.checkpoint_pages = 200
+	opts.cache_bytes = 1 << 18
+	db := try storage.open("m", opts)
+	r := &Rng{state: seed * 77 + 1}
+	tx := try db.begin_write()
+	root := try storage.create_tree(tx)
+	try tx.commit()
+	model := make(map[str]str)
+	for round := range 60 {
+		w := try db.begin_write()
+		before := clone_model(model)
+		for range r.next(80) {
+			w.begin_statement()
+			kept := clone_model(model)
+			for range 1 + r.next(6) {
+				// Late rounds use fewer keys, so the tree shrinks again.
+				try change(w, root, model, r, 600)
+			}
+			if r.next(6) == 0 {
+				w.undo_statement()
+				model = kept
+			}
+		}
+		if round % 20 == 19 {
+			try storage.clear(w, root)
+			model = make(map[str]str)
+		}
+		if round % 6 == 0 {
+			try verify(w, root, model)
+		}
+		if r.next(5) == 0 {
+			w.rollback()
+			model = before
+		} else {
+			try w.commit()
+		}
+		if round % 6 == 3 {
+			rd := try db.begin_read()
+			try verify(rd, root, model)
+			rd.rollback()
+		}
+		if round % 15 == 14 {
+			try db.close()
+			db = try storage.open("m", opts)
+		}
+	}
+	return db.close()
+}
+
+fn test_random_operations_match_a_model(t *testing.T) void {
+	task.scope(s => {
+		for seed := range 6 {
+			s.spawn(() => errors.wrap(random_ops(u64(seed) + 1), "seed " + strconv.itoa(seed)))
+		}
+		return nil
+	}) catch err { t.error(err.error()) }
+}
+
+// Runs commits until the power fails at operation fail_at. Whatever is on the
+// disk then must be the state after the last successful commit, or after the
+// one that was under way.
+fn crash_once(seed u64, fail_at i64) (bool, error) {
+	fs := simfs.create(seed)
+	opts := options(fs)
+	opts.checkpoint_pages = 12
+	r := &Rng{state: seed * 31 + 5}
+	db := try storage.open("c", opts)
+	tx := try db.begin_write()
+	root := try storage.create_tree(tx)
+	try tx.commit()
+	fs.fail_at = fs.ops + fail_at
+	model := make(map[str]str)
+	next := make(map[str]str)
+	failed := false
+	for round := 0; round < 40 && !failed; round++ {
+		next = clone_model(model)
+		if round % 13 == 12 {
+			db.close() catch {
+				failed = true
+				break
+			}
+			db = storage.open("c", opts) catch {
+				failed = true
+				break
+			}
+		}
+		w := db.begin_write() catch {
+			failed = true
+			break
+		}
+		for range 1 + r.next(8) {
+			change(w, root, next, r, 60) catch {
+				failed = true
+				break
+			}
+		}
+		if failed {
+			w.rollback()
+			next = model
+			break
+		}
+		w.commit() catch {
+			failed = true
+			break
+		}
+		model = next
+	}
+	// Recovery itself may lose power too.
+	after := fs.crash()
+	for range r.next(3) {
+		after.fail_at = 1 + r.next(12)
+		opts.vfs = after
+		again := storage.open("c", opts) catch {
+			after = after.crash()
+			continue
+		}
+		_ = again.close()
+		after = after.crash()
+	}
+	after.fail_at = 0
+	opts.vfs = after
+	db = try storage.open("c", opts)
+	rd := try db.begin_read()
+	first := verify(rd, root, model)
+	if first != nil {
+		second := verify(rd, root, next)
+		if second != nil {
+			return false, errors.new("neither the state before (" + first.error() + ") nor after (" + second.error() + ") the commit")
+		}
+	}
+	rd.rollback()
+	// The database must be usable.
+	w := try db.begin_write()
+	try storage.put(w, root, []u8("after"), []u8("crash"))
+	try w.commit()
+	try db.close()
+	return failed, nil
+}
+
+fn test_every_crash_point_recovers(t *testing.T) void {
+	task.scope(s => {
+		for part := range 12 {
+			s.spawn(() => {
+				for i := range 50 {
+					fail_at := 1 + part + i * 12 % 420
+					for seed := range 2 {
+						_ = crash_once(u64(1000 + part * 1000 + i * 10 + seed), fail_at) catch err {
+							return errors.new(fmt.sprintf("part %d run %d seed %d: %s", part, i, seed, err.error()))
+						}
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err { t.error(err.error()) }
+}
+
+fn put_all(db *storage.Pager, root u32, tag str, n i64) error {
+	tx := try db.begin_write()
+	for i := range n {
+		storage.put(tx, root, []u8("key" + strconv.itoa(i)), []u8(tag)) catch err {
+			tx.rollback()
+			return err
+		}
+	}
+	return tx.commit()
+}
+
+fn new_tree(db *storage.Pager) (u32, error) {
+	tx := try db.begin_write()
+	root := try storage.create_tree(tx)
+	try tx.commit()
+	return root, nil
+}
+
+fn expect_all(tx *storage.Tx, root u32, tag str, n i64) error {
+	for i := range n {
+		v, found := try storage.get(tx, root, []u8("key" + strconv.itoa(i)))
+		if !found || str(v) != tag {
+			return errors.new("expected " + tag + ", got " + str(v))
+		}
+	}
+	return nil
+}
+
+fn snapshots() error {
+	opts := options(storage.new_mem_vfs())
+	opts.checkpoint_pages = 5
+	opts.cache_bytes = 1
+	db := try storage.open("s", opts)
+	root := try new_tree(db)
+	open := []*storage.Tx{}
+	for i := range 30 {
+		try put_all(db, root, "v" + strconv.itoa(i), 300)
+		open = append(open, try db.begin_read())
+		if i % 3 == 2 {
+			// Every open snapshot still reads its own version.
+			for j, tx := range open {
+				if tx.is_open() {
+					try expect_all(tx, root, "v" + strconv.itoa(j), 300)
+				}
+			}
+			open[i - 2].rollback()
+			open[i / 2].rollback()
+		}
+	}
+	for _, tx := range open {
+		tx.rollback()
+	}
+	if !(try db.checkpoint()) {
+		return errors.new("the checkpoint is incomplete without readers")
+	}
+	try put_all(db, root, "end", 300)
+	if db.stats().wal_pages > 20 {
+		return errors.new("the log did not start over")
+	}
+	return db.close()
+}
+
+fn test_readers_keep_their_snapshot(t *testing.T) void {
+	snapshots() catch err { t.error(err.error()) }
+}
+
+fn old_reader() error {
+	opts := options(storage.new_mem_vfs())
+	opts.checkpoint_pages = 10
+	opts.max_wal_bytes = 400000
+	opts.max_reader_age_ns = 1000000
+	db := try storage.open("o", opts)
+	root := try new_tree(db)
+	try put_all(db, root, "old", 300)
+	rd := try db.begin_read()
+	try expect_all(rd, root, "old", 300)
+	time.sleep(time.milliseconds(5))
+	for i := range 60 {
+		try put_all(db, root, "new" + strconv.itoa(i), 300)
+	}
+	err := expect_all(rd, root, "old", 300)
+	if !errors.is(err, dberr.err_timeout()) {
+		return errors.new("expected a timeout")
+	}
+	rd.rollback()
+	if db.stats().wal_pages > 200 {
+		return errors.new("the log kept growing: " + strconv.itoa(db.stats().wal_pages))
+	}
+	return db.close()
+}
+
+fn test_old_readers_do_not_stop_checkpoints(t *testing.T) void {
+	old_reader() catch err { t.error(err.error()) }
+}
+
+fn concurrent() error {
+	opts := options(storage.new_mem_vfs())
+	opts.checkpoint_pages = 20
+	opts.cache_bytes = 1 << 18
+	db := try storage.open("p", opts)
+	root := try new_tree(db)
+	try put_all(db, root, "0", 200)
+	try task.scope(s => {
+		for w := range 4 {
+			s.spawn(() => {
+				for i := range 40 {
+					try put_all(db, root, strconv.itoa(w * 1000 + i), 200)
+				}
+				return nil
+			})
+		}
+		for range 6 {
+			s.spawn(() => {
+				for range 60 {
+					tx := try db.begin_read()
+					tag, _ := try storage.get(tx, root, []u8("key0"))
+					try expect_all(tx, root, str(tag), 200)
+					tx.rollback()
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	rd := try db.begin_read()
+	try check(rd, []u32{root})
+	rd.rollback()
+	return db.close()
+}
+
+fn test_concurrent_readers_and_writers(t *testing.T) void {
+	concurrent() catch err { t.error(err.error()) }
+}
+
+fn fifo() error {
+	db := try storage.open("f", options(storage.new_mem_vfs()))
+	first := try db.begin_write()
+	order := []i64{}
+	var mu sync.Mutex
+	try task.scope(s => {
+		for i := range 8 {
+			s.spawn(() => {
+				tx := try db.begin_write()
+				mu.lock()
+				order = append(order, i)
+				mu.unlock()
+				tx.rollback()
+				return nil
+			})
+			time.sleep(time.milliseconds(4))
+		}
+		first.rollback()
+		return nil
+	})
+	if !slices.is_sorted(order) || len(order) != 8 {
+		return errors.new("writers did not go in order")
+	}
+	// A wait that is canceled leaves the queue intact.
+	held := try db.begin_write()
+	err := task.with_timeout(time.milliseconds(10), s => {
+		tx := try db.begin_write()
+		tx.rollback()
+		return nil
+	})
+	if err == nil {
+		return errors.new("expected the wait to end")
+	}
+	held.rollback()
+	last := try db.begin_write()
+	last.rollback()
+	return db.close()
+}
+
+fn test_writers_queue_in_order(t *testing.T) void {
+	fifo() catch err { t.error(err.error()) }
+}
+
+fn faults() error {
+	fs := simfs.create(3)
+	db := try storage.open("x", options(fs))
+	root := try new_tree(db)
+	try put_all(db, root, "a", 500)
+	fs.fail_next_write = true
+	if put_all(db, root, "b", 500) == nil {
+		return errors.new("expected the write to fail")
+	}
+	rd := try db.begin_read()
+	try expect_all(rd, root, "a", 500)
+	rd.rollback()
+	// A full disk is not fatal.
+	try put_all(db, root, "c", 500)
+	fs.fail_next_sync = true
+	if put_all(db, root, "d", 500) == nil {
+		return errors.new("expected the sync to fail")
+	}
+	// After a failed sync nothing more is written.
+	if put_all(db, root, "e", 500) == nil {
+		return errors.new("expected the database to refuse writes")
+	}
+	try db.close()
+	db = try storage.open("x", options(fs.crash()))
+	rd = try db.begin_read()
+	try expect_all(rd, root, "c", 500)
+	rd.rollback()
+	return db.close()
+}
+
+fn test_failed_writes_and_syncs(t *testing.T) void {
+	faults() catch err { t.error(err.error()) }
+}
+
+fn bit_rot() error {
+	fs := simfs.create(4)
+	db := try storage.open("r", options(fs))
+	root := try new_tree(db)
+	try put_all(db, root, "a", 2000)
+	try db.close()
+	for at := i64(0); at < fs.file_size("r"); at += 1511 {
+		fs.flip_bit("r", at)
+		opened := storage.open("r", options(fs)) catch err {
+			if !errors.is(err, dberr.err_corrupt()) {
+				return err
+			}
+			fs.flip_bit("r", at)
+			continue
+		}
+		rd := try opened.begin_read()
+		if check(rd, []u32{root}) == nil {
+			return errors.new("missed a flipped bit at " + strconv.itoa(at))
+		}
+		rd.rollback()
+		fs.flip_bit("r", at)
+	}
+	return nil
+}
+
+fn test_every_flipped_bit_is_found(t *testing.T) void {
+	bit_rot() catch err { t.error(err.error()) }
+}

@@ -1,0 +1,147 @@
+import (
+	"emsql/dberr"
+	"hash/crc32"
+	"strconv"
+	"strings"
+	"unsafe"
+)
+
+// Every page starts with this header, little-endian like all of the format:
+//
+//	 0  u32  CRC32C of the rest of the page
+//	 4  u32  page number, which catches writes that went to the wrong place
+//	 8  u8   page type
+//	10  u16  number of cells
+//	12  u16  start of the cell area
+//	14  u16  bytes lost to removed cells inside the cell area
+//	16  u32  rightmost child, or the next page of a chain
+//	20  u32  reserved
+const page_header i64 = 24
+pub const min_page_size i64 = 4096
+pub const max_page_size i64 = 16384
+pub const default_page_size i64 = 4096
+
+const type_meta u8 = 1
+const type_leaf u8 = 2
+const type_interior u8 = 3
+const type_overflow u8 = 4
+const type_free u8 = 5
+
+const magic str = "emsqldb1"
+const format_version u32 = 1
+
+const at_magic i64 = 24
+const at_version i64 = 32
+const at_page_size i64 = 36
+const at_db_id i64 = 40
+const at_page_count i64 = 48
+const at_free_head i64 = 52
+const at_free_count i64 = 56
+const at_schema_version i64 = 60
+const at_change_counter i64 = 64
+const at_next_id i64 = 72
+
+fn get_u16(b []u8, at i64) i64 {
+	_ = b[at + 1]
+	return i64(unsafe.slice_ptr(b).add(at).cast<u16>().load_unaligned())
+}
+
+fn put_u16(b []u8, at i64, v i64) void {
+	_ = b[at + 1]
+	unsafe.slice_ptr(b).add(at).cast<u16>().store_unaligned(u16(v))
+}
+
+fn get_u32(b []u8, at i64) u32 {
+	_ = b[at + 3]
+	return unsafe.slice_ptr(b).add(at).cast<u32>().load_unaligned()
+}
+
+fn put_u32(b []u8, at i64, v u32) void {
+	_ = b[at + 3]
+	unsafe.slice_ptr(b).add(at).cast<u32>().store_unaligned(v)
+}
+
+fn get_u64(b []u8, at i64) u64 {
+	_ = b[at + 7]
+	return unsafe.slice_ptr(b).add(at).cast<u64>().load_unaligned()
+}
+
+fn put_u64(b []u8, at i64, v u64) void {
+	_ = b[at + 7]
+	unsafe.slice_ptr(b).add(at).cast<u64>().store_unaligned(v)
+}
+
+// Orders keys by unsigned bytes.
+pub fn compare_keys(a []u8, b []u8) i64 {
+	return strings.compare(unsafe.str_from_bytes(a), unsafe.str_from_bytes(b))
+}
+
+fn page_name(no u32) str {
+	return "page " + strconv.itoa(i64(no))
+}
+
+fn corrupt(message str) error {
+	return dberr.new(.corrupt, message)
+}
+
+fn is_valid_page_size(n i64) bool {
+	return n >= min_page_size && n <= max_page_size && n & (n - 1) == 0
+}
+
+// Fills in the page number and checksum before a page leaves memory.
+fn seal_page(table *crc32.Table, page []u8, no u32) void {
+	put_u32(page, 4, no)
+	put_u32(page, 0, crc32.checksum(page[4:], table))
+}
+
+fn check_page(table *crc32.Table, page []u8, no u32) error {
+	if get_u32(page, 0) != crc32.checksum(page[4:], table) {
+		return corrupt(page_name(no) + " has a wrong checksum")
+	}
+	if get_u32(page, 4) != no {
+		return corrupt(page_name(no) + " holds " + page_name(get_u32(page, 4)))
+	}
+	return nil
+}
+
+// Meta is the content of page 1.
+pub type Meta struct {
+	pub page_count     u32
+	pub free_head      u32
+	pub free_count     u32
+	// Changes with every change of the schema.
+	pub schema_version u32
+	// Goes up by one with every commit.
+	pub change_counter u64
+	// The next number for a table or index.
+	pub next_id        u32
+}
+
+fn write_meta(page []u8, m Meta, page_size i64, db_id u64) void {
+	page[8] = type_meta
+	copy(page[at_magic:], magic)
+	put_u32(page, at_version, format_version)
+	put_u32(page, at_page_size, u32(page_size))
+	put_u64(page, at_db_id, db_id)
+	put_u32(page, at_page_count, m.page_count)
+	put_u32(page, at_free_head, m.free_head)
+	put_u32(page, at_free_count, m.free_count)
+	put_u32(page, at_schema_version, m.schema_version)
+	put_u64(page, at_change_counter, m.change_counter)
+	put_u32(page, at_next_id, m.next_id)
+}
+
+fn read_meta(page []u8) Meta {
+	return Meta{
+		page_count: get_u32(page, at_page_count),
+		free_head: get_u32(page, at_free_head),
+		free_count: get_u32(page, at_free_count),
+		schema_version: get_u32(page, at_schema_version),
+		change_counter: get_u64(page, at_change_counter),
+		next_id: get_u32(page, at_next_id),
+	}
+}
+
+fn has_magic(page []u8) bool {
+	return str(page[at_magic:at_magic + len(magic)]) == magic
+}

@@ -1,0 +1,951 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/types"
+	"strconv"
+	"strings"
+)
+
+type NamedColumn struct {
+	name      str
+	kind      types.Type
+	// The second column of a USING pair, which only table.column finds.
+	is_hidden bool
+}
+
+// A table or subquery in FROM. Its columns have consecutive registers from base.
+type Source struct {
+	name     str
+	table    *Table // or
+	plan     *SelectPlan
+	columns  []NamedColumn
+	base     i64
+	needed   []bool
+	join     sql.Join
+	on       []*Node
+}
+
+type GroupKey struct {
+	node *Node
+	slot i64
+	text str
+}
+
+type Aggregate enum { count_rows, count, sum, avg, min, max, group_concat }
+
+type AggregateCall struct {
+	func        Aggregate
+	arg         *Node
+	separator   *Node
+	is_distinct bool
+	slot        i64
+}
+
+type Grouping struct {
+	keys  []*GroupKey
+	calls []*AggregateCall
+}
+
+// Scope resolves the names inside one SELECT or change. There is a frame for
+// each scope when the statement runs.
+type Scope struct {
+	sources       []*Source
+	outer         *Scope
+	slots         i64
+	// Set once expressions run after grouping.
+	grouping      *Grouping
+	in_aggregate  bool
+	is_correlated bool
+	// The sources that were referred to since this was last cleared.
+	mask          u64
+}
+
+type CteScope struct {
+	cte   *sql.Cte
+	outer *CteScope
+}
+
+type Binder struct {
+	schema     *Schema
+	caches     i64
+	ctes       *CteScope
+	// For expressions in definitions: what they are, to refuse subqueries and parameters.
+	definition str
+}
+
+const max_sources i64 = 60
+
+fn (s *Scope) add_source(src *Source) error {
+	if len(s.sources) >= max_sources {
+		return dberr.new(.too_big, "a query can join at most " + strconv.itoa(max_sources) + " tables")
+	}
+	for _, other := range s.sources {
+		if src.name != "" && strings.equal_fold(other.name, src.name) {
+			return dberr.new(.schema, "the name " + src.name + " is used twice; give one of them an alias")
+		}
+	}
+	src.base = s.slots
+	src.needed = make([]bool, len(src.columns))
+	s.slots += len(src.columns)
+	s.sources = append(s.sources, src)
+	return nil
+}
+
+fn table_source(t *Table, alias str) *Source {
+	src := &Source{name: t.name, table: t}
+	if alias != "" {
+		src.name = alias
+	}
+	for _, c := range t.columns {
+		src.columns = append(src.columns, NamedColumn{name: c.name, kind: c.kind})
+	}
+	return src
+}
+
+// Binds an expression of a definition, which can refer to the columns of t.
+fn bind_for_table(t *Table, e sql.Expr, what str) (*Node, error) {
+	b := &Binder{definition: what}
+	s := &Scope{}
+	if t != nil {
+		try s.add_source(table_source(t, ""))
+	}
+	return b.expr(s, e)
+}
+
+fn (s *Scope) lookup(c *sql.Column) (*Source, i64, i64, error) {
+	if c.source > 0 {
+		return s.sources[c.source - 1], c.source - 1, c.index, nil
+	}
+	table := c.table
+	name := c.name
+	var found *Source
+	at := 0
+	column := 0
+	for i, src := range s.sources {
+		if table != "" && !strings.equal_fold(src.name, table) {
+			continue
+		}
+		for j, col := range src.columns {
+			if !strings.equal_fold(col.name, name) || table == "" && col.is_hidden {
+				continue
+			}
+			if found != nil {
+				return nil, 0, 0, dberr.new(.schema, "column " + name + " is ambiguous; write it as table." + name)
+			}
+			found = src
+			at = i
+			column = j
+			break
+		}
+	}
+	return found, at, column, nil
+}
+
+fn (s *Scope) column(c *sql.Column) (*Node, error) {
+	depth := 0
+	for at := s; at != nil; at = at.outer {
+		src, i, column := try at.lookup(c)
+		if src != nil {
+			src.needed[column] = true
+			at.mask = at.mask | u64(1) << u64(i)
+			n := slot_node(src.base + column, src.columns[column].kind)
+			if at.grouping != nil && !at.in_aggregate {
+				n = try at.grouped_column(n, src, c.name)
+			}
+			if depth == 0 {
+				return n, nil
+			}
+			for inner := s; inner != at; inner = inner.outer {
+				inner.is_correlated = true
+			}
+			switch n.op {
+			case .slot(slot): return &Node{kind: n.kind, op: .outer(&OuterSlot{depth: depth, slot: slot})}, nil
+			default: return n, nil
+			}
+		}
+		depth++
+	}
+	if c.table != "" {
+		return nil, dberr.new(.schema, "there is no column " + c.table + "." + c.name)
+	}
+	return nil, dberr.new(.schema, "there is no column " + c.name + "; text needs single quotes")
+}
+
+fn is_slot(n *Node, slot i64) bool {
+	switch n.op {
+	case .slot(s): return s == slot
+	default: return false
+	}
+}
+
+fn slot_of(n *Node) i64 {
+	switch n.op {
+	case .slot(s): return s
+	default: return -1
+	}
+}
+
+// After grouping, a column must be a group key or depend on one.
+fn (s *Scope) grouped_column(n *Node, src *Source, name str) (*Node, error) {
+	slot := slot_of(n)
+	for _, k := range s.grouping.keys {
+		if is_slot(k.node, slot) {
+			return slot_node(k.slot, n.kind), nil
+		}
+	}
+	if src.table != nil && !src.table.is_system {
+		has_key := true
+		for _, pk := range src.table.primary_key {
+			is_grouped := false
+			for _, k := range s.grouping.keys {
+				is_grouped = is_grouped || is_slot(k.node, src.base + pk)
+			}
+			has_key = has_key && is_grouped
+		}
+		if has_key {
+			// The same in all rows of a group, so it can be one more key.
+			k := s.add_key(n, "")
+			return slot_node(k.slot, n.kind), nil
+		}
+	}
+	return nil, dberr.new(.schema, "column " + name + " must be in GROUP BY or inside an aggregate like max(" + name + ")")
+}
+
+fn (s *Scope) add_key(n *Node, text str) *GroupKey {
+	k := &GroupKey{node: n, slot: s.slots, text: text}
+	s.slots++
+	s.grouping.keys = append(s.grouping.keys, k)
+	return k
+}
+
+fn find_aggregate(c *sql.Call) (Aggregate, bool) {
+	switch c.name {
+	case "count":
+		if c.is_star {
+			return .count_rows, true
+		}
+		return .count, true
+	case "sum": return .sum, true
+	case "avg": return .avg, true
+	case "min": return .min, true
+	case "max": return .max, true
+	case "group_concat", "string_agg": return .group_concat, true
+	default: return .count, false
+	}
+}
+
+fn has_aggregate(e sql.Expr) bool {
+	found := false
+	sql.walk(e, x => {
+		switch x {
+		case .call(c):
+			_, ok := find_aggregate(c)
+			found = found || ok
+		default:
+		}
+	})
+	return found
+}
+
+fn (b *Binder) aggregate(s *Scope, c *sql.Call, func Aggregate) (*Node, error) {
+	if b.definition != "" {
+		return nil, dberr.new(.schema, b.definition + " cannot use " + c.name)
+	}
+	if s.grouping == nil || s.in_aggregate {
+		return nil, dberr.new(.schema, c.name + " cannot be used here; aggregates belong in SELECT, HAVING and ORDER BY")
+	}
+	call := &AggregateCall{func: func, is_distinct: c.is_distinct}
+	kind := types.Type.integer
+	if func != .count_rows {
+		want := 1
+		if func == .group_concat && len(c.args) == 2 {
+			want = 2
+		}
+		if len(c.args) != want || c.is_star {
+			return nil, dberr.new(.schema, c.name + " needs one argument")
+		}
+		s.in_aggregate = true
+		call.arg = b.expr(s, c.args[0]) catch err {
+			s.in_aggregate = false
+			return nil, err
+		}
+		if want == 2 {
+			call.separator = b.expr(s, c.args[1]) catch err {
+				s.in_aggregate = false
+				return nil, err
+			}
+			if !is_constant(call.separator) || !fits(call.separator.kind, .text) {
+				return nil, dberr.new(.schema, "the separator of " + c.name + " must be a constant TEXT")
+			}
+		}
+		s.in_aggregate = false
+		arg := call.arg.kind
+		switch func {
+		case .sum, .avg:
+			if !fits(arg, .real) {
+				return nil, mismatch(c.name + " needs numbers, not " + arg.sql())
+			}
+			kind = arg
+			if func == .avg {
+				kind = .real
+			}
+		case .min, .max: kind = arg
+		case .group_concat:
+			if !fits(arg, .text) {
+				return nil, mismatch(c.name + " needs TEXT, not " + arg.sql() + "; use CAST(... AS TEXT)")
+			}
+			kind = .text
+		default:
+		}
+	}
+	call.slot = s.slots
+	s.slots++
+	s.grouping.calls = append(s.grouping.calls, call)
+	return slot_node(call.slot, kind), nil
+}
+
+fn (b *Binder) condition(s *Scope, e sql.Expr) (*Node, error) {
+	n := try b.expr(s, e)
+	if n.kind != .boolean && n.kind != .any && n.kind != .null {
+		return nil, mismatch("a condition must be BOOLEAN, not " + n.kind.sql())
+	}
+	return n, nil
+}
+
+fn (b *Binder) subquery(s *Scope, q *sql.Select) (*SubQuery, error) {
+	if b.definition != "" {
+		return nil, dberr.new(.schema, b.definition + " cannot contain a subquery")
+	}
+	before := s.mask
+	s.mask = 0
+	plan := try b.select(q, s)
+	sub := &SubQuery{plan: plan, cache: b.caches, mask: s.mask}
+	s.mask = s.mask | before
+	b.caches++
+	return sub, nil
+}
+
+fn one_column(plan *SelectPlan) error {
+	if len(plan.columns) != 1 {
+		return dberr.new(.schema, "this subquery must return one column, not " + strconv.itoa(len(plan.columns)))
+	}
+	return nil
+}
+
+fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
+	if s.grouping != nil && !s.in_aggregate {
+		switch e {
+		case .literal, .column, .param:
+		default:
+			text := strings.to_lower(sql.print_expr(e))
+			for _, k := range s.grouping.keys {
+				if k.text != "" && k.text == text && strings.index(text, "(select ...)") < 0 {
+					return slot_node(k.slot, k.node.kind), nil
+				}
+			}
+		}
+	}
+	switch e {
+	case .literal(v): return constant(v), nil
+	case .column(c): return s.column(c)
+	case .param(i):
+		if b.definition != "" {
+			return nil, dberr.new(.schema, b.definition + " cannot contain a parameter")
+		}
+		return &Node{kind: .any, op: .param(i)}, nil
+	case .unary(u):
+		if u.op == .not {
+			return &Node{kind: .boolean, op: .invert(try b.condition(s, u.value))}, nil
+		}
+		n := try b.expr(s, u.value)
+		if !fits(n.kind, .real) && n.kind != .any {
+			return nil, mismatch("cannot negate " + n.kind.sql())
+		}
+		return &Node{kind: n.kind, op: .negate(n)}, nil
+	case .binary(x): return b.binary(s, x)
+	case .is_null(n): return &Node{kind: .boolean, op: .null_test(&NullTest{value: try b.expr(s, n.value), is_negated: n.is_negated})}, nil
+	case .between(x):
+		v := try b.expr(s, x.value)
+		low := try compare_nodes(.ge, v, try b.expr(s, x.low))
+		high := try compare_nodes(.le, v, try b.expr(s, x.high))
+		both := &Node{kind: .boolean, op: .all_of(&Pair{left: low, right: high})}
+		if x.is_negated {
+			return &Node{kind: .boolean, op: .invert(both)}, nil
+		}
+		return both, nil
+	case .in_list(x):
+		l := &InList{value: try b.expr(s, x.value), is_negated: x.is_negated}
+		for _, item := range x.items {
+			n := try b.expr(s, item)
+			if !types.are_comparable(l.value.kind, n.kind) {
+				return nil, not_comparable(l.value.kind, n.kind)
+			}
+			l.items = append(l.items, n)
+		}
+		return &Node{kind: .boolean, op: .in_list(l)}, nil
+	case .in_query(x):
+		v := try b.expr(s, x.value)
+		q := try b.subquery(s, x.query)
+		try one_column(q.plan)
+		if !types.are_comparable(v.kind, q.plan.columns[0].kind) {
+			return nil, not_comparable(v.kind, q.plan.columns[0].kind)
+		}
+		q.value = v
+		q.is_negated = x.is_negated
+		return &Node{kind: .boolean, op: .in_query(q)}, nil
+	case .exists(x): return &Node{kind: .boolean, op: .exists(try b.subquery(s, x))}, nil
+	case .subquery(x):
+		q := try b.subquery(s, x)
+		try one_column(q.plan)
+		return &Node{kind: q.plan.columns[0].kind, op: .scalar(q)}, nil
+	case .like(x):
+		l := &Like{value: try b.expr(s, x.value), pattern: try b.expr(s, x.pattern), is_negated: x.is_negated, any_case: x.any_case}
+		if x.escape != nil {
+			l.escape = try b.expr(s, *x.escape)
+		}
+		for _, n := range []*Node{l.value, l.pattern, l.escape} {
+			if n != nil && !fits(n.kind, .text) {
+				return nil, mismatch("LIKE needs TEXT, not " + n.kind.sql())
+			}
+		}
+		return &Node{kind: .boolean, op: .like(l)}, nil
+	case .case_when(x): return b.case_when(s, x)
+	case .cast(x): return &Node{kind: x.target, op: .cast(try b.expr(s, x.value))}, nil
+	case .call(c):
+		aggregate, is_aggregate := find_aggregate(c)
+		if is_aggregate {
+			return b.aggregate(s, c, aggregate)
+		}
+		f := find_function(c.name) or { return nil, dberr.new(.schema, "there is no function " + c.name) }
+		if c.is_star || c.is_distinct || len(c.args) < f.min_args || f.max_args >= 0 && len(c.args) > f.max_args {
+			return nil, dberr.new(.schema, "wrong number of arguments for " + c.name)
+		}
+		args := make([]*Node, len(c.args))
+		for i, a := range c.args {
+			args[i] = try b.expr(s, a)
+		}
+		kind := try call_type(c.name, f.func, args)
+		return &Node{kind: kind, op: .call(&Call{func: f.func, args: args})}, nil
+	}
+}
+
+fn compare_nodes(op sql.BinaryOp, left *Node, right *Node) (*Node, error) {
+	if !types.are_comparable(left.kind, right.kind) {
+		return nil, not_comparable(left.kind, right.kind)
+	}
+	return &Node{kind: .boolean, op: .compare(&Compute{op: op, left: left, right: right})}, nil
+}
+
+fn (b *Binder) binary(s *Scope, x *sql.Binary) (*Node, error) {
+	switch x.op {
+	case .all_of: return &Node{kind: .boolean, op: .all_of(&Pair{left: try b.condition(s, x.left), right: try b.condition(s, x.right)})}, nil
+	case .any_of: return &Node{kind: .boolean, op: .any_of(&Pair{left: try b.condition(s, x.left), right: try b.condition(s, x.right)})}, nil
+	default:
+	}
+	left := try b.expr(s, x.left)
+	right := try b.expr(s, x.right)
+	switch x.op {
+	case .eq, .ne, .lt, .le, .gt, .ge: return compare_nodes(x.op, left, right)
+	case .is_same, .is_different:
+		if !types.are_comparable(left.kind, right.kind) {
+			return nil, not_comparable(left.kind, right.kind)
+		}
+		return &Node{kind: .boolean, op: .same(&Compute{op: x.op, left: left, right: right})}, nil
+	case .concat:
+		for _, n := range []*Node{left, right} {
+			if !fits(n.kind, .text) {
+				return nil, mismatch("|| needs TEXT, not " + n.kind.sql() + "; use CAST(... AS TEXT)")
+			}
+		}
+		return &Node{kind: .text, op: .concat(&Pair{left: left, right: right})}, nil
+	default:
+	}
+	kind := try arithmetic_type(x.op, left.kind, right.kind)
+	return &Node{kind: kind, op: .arith(&Compute{op: x.op, left: left, right: right})}, nil
+}
+
+fn arithmetic_type(op sql.BinaryOp, a types.Type, b types.Type) (types.Type, error) {
+	if a == .any || b == .any {
+		return .any, nil
+	}
+	if a == .null {
+		return b, nil
+	}
+	if b == .null {
+		return a, nil
+	}
+	if types.is_numeric(a) && types.is_numeric(b) && !(op == .mod && (a == .real || b == .real)) {
+		if a == .real || b == .real {
+			return .real, nil
+		}
+		return .integer, nil
+	}
+	if a == .timestamp && b == .integer && (op == .add || op == .sub) || a == .integer && b == .timestamp && op == .add {
+		return .timestamp, nil
+	}
+	if a == .timestamp && b == .timestamp && op == .sub {
+		return .integer, nil
+	}
+	return .any, bad_operands(op, a, b)
+}
+
+fn (b *Binder) case_when(s *Scope, x *sql.Case) (*Node, error) {
+	c := &Case{}
+	if x.operand != nil {
+		c.operand = try b.expr(s, *x.operand)
+	}
+	kind := types.Type.null
+	for _, w := range x.whens {
+		var test *Node
+		if c.operand != nil {
+			test = try b.expr(s, w.test)
+			if !types.are_comparable(c.operand.kind, test.kind) {
+				return nil, not_comparable(c.operand.kind, test.kind)
+			}
+		} else {
+			test = try b.condition(s, w.test)
+		}
+		result := try b.expr(s, w.result)
+		kind = try common_type(kind, result.kind, "CASE")
+		c.whens = append(c.whens, When{test: test, result: result})
+	}
+	if x.otherwise != nil {
+		c.otherwise = try b.expr(s, *x.otherwise)
+		kind = try common_type(kind, c.otherwise.kind, "CASE")
+	}
+	return &Node{kind: kind, op: .case_when(c)}, nil
+}
+
+// Appends the conditions that n joins with AND.
+fn split_all_of(n *Node, out []*Node) []*Node {
+	switch n.op {
+	case .all_of(p): return split_all_of(p.right, split_all_of(p.left, out))
+	default: return append(out, n)
+	}
+}
+
+// Writes a node so that equal conditions on the source at base give equal text.
+fn node_text(n *Node, base i64) str {
+	if n == nil {
+		return "-"
+	}
+	two := (word str, left *Node, right *Node) => "(" + node_text(left, base) + " " + word + " " + node_text(right, base) + ")"
+	switch n.op {
+	case .constant(v): return v.sql()
+	case .slot(i): return "#" + strconv.itoa(i - base)
+	case .compare(c): return two(c.op.sql(), c.left, c.right)
+	case .same(c): return two(c.op.sql(), c.left, c.right)
+	case .arith(c): return two(c.op.sql(), c.left, c.right)
+	case .all_of(p): return two("AND", p.left, p.right)
+	case .any_of(p): return two("OR", p.left, p.right)
+	case .concat(p): return two("||", p.left, p.right)
+	case .invert(x): return "NOT " + node_text(x, base)
+	case .negate(x): return "- " + node_text(x, base)
+	case .null_test(t):
+		if t.is_negated {
+			return node_text(t.value, base) + " NOT NULL"
+		}
+		return node_text(t.value, base) + " IS NULL"
+	case .in_list(l):
+		out := node_text(l.value, base) + " IN "
+		if l.is_negated {
+			out = "NOT " + out
+		}
+		for _, item := range l.items {
+			out += node_text(item, base) + ","
+		}
+		return out
+	case .cast(x): return "CAST " + n.kind.sql() + " " + node_text(x, base)
+	case .like(l):
+		out := two("LIKE", l.value, l.pattern) + node_text(l.escape, base)
+		if l.any_case {
+			out = "I" + out
+		}
+		if l.is_negated {
+			out = "NOT " + out
+		}
+		return out
+	default: return "?"
+	}
+}
+
+// ---- Queries ----
+
+pub type OutputColumn struct {
+	pub name str
+	pub kind types.Type
+}
+
+type SortKey struct {
+	column      i64 // of the output, or -1
+	node        *Node
+	descending  bool
+	nulls_first bool
+}
+
+type SelectPlan struct {
+	columns       []OutputColumn
+	cores         []*CorePlan
+	union_all     []bool
+	// The order of a UNION. A single SELECT has its own.
+	order         []SortKey
+	limit         *Node
+	offset        *Node
+	is_correlated bool
+}
+
+type CorePlan struct {
+	slots       i64
+	levels      []*Level
+	// Conditions that do not depend on the row.
+	filters     []*Node
+	grouping    *Grouping // nil without aggregates
+	is_grouped  bool      // has GROUP BY, so no rows give no groups
+	having      *Node
+	items       []*Node
+	is_distinct bool
+	order       []SortKey
+	// Whether the first level already returns rows in this order.
+	is_ordered  bool
+	values      [][]*Node
+	// Answers count(*) from the page headers.
+	count_only  bool
+	// Answers min or max from the first row with a value.
+	first_only  bool
+}
+
+fn item_name(item sql.Item) str {
+	if item.alias != "" {
+		return item.alias
+	}
+	switch item.value {
+	case .column(c): return c.name
+	default: return item.text
+	}
+}
+
+fn (b *Binder) select(q *sql.Select, outer *Scope) (*SelectPlan, error) {
+	saved := b.ctes
+	for i := range len(q.ctes) {
+		b.ctes = &CteScope{cte: &q.ctes[i], outer: b.ctes}
+	}
+	plan := &SelectPlan{union_all: q.union_all}
+	is_single := len(q.cores) == 1
+	for i := range len(q.cores) {
+		var order []sql.OrderTerm
+		if is_single {
+			order = q.order_by
+		}
+		has_limit := is_single && q.limit != nil
+		core, columns, is_correlated := try b.core(&q.cores[i], order, has_limit, outer)
+		plan.is_correlated = plan.is_correlated || is_correlated
+		plan.cores = append(plan.cores, core)
+		if i == 0 {
+			plan.columns = columns
+			continue
+		}
+		if len(columns) != len(plan.columns) {
+			return nil, dberr.new(.schema, "the queries of a UNION need the same number of columns")
+		}
+		for j, c := range columns {
+			plan.columns[j].kind = try common_type(plan.columns[j].kind, c.kind, "UNION")
+		}
+	}
+	if !is_single {
+		for _, term := range q.order_by {
+			key := sort_key(term)
+			key.column = try output_position(term.value, plan.columns)
+			if key.column < 0 {
+				return nil, dberr.new(.schema, "ORDER BY of a UNION needs a column name or number of the result")
+			}
+			plan.order = append(plan.order, key)
+		}
+	}
+	limits := &Scope{outer: outer}
+	if q.limit != nil {
+		plan.limit = try b.limit(limits, *q.limit, "LIMIT")
+	}
+	if q.offset != nil {
+		plan.offset = try b.limit(limits, *q.offset, "OFFSET")
+	}
+	plan.is_correlated = plan.is_correlated || limits.is_correlated
+	b.ctes = saved
+	return plan, nil
+}
+
+fn (b *Binder) limit(s *Scope, e sql.Expr, what str) (*Node, error) {
+	n := try b.expr(s, e)
+	if !fits(n.kind, .integer) {
+		return nil, mismatch(what + " must be INTEGER, not " + n.kind.sql())
+	}
+	return n, nil
+}
+
+fn sort_key(term sql.OrderTerm) SortKey {
+	key := SortKey{column: -1, descending: term.descending, nulls_first: !term.descending}
+	if term.nulls != .standard {
+		key.nulls_first = term.nulls == .first
+	}
+	return key
+}
+
+// Returns which output column a term of ORDER BY or GROUP BY names, or -1.
+fn output_position(e sql.Expr, columns []OutputColumn) (i64, error) {
+	switch e {
+	case .literal(v):
+		switch v {
+		case .integer(n):
+			if n < 1 || n > len(columns) {
+				return -1, dberr.new(.schema, "there is no result column " + strconv.itoa(n))
+			}
+			return n - 1, nil
+		default:
+		}
+	case .column(c):
+		if c.table == "" {
+			for i, o := range columns {
+				if strings.equal_fold(o.name, c.name) {
+					return i, nil
+				}
+			}
+		}
+	default:
+	}
+	return -1, nil
+}
+
+fn (b *Binder) find_cte(name str) *CteScope {
+	for c := b.ctes; c != nil; c = c.outer {
+		if strings.equal_fold(c.cte.name, name) {
+			return c
+		}
+	}
+	return nil
+}
+
+fn (b *Binder) source(s *Scope, f *sql.Source) (*Source, error) {
+	query := f.query
+	alias := f.alias
+	var names []str
+	inner_scope := s.outer
+	saved := b.ctes
+	if query == nil {
+		found := b.find_cte(f.table)
+		if found == nil {
+			t := try b.schema.table(f.table)
+			return table_source(t, alias), nil
+		}
+		query = found.cte.query
+		names = found.cte.columns
+		if alias == "" {
+			alias = found.cte.name
+		}
+		// Its text can be anywhere below its definition, so it sees neither outer
+		// columns nor later definitions.
+		b.ctes = found.outer
+		inner_scope = nil
+	}
+	plan := try b.select(query, inner_scope)
+	b.ctes = saved
+	if plan.is_correlated {
+		s.is_correlated = true
+	}
+	src := &Source{name: alias, plan: plan}
+	if len(names) > 0 && len(names) != len(plan.columns) {
+		return nil, dberr.new(.schema, alias + " has " + strconv.itoa(len(names)) + " column names for " + strconv.itoa(len(plan.columns)) + " columns")
+	}
+	for i, c := range plan.columns {
+		name := c.name
+		if len(names) > 0 {
+			name = names[i]
+		}
+		src.columns = append(src.columns, NamedColumn{name: name, kind: c.kind})
+	}
+	return src, nil
+}
+
+fn (b *Binder) join_condition(s *Scope, f *sql.Source, src *Source) ([]*Node, error) {
+	out := []*Node{}
+	if f.on != nil {
+		out = split_all_of(try b.condition(s, *f.on), out)
+	}
+	for _, name := range f.using {
+		right := -1
+		for i, c := range src.columns {
+			if strings.equal_fold(c.name, name) {
+				right = i
+			}
+		}
+		if right < 0 {
+			return nil, dberr.new(.schema, src.name + " has no column " + name)
+		}
+		src.columns[right].is_hidden = true
+		left := try s.column(&sql.Column{name: name})
+		src.needed[right] = true
+		out = append(out, try compare_nodes(.eq, left, slot_node(src.base + right, src.columns[right].kind)))
+	}
+	return out, nil
+}
+
+fn (b *Binder) core(c *sql.Core, order []sql.OrderTerm, has_limit bool, outer *Scope) (*CorePlan, []OutputColumn, bool, error) {
+	s := &Scope{outer: outer}
+	core := &CorePlan{is_distinct: c.is_distinct}
+	if len(c.values) > 0 {
+		return b.values(c, order, s)
+	}
+
+	where := []*Node{}
+	for i := range len(c.from) {
+		f := &c.from[i]
+		src := try b.source(s, f)
+		src.join = f.join
+		try s.add_source(src)
+		on := try b.join_condition(s, f, src)
+		if f.join == .left {
+			src.on = on
+		} else {
+			where = append(where, ...on)
+		}
+	}
+	if c.where != nil {
+		if has_aggregate(*c.where) {
+			return nil, nil, false, dberr.new(.schema, "WHERE cannot use aggregates; use HAVING")
+		}
+		where = split_all_of(try b.condition(s, *c.where), where)
+	}
+
+	items := try expand_stars(c.items, s)
+	is_grouped := len(c.group_by) > 0 || c.having != nil
+	for _, item := range items {
+		is_grouped = is_grouped || has_aggregate(item.value)
+	}
+	for _, term := range order {
+		is_grouped = is_grouped || has_aggregate(term.value)
+	}
+	if is_grouped {
+		grouping := &Grouping{}
+		names := []OutputColumn{}
+		for _, item := range items {
+			names = append(names, OutputColumn{name: item.alias})
+		}
+		for _, g := range c.group_by {
+			e := g
+			// A column of a table goes before an alias of the same name.
+			is_column := false
+			switch e {
+			case .column(x):
+				src, _, _ := try s.lookup(x)
+				is_column = src != nil
+			default:
+			}
+			if !is_column {
+				i := try output_position(e, names)
+				if i >= 0 {
+					e = items[i].value
+				}
+			}
+			n := try b.expr(s, e)
+			s.grouping = grouping
+			_ = s.add_key(n, strings.to_lower(sql.print_expr(e)))
+			s.grouping = nil
+		}
+		s.grouping = grouping
+		core.grouping = grouping
+		core.is_grouped = len(c.group_by) > 0
+	}
+
+	columns := []OutputColumn{}
+	texts := []str{}
+	for _, item := range items {
+		n := try b.expr(s, item.value)
+		core.items = append(core.items, n)
+		columns = append(columns, OutputColumn{name: item_name(item), kind: n.kind})
+		texts = append(texts, strings.to_lower(sql.print_expr(item.value)))
+	}
+	if len(columns) > 2000 {
+		return nil, nil, false, dberr.new(.too_big, "a query can have at most 2000 columns")
+	}
+	if c.having != nil {
+		core.having = try b.condition(s, *c.having)
+	}
+	for _, term := range order {
+		key := sort_key(term)
+		key.column = try output_position(term.value, columns)
+		if key.column < 0 {
+			text := strings.to_lower(sql.print_expr(term.value))
+			for i, t := range texts {
+				if t == text && strings.index(t, "(select ...)") < 0 {
+					key.column = i
+				}
+			}
+		}
+		if key.column < 0 {
+			if c.is_distinct {
+				return nil, nil, false, dberr.new(.schema, "with DISTINCT, ORDER BY can only use columns of the result")
+			}
+			key.node = try b.expr(s, term.value)
+		} else {
+			key.node = core.items[key.column]
+		}
+		core.order = append(core.order, key)
+	}
+	core.slots = s.slots
+	try plan_joins(core, s, where, has_limit)
+	return core, columns, s.is_correlated, nil
+}
+
+fn (b *Binder) values(c *sql.Core, order []sql.OrderTerm, s *Scope) (*CorePlan, []OutputColumn, bool, error) {
+	core := &CorePlan{}
+	columns := []OutputColumn{}
+	for i := range len(c.values[0]) {
+		columns = append(columns, OutputColumn{name: "column" + strconv.itoa(i + 1), kind: .null})
+	}
+	for _, row := range c.values {
+		nodes := make([]*Node, len(row))
+		for i, e := range row {
+			nodes[i] = try b.expr(s, e)
+			columns[i].kind = try common_type(columns[i].kind, nodes[i].kind, "VALUES")
+		}
+		core.values = append(core.values, nodes)
+	}
+	for _, term := range order {
+		key := sort_key(term)
+		key.column = try output_position(term.value, columns)
+		if key.column < 0 {
+			return nil, nil, false, dberr.new(.schema, "ORDER BY of VALUES needs column1, column2 and so on")
+		}
+		core.order = append(core.order, key)
+	}
+	return core, columns, s.is_correlated, nil
+}
+
+// Replaces * and table.* by the columns they stand for.
+fn expand_stars(items []sql.Item, s *Scope) ([]sql.Item, error) {
+	out := []sql.Item{}
+	for _, item := range items {
+		if !item.is_star {
+			out = append(out, item)
+			continue
+		}
+		found := false
+		for at, src := range s.sources {
+			if item.table != "" && !strings.equal_fold(item.table, src.name) {
+				continue
+			}
+			found = true
+			for i, c := range src.columns {
+				if c.is_hidden && item.table == "" {
+					continue
+				}
+				out = append(out, sql.Item{value: .column(&sql.Column{table: src.name, name: c.name, source: at + 1, index: i}), alias: c.name})
+			}
+		}
+		if !found {
+			if item.table != "" {
+				return nil, dberr.new(.schema, "there is no table " + item.table + " in FROM")
+			}
+			return nil, dberr.new(.schema, "* needs a FROM")
+		}
+	}
+	return out, nil
+}

@@ -1,0 +1,431 @@
+import (
+	"atomic"
+	"crypto/rand"
+	"emsql/dberr"
+	"hash/crc32"
+	"slices"
+	"sync"
+	"time"
+)
+
+// When commits wait for the disk.
+pub type SyncMode enum {
+	// Every commit is durable when it returns.
+	full
+	// Only checkpoints wait. A power loss can undo the latest commits, never corrupt.
+	normal
+	// Never waits. A power loss can corrupt the database; a crash of the program cannot.
+	off
+}
+
+pub type Options struct {
+	pub page_size         i64
+	pub cache_bytes       i64
+	pub sync              SyncMode
+	pub read_only         bool
+	// Pages in the log that make a commit start a checkpoint.
+	pub checkpoint_pages  i64
+	// Size of the log at which old read transactions are ended.
+	pub max_wal_bytes     i64
+	pub max_reader_age_ns i64
+	pub write_timeout_ns  i64
+	pub lock_timeout_ns   i64
+	pub vfs               Vfs
+}
+
+// Pager stores versioned pages. Any number of read transactions and one write
+// transaction can use it at the same time.
+pub type Pager struct {
+	vfs         Vfs
+	path        str
+	db          File
+	wal         File // nil when read-only without a log
+	opts        Options
+	pub page_size i64
+	db_id       u64
+	crc         *crc32.Table
+	shards      []*Shard
+	gate        Gate
+
+	// Guards the fields below.
+	mu          sync.Mutex
+	meta        Meta
+	frames      u32 // committed frames in the log
+	backfilled  u32 // of these, how many the database file has
+	generation  u64 // goes up when the log starts over
+	readers     *Tx // list of open read transactions
+	is_closed   bool
+
+	// Used only while holding the gate.
+	salt        u64
+	chain       u32
+	frame_pages []u32 // page number of each frame
+	frame_ends  []u32 // page count after the commit that a frame ends, or 0
+	has_header  bool  // whether the log starts with a header for this salt
+	broken      error // set when the log is in an unknown state
+}
+
+fn (p *Pager) wal_path() str {
+	return p.path + "-wal"
+}
+
+fn io_error(err error, what str) error {
+	return dberr.wrap(.io, err, what)
+}
+
+// Opens the database at path, or creates it.
+pub fn open(path str, opts Options) (*Pager, error) {
+	p := &Pager{
+		vfs: opts.vfs,
+		path: path,
+		opts: opts,
+		crc: crc32.make_table(crc32.castagnoli),
+	}
+	mode := OpenMode.read_write
+	if opts.read_only {
+		mode = .read_only
+	}
+	is_new := !p.vfs.exists(path)
+	p.db = p.vfs.open(path, mode) catch err { return nil, io_error(err, "open " + path) }
+	err := p.start(mode, is_new)
+	if err != nil {
+		p.close_files()
+		return nil, err
+	}
+	return p, nil
+}
+
+fn (p *Pager) close_files() void {
+	_ = p.db.close()
+	if p.wal != nil {
+		_ = p.wal.close()
+	}
+}
+
+fn (p *Pager) lock_file() error {
+	deadline := time.monotonic_now() + p.opts.lock_timeout_ns
+	for {
+		locked := p.db.try_lock(!p.opts.read_only) catch err { return io_error(err, "lock " + p.path) }
+		if locked {
+			return nil
+		}
+		if time.monotonic_now() >= deadline {
+			return dberr.new(.locked, p.path + " is open in another process")
+		}
+		time.sleep(time.milliseconds(5))
+	}
+	return nil
+}
+
+fn (p *Pager) start(mode OpenMode, is_new bool) error {
+	try p.lock_file()
+	if mode == .read_write || p.vfs.exists(p.wal_path()) {
+		p.wal = p.vfs.open(p.wal_path(), mode) catch err { return io_error(err, "open " + p.wal_path()) }
+	}
+	if is_new {
+		p.vfs.sync_parent(p.path) catch err { return io_error(err, "sync directory of " + p.path) }
+	}
+	db_size := p.db.size() catch err { return io_error(err, "size of " + p.path) }
+	head := try p.read_wal_header()
+	first := make([]u8, min_page_size)
+	n := p.db.read_at(first, 0) catch err { return io_error(err, "read " + p.path) }
+
+	if head.is_valid {
+		p.page_size = head.page_size
+		p.db_id = head.db_id
+		if db_size == 0 && head.base_pages != 0 {
+			return corrupt(p.path + " is empty, but its log belongs to a database with data")
+		}
+	} else if db_size == 0 {
+		if p.opts.read_only {
+			return corrupt(p.path + " is empty")
+		}
+		p.page_size = p.opts.page_size
+		if !is_valid_page_size(p.page_size) {
+			return dberr.new(.misuse, "the page size must be 4096, 8192 or 16384")
+		}
+		p.db_id = rand.next_u64()
+	} else {
+		if n < min_page_size || !has_magic(first) {
+			return corrupt(p.path + " is not an emsql database")
+		}
+		p.page_size = i64(get_u32(first, at_page_size))
+		p.db_id = get_u64(first, at_db_id)
+		if !is_valid_page_size(p.page_size) {
+			return corrupt(p.path + " has an invalid page size")
+		}
+	}
+	p.shards = new_shards(p.opts.cache_bytes, p.page_size)
+	p.salt = rand.next_u64()
+	if head.is_valid {
+		try p.recover(head)
+	}
+	if p.frames == 0 && db_size == 0 {
+		if p.opts.read_only {
+			return corrupt(p.path + " is empty")
+		}
+		return p.create()
+	}
+
+	page := try p.fetch(1, p.frames, nil)
+	if !has_magic(page) {
+		return corrupt(p.path + " is not an emsql database")
+	}
+	if get_u32(page, at_version) != format_version {
+		return dberr.new(.unsupported, p.path + " was made by another version of emsql")
+	}
+	if get_u64(page, at_db_id) != p.db_id {
+		return corrupt("the log of " + p.path + " belongs to another database")
+	}
+	p.meta = read_meta(page)
+	return nil
+}
+
+// Commits an empty database: the meta page and the root of the catalog.
+fn (p *Pager) create() error {
+	tx := try p.begin_write()
+	tx.meta = Meta{page_count: 1, next_id: 1}
+	root := create_tree(tx) catch err {
+		tx.rollback()
+		return err
+	}
+	if root != catalog_root {
+		panic("storage: the catalog is not on page 2")
+	}
+	return tx.commit()
+}
+
+// The root page of the catalog, the only tree with a fixed place.
+pub const catalog_root u32 = 2
+
+// Returns page no as of mark. tx is the reader, or nil.
+fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
+	sh := p.shards[no & shard_mask]
+	sh.mu.lock()
+	var frame u32
+	var cached *Cached
+	slot := sh.slots[no] or nil
+	if slot != nil {
+		frame, cached = slot.find(mark)
+		if cached != nil && cached.data != nil {
+			data := cached.data
+			if !cached.used {
+				cached.used = true
+			}
+			sh.mu.unlock()
+			return data, nil
+		}
+	}
+	sh.mu.unlock()
+
+	page := make([]u8, p.page_size)
+	err := p.read_raw(no, frame, page)
+	// The page may have been replaced while it was read.
+	if tx != nil && tx.is_expired.load() {
+		return nil, expired_error()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	sh.mu.lock()
+	defer sh.mu.unlock()
+	if tx != nil && tx.is_expired.load() {
+		return nil, expired_error()
+	}
+	if frame != 0 {
+		slot = sh.slots[no] or nil
+		if slot != nil {
+			now, c := slot.find(mark)
+			if now == frame && c != nil && c.data == nil {
+				c.data = page
+				sh.admit(c)
+			}
+		}
+		return page, nil
+	}
+	slot = sh.slot(no)
+	if slot.main == nil {
+		slot.main = &Cached{no: no}
+	}
+	if slot.main.data == nil {
+		slot.main.data = page
+		sh.admit(slot.main)
+	}
+	return page, nil
+}
+
+// Reads a page from a frame of the log, or with frame 0 from the database file, and checks it.
+fn (p *Pager) read_raw(no u32, frame u32, page []u8) error {
+	var n i64
+	if frame != 0 {
+		n = p.wal.read_at(page, p.frame_offset(frame) + frame_header) catch err {
+			return io_error(err, "read the log at " + page_name(no))
+		}
+	} else {
+		n = p.db.read_at(page, i64(no - 1) * p.page_size) catch err {
+			return io_error(err, "read " + page_name(no))
+		}
+	}
+	if n != p.page_size {
+		return corrupt(page_name(no) + " is past the end of the file")
+	}
+	return check_page(p.crc, page, no)
+}
+
+// Copies committed frames to the database file, as far as open read transactions
+// allow. Returns whether the file has everything. The caller holds the gate.
+fn (p *Pager) checkpoint_locked() (bool, error) {
+	p.mu.lock()
+	total := p.frames
+	from := p.backfilled
+	target := total
+	is_big := i64(total) * (p.page_size + frame_header) > p.opts.max_wal_bytes
+	now := time.monotonic_now()
+	for r := p.readers; r != nil; r = r.next {
+		if r.is_expired.load() {
+			continue
+		}
+		limit := r.mark
+		if r.generation != p.generation {
+			limit = 0
+		}
+		if limit >= total {
+			continue
+		}
+		if is_big && now - r.started > p.opts.max_reader_age_ns {
+			// From here on its reads fail, so its pages can be replaced.
+			r.is_expired.store(true)
+			continue
+		}
+		if limit < target {
+			target = limit
+		}
+	}
+	p.mu.unlock()
+	if target <= from {
+		return from == total, nil
+	}
+	if p.opts.sync == .normal {
+		p.wal.datasync() catch err { return false, io_error(err, "sync the log") }
+	}
+
+	seen := make(map[u32]bool)
+	pages := []u32{}
+	end := p.frame_ends[target - 1]
+	for i := i64(target) - 1; i >= i64(from); i-- {
+		no := p.frame_pages[i]
+		if no <= end && !(seen[no] or false) {
+			seen[no] = true
+			pages = append(pages, no)
+		}
+	}
+	slices.sort(pages)
+	buf := make([]u8, p.page_size)
+	for _, no := range pages {
+		sh := p.shards[no & shard_mask]
+		sh.mu.lock()
+		slot := sh.slot(no)
+		frame, cached := slot.find(target)
+		var data []u8
+		if cached != nil {
+			data = cached.data
+		}
+		sh.mu.unlock()
+		if data == nil {
+			try p.read_raw(no, frame, buf)
+			data = buf
+		}
+		p.db.write_at(data, i64(no - 1) * p.page_size) catch err {
+			return false, io_error(err, "write " + page_name(no))
+		}
+		sh.mu.lock()
+		sh.slot(no).main = cached
+		sh.mu.unlock()
+	}
+	size := p.db.size() catch err { return false, io_error(err, "size of " + p.path) }
+	if size > i64(end) * p.page_size {
+		p.db.truncate(i64(end) * p.page_size) catch err { return false, io_error(err, "shorten " + p.path) }
+	}
+	if p.opts.sync != .off {
+		p.db.datasync() catch err { return false, io_error(err, "sync " + p.path) }
+	}
+	p.mu.lock()
+	p.backfilled = target
+	p.mu.unlock()
+	return target == total, nil
+}
+
+// Copies the log to the database file. Returns whether open read transactions
+// left nothing behind.
+pub fn (p *Pager) checkpoint() (bool, error) {
+	if p.opts.read_only {
+		return false, dberr.new(.read_only, "the database is open read-only")
+	}
+	try p.gate.acquire(p.opts.write_timeout_ns)
+	defer p.gate.release()
+	if p.is_closed {
+		return false, closed_error()
+	}
+	if p.broken != nil {
+		return false, p.broken
+	}
+	return p.checkpoint_locked()
+}
+
+fn closed_error() error {
+	return dberr.new(.misuse, "the database is closed")
+}
+
+// Copies the log to the database file, removes it and closes the files. Fails
+// if a transaction is open.
+pub fn (p *Pager) close() error {
+	try p.gate.acquire(p.opts.write_timeout_ns)
+	defer p.gate.release()
+	p.mu.lock()
+	if p.is_closed {
+		p.mu.unlock()
+		return nil
+	}
+	if p.readers != nil {
+		p.mu.unlock()
+		return dberr.new(.misuse, "cannot close the database while a transaction is open")
+	}
+	p.is_closed = true
+	p.mu.unlock()
+	defer p.close_files()
+	if p.opts.read_only || p.broken != nil {
+		return nil
+	}
+	if try p.checkpoint_locked() {
+		p.vfs.remove(p.wal_path()) catch err { return io_error(err, "remove " + p.wal_path()) }
+	}
+	return nil
+}
+
+// Statistics about the files, for tools.
+pub type Stats struct {
+	pub page_size    i64
+	pub page_count   i64
+	pub free_pages   i64
+	pub wal_pages    i64
+	pub backfilled   i64
+	pub readers      i64
+}
+
+pub fn (p *Pager) stats() Stats {
+	p.mu.lock()
+	defer p.mu.unlock()
+	readers := 0
+	for r := p.readers; r != nil; r = r.next {
+		readers++
+	}
+	return Stats{
+		page_size: p.page_size,
+		page_count: i64(p.meta.page_count),
+		free_pages: i64(p.meta.free_count),
+		wal_pages: i64(p.frames),
+		backfilled: i64(p.backfilled),
+		readers: readers,
+	}
+}

@@ -1,0 +1,662 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+)
+
+// Node is an expression with its names resolved and its type known. Nodes are
+// immutable, so tasks share the plans they are part of.
+pub type Node struct {
+	pub kind types.Type
+	op       Op
+}
+
+type Op enum {
+	constant(types.Value)
+	slot(i64)        // a register of the current frame
+	outer(*OuterSlot)
+	param(i64)
+	negate(*Node)
+	invert(*Node)
+	all_of(*Pair)
+	any_of(*Pair)
+	compare(*Compute)
+	same(*Compute)   // IS [NOT] DISTINCT FROM
+	arith(*Compute)
+	concat(*Pair)
+	null_test(*NullTest)
+	in_list(*InList)
+	in_query(*SubQuery)
+	exists(*SubQuery)
+	scalar(*SubQuery)
+	like(*Like)
+	case_when(*Case)
+	cast(*Node)
+	call(*Call)
+}
+
+type OuterSlot struct {
+	depth i64 // how many frames up, from 1
+	slot  i64
+}
+
+type Pair struct {
+	left  *Node
+	right *Node
+}
+
+type Compute struct {
+	op    sql.BinaryOp
+	left  *Node
+	right *Node
+}
+
+type NullTest struct {
+	value      *Node
+	is_negated bool
+}
+
+type InList struct {
+	value      *Node
+	items      []*Node
+	is_negated bool
+}
+
+type SubQuery struct {
+	plan       *SelectPlan
+	value      *Node // for IN
+	is_negated bool
+	// Where the run keeps the result if it is the same for every row.
+	cache      i64
+	// The sources of the enclosing query that the subquery refers to.
+	mask       u64
+}
+
+type Like struct {
+	value      *Node
+	pattern    *Node
+	escape     *Node
+	is_negated bool
+	any_case   bool
+}
+
+type When struct {
+	test   *Node
+	result *Node
+}
+
+type Case struct {
+	operand   *Node
+	whens     []When
+	otherwise *Node
+}
+
+type Call struct {
+	func Func
+	args []*Node
+}
+
+// Run is one execution of a statement.
+pub type Run struct {
+	db      *Database
+	tx      *storage.Tx
+	schema  *Schema
+	params  []types.Value
+	now     i64
+	// Results of subqueries that do not depend on the row.
+	cache   []*SubResult
+
+	// Work of foreign keys that is left for the end of the statement.
+	checks  []KeyCheck
+	checked map[str]bool
+	actions []KeyAction
+	// The next number of the identity column of the table that an INSERT fills.
+	sequence     i64
+	has_sequence bool
+}
+
+type SubResult struct {
+	value    types.Value
+	set      map[str]bool // for IN
+	has_null bool
+}
+
+// Frame holds the current row of a query: the columns of its sources, then
+// group keys and aggregates.
+type Frame struct {
+	regs  []types.Value
+	outer *Frame
+	run   *Run
+}
+
+fn constant(v types.Value) *Node {
+	return &Node{kind: v.type_of(), op: .constant(v)}
+}
+
+fn slot_node(slot i64, kind types.Type) *Node {
+	return &Node{kind: kind, op: .slot(slot)}
+}
+
+fn mismatch(message str) error {
+	return dberr.new(.type_mismatch, message)
+}
+
+// Calls f with each node of an expression. Subqueries are one node.
+fn walk(n *Node, f fn(*Node) void) void {
+	if n == nil {
+		return
+	}
+	f(n)
+	switch n.op {
+	case .constant, .slot, .outer, .param, .exists, .scalar:
+	case .negate(x): walk(x, f)
+	case .invert(x): walk(x, f)
+	case .cast(x): walk(x, f)
+	case .all_of(p):
+		walk(p.left, f)
+		walk(p.right, f)
+	case .any_of(p):
+		walk(p.left, f)
+		walk(p.right, f)
+	case .concat(p):
+		walk(p.left, f)
+		walk(p.right, f)
+	case .compare(c):
+		walk(c.left, f)
+		walk(c.right, f)
+	case .same(c):
+		walk(c.left, f)
+		walk(c.right, f)
+	case .arith(c):
+		walk(c.left, f)
+		walk(c.right, f)
+	case .null_test(t): walk(t.value, f)
+	case .in_list(l):
+		walk(l.value, f)
+		for _, item := range l.items {
+			walk(item, f)
+		}
+	case .in_query(q): walk(q.value, f)
+	case .like(l):
+		walk(l.value, f)
+		walk(l.pattern, f)
+		walk(l.escape, f)
+	case .case_when(c):
+		walk(c.operand, f)
+		for _, w := range c.whens {
+			walk(w.test, f)
+			walk(w.result, f)
+		}
+		walk(c.otherwise, f)
+	case .call(c):
+		for _, a := range c.args {
+			walk(a, f)
+		}
+	}
+}
+
+// Whether the value depends on nothing but the expression itself.
+fn is_constant(n *Node) bool {
+	result := true
+	walk(n, x => {
+		switch x.op {
+		case .slot, .outer, .param, .in_query, .exists, .scalar: result = false
+		case .call(c):
+			if c.func == .now {
+				result = false
+			}
+		default:
+		}
+	})
+	return result
+}
+
+fn eval(n *Node, f *Frame) (types.Value, error) {
+	switch n.op {
+	case .slot(i): return f.regs[i], nil
+	case .constant(v): return v, nil
+	case .param(i): return f.run.params[i], nil
+	case .outer(o):
+		at := f
+		for range o.depth {
+			at = at.outer
+		}
+		return at.regs[o.slot], nil
+	case .compare(c):
+		a := try eval(c.left, f)
+		b := try eval(c.right, f)
+		return compare_values(c.op, a, b)
+	case .all_of(p):
+		a := try eval(p.left, f)
+		switch a {
+		case .boolean(x):
+			if !x {
+				return a, nil
+			}
+			b := try eval(p.right, f)
+			try need_boolean(b)
+			return b, nil
+		case .null:
+			b := try eval(p.right, f)
+			try need_boolean(b)
+			switch b {
+			case .boolean(y):
+				if !y {
+					return b, nil
+				}
+			default:
+			}
+			return .null, nil
+		default: return .null, need_boolean(a)
+		}
+	case .any_of(p):
+		a := try eval(p.left, f)
+		switch a {
+		case .boolean(x):
+			if x {
+				return a, nil
+			}
+			b := try eval(p.right, f)
+			try need_boolean(b)
+			return b, nil
+		case .null:
+			b := try eval(p.right, f)
+			try need_boolean(b)
+			switch b {
+			case .boolean(y):
+				if y {
+					return b, nil
+				}
+			default:
+			}
+			return .null, nil
+		default: return .null, need_boolean(a)
+		}
+	case .invert(x):
+		v := try eval(x, f)
+		switch v {
+		case .boolean(b): return .boolean(!b), nil
+		default: return .null, need_boolean(v)
+		}
+	case .negate(x):
+		v := try eval(x, f)
+		switch v {
+		case .null: return v, nil
+		case .integer(i): return subtract(0, i)
+		case .real(r): return .real(-r), nil
+		default: return .null, mismatch("cannot negate " + v.type_of().sql())
+		}
+	case .same(c):
+		a := try eval(c.left, f)
+		b := try eval(c.right, f)
+		if !types.are_comparable(a.type_of(), b.type_of()) {
+			return .null, not_comparable(a.type_of(), b.type_of())
+		}
+		return .boolean((types.compare(a, b) == 0) == (c.op == .is_same)), nil
+	case .arith(c):
+		a := try eval(c.left, f)
+		b := try eval(c.right, f)
+		return arithmetic(c.op, a, b)
+	case .concat(p):
+		a := try eval(p.left, f)
+		b := try eval(p.right, f)
+		if a.is_null() || b.is_null() {
+			return .null, nil
+		}
+		return .text(try text_of(a, "||") + try text_of(b, "||")), nil
+	case .null_test(t):
+		v := try eval(t.value, f)
+		return .boolean(v.is_null() != t.is_negated), nil
+	case .in_list(l):
+		v := try eval(l.value, f)
+		if v.is_null() && len(l.items) > 0 {
+			return v, nil
+		}
+		has_null := false
+		for _, item := range l.items {
+			w := try eval(item, f)
+			if w.is_null() {
+				has_null = true
+				continue
+			}
+			r := try compare_values(.eq, v, w)
+			if is_true_value(r) {
+				return .boolean(!l.is_negated), nil
+			}
+		}
+		if has_null {
+			return .null, nil
+		}
+		return .boolean(l.is_negated), nil
+	case .in_query(q): return eval_in_query(q, f)
+	case .exists(q): return eval_exists(q, f)
+	case .scalar(q): return eval_scalar(q, f)
+	case .like(l):
+		v := try eval(l.value, f)
+		p := try eval(l.pattern, f)
+		escape := types.Value.null
+		if l.escape != nil {
+			escape = try eval(l.escape, f)
+		}
+		if v.is_null() || p.is_null() || l.escape != nil && escape.is_null() {
+			return .null, nil
+		}
+		mark := ""
+		if l.escape != nil {
+			mark = try text_of(escape, "ESCAPE")
+			if len(mark) != 1 {
+				return .null, dberr.new(.syntax, "ESCAPE needs one ASCII character")
+			}
+		}
+		found := matches_like(try text_of(v, "LIKE"), try text_of(p, "LIKE"), mark, l.any_case)
+		return .boolean(found != l.is_negated), nil
+	case .case_when(c):
+		operand := types.Value.null
+		if c.operand != nil {
+			operand = try eval(c.operand, f)
+		}
+		for _, w := range c.whens {
+			t := try eval(w.test, f)
+			if c.operand != nil {
+				t = try compare_values(.eq, operand, t)
+			}
+			try need_boolean(t)
+			if is_true_value(t) {
+				return eval(w.result, f)
+			}
+		}
+		if c.otherwise == nil {
+			return .null, nil
+		}
+		return eval(c.otherwise, f)
+	case .cast(x): return cast_value(try eval(x, f), n.kind)
+	case .call(c): return eval_call(c, f)
+	}
+}
+
+// Evaluates a condition. NULL counts as false.
+fn is_true(n *Node, f *Frame) (bool, error) {
+	v := try eval(n, f)
+	switch v {
+	case .boolean(b): return b, nil
+	case .null: return false, nil
+	default: return false, need_boolean(v)
+	}
+}
+
+fn need_boolean(v types.Value) error {
+	switch v {
+	case .boolean, .null: return nil
+	default: return mismatch("a condition must be BOOLEAN, not " + v.type_of().sql())
+	}
+}
+
+fn not_comparable(a types.Type, b types.Type) error {
+	hint := ""
+	if a == .timestamp && b == .text || a == .text && b == .timestamp {
+		hint = "; write a timestamp as TIMESTAMP '2024-05-01 10:30:00'"
+	}
+	if a == .boolean && b == .integer || a == .integer && b == .boolean {
+		hint = "; use TRUE and FALSE"
+	}
+	return mismatch("cannot compare " + a.sql() + " with " + b.sql() + hint)
+}
+
+fn compare_values(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error) {
+	c := 0
+	switch a {
+	case .integer(x):
+		switch b {
+		case .integer(y):
+			if x < y {
+				c = -1
+			} else if x > y {
+				c = 1
+			}
+			return .boolean(decide(op, c)), nil
+		default:
+		}
+	default:
+	}
+	if a.is_null() || b.is_null() {
+		return .null, nil
+	}
+	if !types.are_comparable(a.type_of(), b.type_of()) {
+		return .null, not_comparable(a.type_of(), b.type_of())
+	}
+	return .boolean(decide(op, types.compare(a, b))), nil
+}
+
+fn decide(op sql.BinaryOp, c i64) bool {
+	switch op {
+	case .eq: return c == 0
+	case .ne: return c != 0
+	case .lt: return c < 0
+	case .le: return c <= 0
+	case .gt: return c > 0
+	case .ge: return c >= 0
+	default: return false
+	}
+}
+
+fn overflow(what str) error {
+	return dberr.new(.out_of_range, "integer overflow in " + what)
+}
+
+fn add(a i64, b i64) (types.Value, error) {
+	r := a + b
+	if (a ^ r) & (b ^ r) < 0 {
+		return .null, overflow("+")
+	}
+	return .integer(r), nil
+}
+
+fn subtract(a i64, b i64) (types.Value, error) {
+	r := a - b
+	if (a ^ b) & (a ^ r) < 0 {
+		return .null, overflow("-")
+	}
+	return .integer(r), nil
+}
+
+fn multiply(a i64, b i64) (types.Value, error) {
+	if a == 0 || b == 0 {
+		return .integer(0), nil
+	}
+	if a == -1 && b == types.min_integer || b == -1 && a == types.min_integer {
+		return .null, overflow("*")
+	}
+	r := a * b
+	if r / b != a {
+		return .null, overflow("*")
+	}
+	return .integer(r), nil
+}
+
+fn division_by_zero() error {
+	return dberr.new(.out_of_range, "division by zero")
+}
+
+fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error) {
+	if a.is_null() || b.is_null() {
+		return .null, nil
+	}
+	switch a {
+	case .integer(x):
+		switch b {
+		case .integer(y):
+			switch op {
+			case .add: return add(x, y)
+			case .sub: return subtract(x, y)
+			case .mul: return multiply(x, y)
+			case .div:
+				if y == 0 {
+					return .null, division_by_zero()
+				}
+				if y == -1 {
+					return subtract(0, x)
+				}
+				return .integer(x / y), nil
+			default:
+				if y == 0 {
+					return .null, division_by_zero()
+				}
+				if y == -1 {
+					return .integer(0), nil
+				}
+				return .integer(x % y), nil
+			}
+		case .real(y): return real_arithmetic(op, f64(x), y)
+		case .timestamp(y):
+			if op == .add {
+				return as_timestamp(try add(x, y)), nil
+			}
+		default:
+		}
+	case .real(x):
+		switch b {
+		case .integer(y): return real_arithmetic(op, x, f64(y))
+		case .real(y): return real_arithmetic(op, x, y)
+		default:
+		}
+	case .timestamp(x):
+		switch b {
+		case .integer(y):
+			if op == .add {
+				return as_timestamp(try add(x, y)), nil
+			}
+			if op == .sub {
+				return as_timestamp(try subtract(x, y)), nil
+			}
+		case .timestamp(y):
+			if op == .sub {
+				return subtract(x, y)
+			}
+		default:
+		}
+	default:
+	}
+	return .null, bad_operands(op, a.type_of(), b.type_of())
+}
+
+fn bad_operands(op sql.BinaryOp, a types.Type, b types.Type) error {
+	return mismatch("cannot compute " + a.sql() + " " + op.sql() + " " + b.sql())
+}
+
+fn as_timestamp(v types.Value) types.Value {
+	switch v {
+	case .integer(n): return .timestamp(n)
+	default: return v
+	}
+}
+
+fn real_arithmetic(op sql.BinaryOp, x f64, y f64) (types.Value, error) {
+	r := 0.0
+	switch op {
+	case .add: r = x + y
+	case .sub: r = x - y
+	case .mul: r = x * y
+	case .div:
+		if y == 0.0 {
+			return .null, division_by_zero()
+		}
+		r = x / y
+	default: return .null, bad_operands(op, .real, .real)
+	}
+	return finite(r)
+}
+
+// REAL holds finite numbers only, so results never turn into infinity or NaN.
+fn finite(r f64) (types.Value, error) {
+	if r - r != 0.0 {
+		return .null, dberr.new(.out_of_range, "a REAL result is out of range")
+	}
+	return .real(r), nil
+}
+
+fn text_of(v types.Value, what str) (str, error) {
+	switch v {
+	case .text(s): return s, nil
+	default: return "", mismatch(what + " needs TEXT, not " + v.type_of().sql())
+	}
+}
+
+// ---- Subqueries ----
+
+fn (q *SubQuery) cached(f *Frame) *SubResult {
+	if q.plan.is_correlated {
+		return nil
+	}
+	return f.run.cache[q.cache]
+}
+
+fn (q *SubQuery) keep(f *Frame, r *SubResult) *SubResult {
+	if !q.plan.is_correlated {
+		f.run.cache[q.cache] = r
+	}
+	return r
+}
+
+fn eval_scalar(q *SubQuery, f *Frame) (types.Value, error) {
+	if known := q.cached(f); known != nil {
+		return known.value, nil
+	}
+	x := try open_select(q.plan, f.run, f)
+	r := &SubResult{}
+	row := try x.next()
+	if row != nil {
+		r.value = row[0]
+		if (try x.next()) != nil {
+			return .null, dberr.new(.constraint, "a subquery used as a value returned more than one row")
+		}
+	}
+	return q.keep(f, r).value, nil
+}
+
+fn eval_exists(q *SubQuery, f *Frame) (types.Value, error) {
+	if known := q.cached(f); known != nil {
+		return known.value, nil
+	}
+	x := try open_select(q.plan, f.run, f)
+	row := try x.next()
+	return q.keep(f, &SubResult{value: .boolean(row != nil)}).value, nil
+}
+
+fn eval_in_query(q *SubQuery, f *Frame) (types.Value, error) {
+	v := try eval(q.value, f)
+	r := q.cached(f)
+	if r == nil {
+		r = &SubResult{set: make(map[str]bool)}
+		x := try open_select(q.plan, f.run, f)
+		kind := v.type_of()
+		for {
+			row := try x.next()
+			if row == nil {
+				break
+			}
+			if row[0].is_null() {
+				r.has_null = true
+				continue
+			}
+			if !types.are_comparable(kind, row[0].type_of()) {
+				return .null, not_comparable(kind, row[0].type_of())
+			}
+			r.set[str(types.append_group_key(nil, row[0]))] = true
+		}
+		r = q.keep(f, r)
+	}
+	if v.is_null() {
+		if len(r.set) == 0 && !r.has_null {
+			return .boolean(q.is_negated), nil
+		}
+		return .null, nil
+	}
+	if r.set[str(types.append_group_key(nil, v))] or false {
+		return .boolean(!q.is_negated), nil
+	}
+	if r.has_null {
+		return .null, nil
+	}
+	return .boolean(q.is_negated), nil
+}

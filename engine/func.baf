@@ -1,0 +1,471 @@
+import (
+	"emsql/dberr"
+	"emsql/types"
+	"math"
+	"strconv"
+	"strings"
+)
+
+type Func enum {
+	abs
+	ceil
+	coalesce
+	floor
+	greatest
+	hex
+	instr
+	least
+	length
+	lower
+	ltrim
+	now
+	nullif
+	replace
+	round
+	rtrim
+	substr
+	trim
+	type_of
+	upper
+}
+
+type Signature struct {
+	func     Func
+	min_args i64
+	max_args i64 // -1 for any number
+}
+
+fn find_function(name str) (Signature, bool) {
+	switch name {
+	case "abs": return Signature{func: .abs, min_args: 1, max_args: 1}, true
+	case "ceil", "ceiling": return Signature{func: .ceil, min_args: 1, max_args: 1}, true
+	case "coalesce", "ifnull": return Signature{func: .coalesce, min_args: 2, max_args: -1}, true
+	case "floor": return Signature{func: .floor, min_args: 1, max_args: 1}, true
+	case "greatest": return Signature{func: .greatest, min_args: 1, max_args: -1}, true
+	case "hex": return Signature{func: .hex, min_args: 1, max_args: 1}, true
+	case "instr": return Signature{func: .instr, min_args: 2, max_args: 2}, true
+	case "least": return Signature{func: .least, min_args: 1, max_args: -1}, true
+	case "length": return Signature{func: .length, min_args: 1, max_args: 1}, true
+	case "lower": return Signature{func: .lower, min_args: 1, max_args: 1}, true
+	case "ltrim": return Signature{func: .ltrim, min_args: 1, max_args: 2}, true
+	case "now": return Signature{func: .now, min_args: 0, max_args: 0}, true
+	case "nullif": return Signature{func: .nullif, min_args: 2, max_args: 2}, true
+	case "replace": return Signature{func: .replace, min_args: 3, max_args: 3}, true
+	case "round": return Signature{func: .round, min_args: 1, max_args: 2}, true
+	case "rtrim": return Signature{func: .rtrim, min_args: 1, max_args: 2}, true
+	case "substr", "substring": return Signature{func: .substr, min_args: 2, max_args: 3}, true
+	case "trim": return Signature{func: .trim, min_args: 1, max_args: 2}, true
+	case "typeof": return Signature{func: .type_of, min_args: 1, max_args: 1}, true
+	case "upper": return Signature{func: .upper, min_args: 1, max_args: 1}, true
+	default: return Signature{}, false
+	}
+}
+
+// Returns the type of a call after checking the types of its arguments.
+fn call_type(name str, func Func, args []*Node) (types.Type, error) {
+	wrong := (i i64, want str) => mismatch("argument " + strconv.itoa(i + 1) + " of " + name + " must be " + want + ", not " + args[i].kind.sql())
+	is_unknown := (t types.Type) => t == .any || t == .null
+	switch func {
+	case .now: return .timestamp, nil
+	case .type_of: return .text, nil
+	case .coalesce, .greatest, .least:
+		kind := types.Type.null
+		for _, a := range args {
+			kind = try common_type(kind, a.kind, name)
+		}
+		return kind, nil
+	case .nullif:
+		if !types.are_comparable(args[0].kind, args[1].kind) {
+			return .any, not_comparable(args[0].kind, args[1].kind)
+		}
+		return args[0].kind, nil
+	case .abs:
+		if !is_unknown(args[0].kind) && !types.is_numeric(args[0].kind) {
+			return .any, wrong(0, "a number")
+		}
+		return args[0].kind, nil
+	case .round, .ceil, .floor:
+		if !is_unknown(args[0].kind) && !types.is_numeric(args[0].kind) {
+			return .any, wrong(0, "a number")
+		}
+		if len(args) > 1 && !fits(args[1].kind, .integer) {
+			return .any, wrong(1, "INTEGER")
+		}
+		return .real, nil
+	case .length:
+		if !is_unknown(args[0].kind) && args[0].kind != .text && args[0].kind != .blob {
+			return .any, wrong(0, "TEXT or BLOB")
+		}
+		return .integer, nil
+	case .hex:
+		if !fits(args[0].kind, .blob) {
+			return .any, wrong(0, "BLOB")
+		}
+		return .text, nil
+	case .instr:
+		for i, a := range args {
+			if !fits(a.kind, .text) {
+				return .any, wrong(i, "TEXT")
+			}
+		}
+		return .integer, nil
+	case .substr:
+		if !fits(args[0].kind, .text) {
+			return .any, wrong(0, "TEXT")
+		}
+		for i := 1; i < len(args); i++ {
+			if !fits(args[i].kind, .integer) {
+				return .any, wrong(i, "INTEGER")
+			}
+		}
+		return .text, nil
+	case .lower, .upper, .trim, .ltrim, .rtrim, .replace:
+		for i, a := range args {
+			if !fits(a.kind, .text) {
+				return .any, wrong(i, "TEXT")
+			}
+		}
+		return .text, nil
+	}
+}
+
+// Whether an expression of type a can be stored in a column of type b.
+fn fits(a types.Type, b types.Type) bool {
+	return a == b || a == .any || a == .null || b == .any || a == .integer && b == .real
+}
+
+// Returns the type that values of both types have in a UNION, CASE or COALESCE.
+fn common_type(a types.Type, b types.Type, what str) (types.Type, error) {
+	if a == b || b == .null {
+		return a, nil
+	}
+	if a == .null {
+		return b, nil
+	}
+	if a == .any || b == .any {
+		return .any, nil
+	}
+	if types.is_numeric(a) && types.is_numeric(b) {
+		// Values keep their own type, so nothing is rounded.
+		return .any, nil
+	}
+	return .any, mismatch(what + " mixes " + a.sql() + " and " + b.sql())
+}
+
+fn integer_arg(v types.Value, what str) (i64, error) {
+	switch v {
+	case .integer(n): return n, nil
+	default: return 0, mismatch(what + " needs INTEGER, not " + v.type_of().sql())
+	}
+}
+
+fn eval_call(c *Call, f *Frame) (types.Value, error) {
+	switch c.func {
+	case .now: return .timestamp(f.run.now), nil
+	case .coalesce:
+		for _, a := range c.args {
+			v := try eval(a, f)
+			if !v.is_null() {
+				return v, nil
+			}
+		}
+		return .null, nil
+	case .type_of:
+		v := try eval(c.args[0], f)
+		return .text(v.type_of().name()), nil
+	case .greatest, .least:
+		best := types.Value.null
+		for _, a := range c.args {
+			v := try eval(a, f)
+			if v.is_null() {
+				continue
+			}
+			if !types.are_comparable(best.type_of(), v.type_of()) {
+				return .null, not_comparable(best.type_of(), v.type_of())
+			}
+			if best.is_null() || (types.compare(v, best) > 0) == (c.func == .greatest) {
+				best = v
+			}
+		}
+		return best, nil
+	case .nullif:
+		a := try eval(c.args[0], f)
+		b := try eval(c.args[1], f)
+		if is_true_value(try compare_values(.eq, a, b)) {
+			return .null, nil
+		}
+		return a, nil
+	default:
+	}
+
+	args := make([]types.Value, len(c.args))
+	for i, a := range c.args {
+		args[i] = try eval(a, f)
+		if args[i].is_null() {
+			return .null, nil
+		}
+	}
+	name := c.func.name()
+	switch c.func {
+	case .abs:
+		switch args[0] {
+		case .integer(n):
+			if n < 0 {
+				return subtract(0, n)
+			}
+			return args[0], nil
+		case .real(r):
+			if r < 0.0 {
+				return .real(-r), nil
+			}
+			return args[0], nil
+		default: return .null, mismatch("abs needs a number, not " + args[0].type_of().sql())
+		}
+	case .round, .ceil, .floor:
+		r := 0.0
+		switch args[0] {
+		case .integer(n): r = f64(n)
+		case .real(x): r = x
+		default: return .null, mismatch(name + " needs a number, not " + args[0].type_of().sql())
+		}
+		if c.func == .ceil {
+			return .real(math.ceil(r) + 0.0), nil
+		}
+		if c.func == .floor {
+			return .real(math.floor(r)), nil
+		}
+		digits := 0
+		if len(args) > 1 {
+			digits = try integer_arg(args[1], name)
+		}
+		if digits < 0 {
+			digits = 0
+		}
+		if digits > 17 {
+			return .real(r), nil
+		}
+		out := strconv.parse_f64(strconv.format_f64(r, 'f', digits)) catch { return .real(r), nil }
+		return .real(out), nil
+	case .length:
+		switch args[0] {
+		case .text(s): return .integer(count_runes(s)), nil
+		case .blob(b): return .integer(len(b)), nil
+		default: return .null, mismatch("length needs TEXT or BLOB, not " + args[0].type_of().sql())
+		}
+	case .hex:
+		switch args[0] {
+		case .blob(b):
+			s := args[0].string()
+			_ = b
+			return .text(strings.to_upper(s[2:len(s) - 1])), nil
+		default: return .null, mismatch("hex needs BLOB, not " + args[0].type_of().sql())
+		}
+	default:
+	}
+
+	s := try text_of(args[0], name)
+	switch c.func {
+	case .lower: return .text(strings.to_lower(s)), nil
+	case .upper: return .text(strings.to_upper(s)), nil
+	case .trim, .ltrim, .rtrim:
+		chars := " "
+		if len(args) > 1 {
+			chars = try text_of(args[1], name)
+		}
+		if c.func != .rtrim {
+			s = strings.trim_left(s, chars)
+		}
+		if c.func != .ltrim {
+			s = strings.trim_right(s, chars)
+		}
+		return .text(s), nil
+	case .replace:
+		old := try text_of(args[1], name)
+		if old == "" {
+			return args[0], nil
+		}
+		return .text(strings.replace(s, old, try text_of(args[2], name))), nil
+	case .instr:
+		at := strings.index(s, try text_of(args[1], name))
+		if at < 0 {
+			return .integer(0), nil
+		}
+		return .integer(count_runes(s[:at]) + 1), nil
+	default:
+	}
+	// substr counts characters from 1, or from the end if the start is negative.
+	start := try integer_arg(args[1], name)
+	total := count_runes(s)
+	size := total
+	if len(args) > 2 {
+		size = try integer_arg(args[2], name)
+		if size < 0 {
+			return .null, dberr.new(.out_of_range, "substr needs a length of at least 0")
+		}
+	}
+	if start < 0 {
+		start = total + start + 1
+		if start < 1 {
+			size += start - 1
+			start = 1
+		}
+	} else if start == 0 {
+		size--
+		start = 1
+	}
+	if start > total || size <= 0 {
+		return .text(""), nil
+	}
+	if size > total - start + 1 {
+		size = total - start + 1
+	}
+	from := rune_offset(s, start - 1)
+	return .text(s[from:from + rune_offset(s[from:], size)]), nil
+}
+
+fn count_runes(s str) i64 {
+	n := 0
+	for i := range len(s) {
+		if s[i] & 0xc0 != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+fn rune_offset(s str, n i64) i64 {
+	for i := range len(s) {
+		if s[i] & 0xc0 != 0x80 {
+			if n == 0 {
+				return i
+			}
+			n--
+		}
+	}
+	return len(s)
+}
+
+fn fold(c u8) u8 {
+	if c >= 'A' && c <= 'Z' {
+		return c + 32
+	}
+	return c
+}
+
+// Matches % against any text and _ against one character, in time O(len(s) * len(p)).
+fn matches_like(s str, p str, escape str, any_case bool) bool {
+	i := 0
+	j := 0
+	star := -1
+	mark := 0
+	for i < len(s) {
+		if j < len(p) {
+			c := p[j]
+			is_literal := false
+			next := j + 1
+			if escape != "" && c == escape[0] && j + 1 < len(p) {
+				c = p[j + 1]
+				is_literal = true
+				next = j + 2
+			}
+			if c == '%' && !is_literal {
+				star = next
+				mark = i
+				j = next
+				continue
+			}
+			if c == '_' && !is_literal {
+				i += rune_offset(s[i:], 1)
+				j = next
+				continue
+			}
+			if c == s[i] || any_case && fold(c) == fold(s[i]) {
+				i++
+				j = next
+				continue
+			}
+		}
+		if star < 0 {
+			return false
+		}
+		mark += rune_offset(s[mark:], 1)
+		i = mark
+		j = star
+	}
+	for j < len(p) && p[j] == '%' && !(escape == "%") {
+		j++
+	}
+	return j == len(p)
+}
+
+fn cast_error(v types.Value, to types.Type) error {
+	return mismatch("cannot convert " + v.sql() + " to " + to.sql())
+}
+
+fn cast_value(v types.Value, to types.Type) (types.Value, error) {
+	if v.is_null() || v.type_of() == to || to == .any {
+		return v, nil
+	}
+	if to == .text {
+		switch v {
+		case .blob(b):
+			if !types.is_utf8(str(b)) {
+				return .null, mismatch("the BLOB is not valid UTF-8")
+			}
+			return .text(str(b)), nil
+		default: return .text(v.string()), nil
+		}
+	}
+	switch v {
+	case .integer(n):
+		switch to {
+		case .real: return .real(f64(n)), nil
+		case .timestamp: return .timestamp(n), nil
+		case .boolean:
+			if n == 0 || n == 1 {
+				return .boolean(n == 1), nil
+			}
+		default:
+		}
+	case .real(r):
+		if to == .integer {
+			if r >= -9223372036854775808.0 && r < 9223372036854775808.0 {
+				return .integer(i64(r)), nil
+			}
+			return .null, dberr.new(.out_of_range, v.sql() + " does not fit in INTEGER")
+		}
+	case .boolean(b):
+		if to == .integer {
+			if b {
+				return .integer(1), nil
+			}
+			return .integer(0), nil
+		}
+	case .timestamp(n):
+		if to == .integer {
+			return .integer(n), nil
+		}
+	case .text(s):
+		t := strings.trim_space(s)
+		switch to {
+		case .integer:
+			n := strconv.parse_i64(t, 10) catch { return .null, cast_error(v, to) }
+			return .integer(n), nil
+		case .real:
+			r := strconv.parse_f64(t) catch { return .null, cast_error(v, to) }
+			return finite(r)
+		case .boolean:
+			if strings.equal_fold(t, "true") {
+				return .boolean(true), nil
+			}
+			if strings.equal_fold(t, "false") {
+				return .boolean(false), nil
+			}
+		case .timestamp: return .timestamp(try types.parse_timestamp(s)), nil
+		case .blob: return .blob([]u8(s)), nil
+		default:
+		}
+	default:
+	}
+	return .null, cast_error(v, to)
+}

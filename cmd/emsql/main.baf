@@ -1,0 +1,450 @@
+//! A shell for emsql databases.
+
+import (
+	"bufio"
+	"emsql"
+	"emsql/sql"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Flags struct {
+	@flag.option({short: "r", help: "Open the database for reading only"})
+	pub read_only bool
+	@flag.option({help: "Print rows as CSV"})
+	pub csv       bool
+	@flag.option({help: "Print rows as JSON, one object per line"})
+	pub json      bool
+}
+
+const help = "SQL statements end with a semicolon. BEGIN, COMMIT and ROLLBACK work here.\n" +
+	"\n" +
+	".tables                List the tables\n" +
+	".schema [TABLE]        Show how tables and indexes were created\n" +
+	".stats                 Show sizes and counters\n" +
+	".check                 Check the whole database for damage\n" +
+	".dump                  Print the database as an SQL script\n" +
+	".backup FILE           Write a copy of the database\n" +
+	".vacuum                Give free space back to the file system\n" +
+	".import-sqlite FILE    Import the output of \"sqlite3 old.db .dump\"\n" +
+	".read FILE             Run the statements in a file\n" +
+	".mode table|csv|json   Choose how rows are printed\n" +
+	".timer on|off          Show how long statements take\n" +
+	".quit                  Leave\n"
+
+type Shell struct {
+	db       *emsql.DB
+	tx       *emsql.Tx // between BEGIN and COMMIT
+	out      *bufio.Writer
+	mode     str
+	is_timed bool
+}
+
+fn main() void {
+	run() catch err {
+		_, _ = os.stderr().write_string("emsql: " + strings.trim_prefix(err.error(), "emsql: ") + "\n")
+		os.exit(1)
+	}
+}
+
+fn run() error {
+	opts := Flags{}
+	flags := flag.new_set("emsql [options] DATABASE [STATEMENT...]")
+	try flags.bind_struct(&opts)
+	result := try flags.parse(os.args()[1:])
+	if result.help || len(result.args) == 0 {
+		fmt.print(flags.usage())
+		fmt.print("\nWithout statements, emsql reads them from standard input.\nThe database can be :memory:.\n\n" + help)
+		return nil
+	}
+	db := try emsql.open_with(result.args[0], emsql.Options{read_only: opts.read_only})
+	s := &Shell{db: db, out: bufio.new_writer(os.stdout()), mode: "table"}
+	if opts.csv {
+		s.mode = "csv"
+	}
+	if opts.json {
+		s.mode = "json"
+	}
+	var failed error
+	if len(result.args) > 1 {
+		for _, line := range result.args[1:] {
+			failed = s.run_text(line)
+			if failed != nil {
+				break
+			}
+		}
+	} else if os.stdin().is_terminal() {
+		failed = s.interact()
+	} else {
+		text := try io.read_all(os.stdin())
+		failed = s.run_text(str(text))
+	}
+	if s.tx != nil {
+		s.tx.rollback()
+		if failed == nil {
+			failed = errors.new("the input ended without COMMIT, so the open transaction was rolled back")
+		}
+	}
+	flushed := s.out.flush()
+	closed := db.close()
+	if failed != nil {
+		return failed
+	}
+	if flushed != nil {
+		return flushed
+	}
+	return closed
+}
+
+fn (s *Shell) interact() error {
+	input := bufio.new_reader(os.stdin())
+	fmt.println("emsql. Type .help for help.")
+	pending := ""
+	for {
+		prompt := "emsql> "
+		if pending != "" {
+			prompt = "  ...> "
+		} else if s.tx != nil {
+			prompt = "emsql*> "
+		}
+		fmt.print(prompt)
+		line := read_line(input) catch {
+			fmt.println("")
+			return nil
+		}
+		if pending == "" && strings.trim_space(line) == "" {
+			continue
+		}
+		pending += line + "\n"
+		trimmed := strings.trim_space(pending)
+		if !strings.has_prefix(trimmed, ".") && !sql.is_complete(trimmed) {
+			continue
+		}
+		pending = ""
+		if trimmed == ".quit" || trimmed == ".exit" {
+			return nil
+		}
+		err := s.run_text(trimmed)
+		try s.out.flush()
+		if err != nil {
+			fmt.println("Error: " + strings.trim_prefix(err.error(), "emsql: "))
+		}
+	}
+	return nil
+}
+
+fn read_line(r *bufio.Reader) (str, error) {
+	out := []u8{}
+	for {
+		c := r.read_byte() catch err {
+			if len(out) > 0 {
+				return str(out), nil
+			}
+			return "", err
+		}
+		if c == '\n' {
+			return str(out), nil
+		}
+		out = append(out, c)
+	}
+	return str(out), nil
+}
+
+// Runs a dot command, or statements separated by semicolons.
+fn (s *Shell) run_text(text str) error {
+	trimmed := strings.trim_space(text)
+	if strings.has_prefix(trimmed, ".") {
+		// Scripts can start with commands, one on each line.
+		line := trimmed
+		rest := ""
+		if at := strings.index_byte(trimmed, '\n'); at >= 0 {
+			line = trimmed[:at]
+			rest = trimmed[at + 1:]
+		}
+		try s.command(strings.trim_space(line))
+		if rest != "" {
+			return s.run_text(rest)
+		}
+		return nil
+	}
+	for _, statement := range try sql.parse_all(text) {
+		start := time.now()
+		try s.statement(statement)
+		if s.is_timed {
+			_ = try s.out.write_string("(" + time.since(start).string() + ")\n")
+		}
+	}
+	return nil
+}
+
+fn (s *Shell) statement(parsed *sql.Parsed) error {
+	switch parsed.statement {
+	case .begin:
+		if s.tx != nil {
+			return errors.new("there is an open transaction already")
+		}
+		s.tx = try s.db.begin_write()
+		return nil
+	case .commit:
+		if s.tx == nil {
+			return errors.new("there is no open transaction")
+		}
+		tx := s.tx
+		s.tx = nil
+		return tx.commit()
+	case .rollback:
+		if s.tx == nil {
+			return errors.new("there is no open transaction")
+		}
+		s.tx.rollback()
+		s.tx = nil
+		return nil
+	case .checkpoint, .vacuum:
+		if s.tx != nil {
+			return errors.new("this cannot run inside a transaction")
+		}
+		_ = try s.db.exec(parsed.text)
+		return nil
+	case .select, .explain, .integrity_check:
+		if s.tx != nil {
+			return s.print_rows(s.tx, parsed.text)
+		}
+		return s.db.read(tx => s.print_rows(tx, parsed.text))
+	default:
+		if s.tx != nil {
+			return s.print_rows(s.tx, parsed.text)
+		}
+		return s.db.write(tx => s.print_rows(tx, parsed.text))
+	}
+}
+
+fn plain(v emsql.Value) str {
+	switch v {
+	case .null: return ""
+	case .blob(b): return "x'" + hex.encode_to_string(b) + "'"
+	default: return v.string()
+	}
+}
+
+fn json_text(s str) str {
+	out := []u8{'"'}
+	digits := "0123456789abcdef"
+	for i := range len(s) {
+		c := s[i]
+		switch {
+		case c == '"' || c == '\\': out = append(out, '\\', c)
+		case c == '\n': out = append(out, '\\', 'n')
+		case c == '\t': out = append(out, '\\', 't')
+		case c == '\r': out = append(out, '\\', 'r')
+		case c < 0x20: out = append(out, '\\', 'u', '0', '0', digits[c >> 4], digits[c & 15])
+		default: out = append(out, c)
+		}
+	}
+	return str(append(out, '"'))
+}
+
+fn json_value(v emsql.Value) str {
+	switch v {
+	case .null: return "null"
+	case .integer, .real, .boolean: return v.string()
+	case .blob(b): return json_text(hex.encode_to_string(b))
+	default: return json_text(v.string())
+	}
+}
+
+fn csv_text(s str) str {
+	for i := range len(s) {
+		if s[i] == ',' || s[i] == '"' || s[i] == '\n' || s[i] == '\r' {
+			return "\"" + strings.replace(s, "\"", "\"\"") + "\""
+		}
+	}
+	return s
+}
+
+fn (s *Shell) print_rows(tx *emsql.Tx, statement str) error {
+	columns := try tx.columns(statement)
+	if len(columns) == 0 {
+		result := try tx.exec(statement)
+		if result.rows_affected > 0 && s.mode == "table" && os.stdin().is_terminal() {
+			_ = try s.out.write_string(strconv.itoa(result.rows_affected) + " changed\n")
+		}
+		return nil
+	}
+	if s.mode == "csv" {
+		names := []str{}
+		for _, c := range columns {
+			names = append(names, csv_text(c))
+		}
+		_ = try s.out.write_string(strings.join(names, ",") + "\n")
+	}
+	cells := [][]str{}
+	try for row := range tx.query(statement) {
+		line := []str{}
+		for i, v := range row.values {
+			switch s.mode {
+			case "csv": line = append(line, csv_text(plain(v)))
+			case "json": line = append(line, json_text(columns[i]) + ":" + json_value(v))
+			default:
+				if v.is_null() {
+					line = append(line, "NULL")
+				} else {
+					line = append(line, strings.replace(plain(v), "\n", "\\n"))
+				}
+			}
+		}
+		switch s.mode {
+		case "csv": _ = try s.out.write_string(strings.join(line, ",") + "\n")
+		case "json": _ = try s.out.write_string("{" + strings.join(line, ",") + "}\n")
+		default: cells = append(cells, line)
+		}
+	}
+	if s.mode != "table" {
+		return nil
+	}
+	widths := []i64{}
+	for _, c := range columns {
+		widths = append(widths, text_width(c))
+	}
+	for _, line := range cells {
+		for i, cell := range line {
+			widths[i] = math.max(widths[i], text_width(cell))
+		}
+	}
+	try s.print_line(columns, widths)
+	rule := []str{}
+	for _, w := range widths {
+		rule = append(rule, strings.repeat("-", w))
+	}
+	_ = try s.out.write_string(strings.join(rule, "  ") + "\n")
+	for _, line := range cells {
+		try s.print_line(line, widths)
+	}
+	return nil
+}
+
+fn text_width(s str) i64 {
+	n := 0
+	for i := range len(s) {
+		if s[i] & 0xc0 != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+fn (s *Shell) print_line(cells []str, widths []i64) error {
+	line := ""
+	for i, cell := range cells {
+		if i > 0 {
+			line += "  "
+		}
+		line += cell
+		if i < len(cells) - 1 {
+			line += strings.repeat(" ", widths[i] - text_width(cell))
+		}
+	}
+	_, err := s.out.write_string(line + "\n")
+	return err
+}
+
+fn (s *Shell) print(text str) error {
+	_, err := s.out.write_string(text + "\n")
+	return err
+}
+
+// Runs f in the open transaction, or else in a read transaction.
+fn (s *Shell) look(f fn(*emsql.Tx) error) error {
+	if s.tx != nil {
+		return f(s.tx)
+	}
+	return s.db.read(f)
+}
+
+fn (s *Shell) command(line str) error {
+	name := line
+	arg := ""
+	if at := strings.index_byte(line, ' '); at >= 0 {
+		name = line[:at]
+		arg = strings.trim_space(line[at + 1:])
+	}
+	needs := (what str) error => {
+		if arg == "" {
+			return errors.new(name + " needs " + what)
+		}
+		return nil
+	}
+	if s.tx != nil && (name == ".dump" || name == ".check" || name == ".backup" || name == ".vacuum" || name == ".import-sqlite") {
+		return errors.new(name + " cannot run inside a transaction")
+	}
+	switch name {
+	case ".help": return s.print(strings.trim_suffix(help, "\n"))
+	case ".tables":
+		return s.look(tx => {
+			try for t := range emsql.query<str>(tx, "SELECT name FROM emsql_schema WHERE type = 'table' ORDER BY name") {
+				try s.print(t)
+			}
+			return nil
+		})
+	case ".schema":
+		return s.look(tx => {
+			n := 0
+			try for text := range emsql.query<str>(tx, "SELECT sql FROM emsql_schema WHERE $1 = '' OR lower(table_name) = lower($1)", arg) {
+				try s.print(text + ";")
+				n++
+			}
+			if n == 0 && arg != "" {
+				return errors.new("there is no table " + arg)
+			}
+			return nil
+		})
+	case ".stats":
+		st := s.db.stats()
+		try s.print("page size          " + strconv.itoa(st.page_size))
+		try s.print("pages              " + strconv.itoa(st.page_count))
+		try s.print("free pages         " + strconv.itoa(st.free_pages))
+		try s.print("log pages          " + strconv.itoa(st.wal_pages))
+		return nil
+	case ".check":
+		problems := try s.db.integrity_check()
+		for _, p := range problems {
+			try s.print(p)
+		}
+		if len(problems) > 0 {
+			return errors.new("the database has problems")
+		}
+		return s.print("ok")
+	case ".dump": return s.db.dump(s.out)
+	case ".backup":
+		try needs("a file name")
+		return s.db.backup(arg)
+	case ".vacuum": return s.db.vacuum()
+	case ".import-sqlite":
+		try needs("the file with the output of sqlite3 .dump")
+		for _, note := range try s.db.import_sqlite(str(try os.read_file(arg))) {
+			try s.print(note)
+		}
+		return nil
+	case ".read":
+		try needs("a file name")
+		return s.run_text(str(try os.read_file(arg)))
+	case ".mode":
+		if arg != "table" && arg != "csv" && arg != "json" {
+			return errors.new(".mode needs table, csv or json")
+		}
+		s.mode = arg
+		return nil
+	case ".timer":
+		s.is_timed = arg == "on"
+		return nil
+	case ".quit", ".exit": return nil
+	default: return errors.new("there is no command " + name + "; try .help")
+	}
+}

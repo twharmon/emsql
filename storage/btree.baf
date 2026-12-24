@@ -1,0 +1,590 @@
+import (
+	"emsql/dberr"
+	"strconv"
+)
+
+// A tree maps byte-string keys to values, in the order of the keys. The number
+// of its root page never changes.
+//
+// After the page header comes a u16 position for each cell, in key order. Cells
+// fill the page from its end.
+//
+//	leaf cell      u16 key length, u32 value length, key, value
+//	interior cell  u32 child, u16 key length, key
+//
+// The child of an interior cell has the keys below the cell's key, and the
+// rightmost child those from the last key on. A value that would make its cell
+// larger than a quarter of the page continues in overflow pages. Their first
+// number follows the part in the cell.
+const leaf_head i64 = 6
+const interior_head i64 = 6
+const max_depth i64 = 40
+
+fn max_cell(page_size i64) i64 {
+	return (page_size - page_header) / 4 - 2
+}
+
+// Returns the length of the longest key a tree can hold.
+pub fn max_key(page_size i64) i64 {
+	return max_cell(page_size) - leaf_head - 4
+}
+
+fn cell_count(page []u8) i64 {
+	return get_u16(page, 10)
+}
+
+fn cell_at(page []u8, i i64) i64 {
+	return get_u16(page, page_header + i * 2)
+}
+
+fn cell_key(page []u8, i i64) []u8 {
+	at := cell_at(page, i)
+	if page[8] == type_leaf {
+		return page[at + leaf_head:at + leaf_head + get_u16(page, at)]
+	}
+	return page[at + interior_head:at + interior_head + get_u16(page, at + 4)]
+}
+
+// Returns how much of a value of size n stays in the cell.
+fn local_size(page_size i64, key_len i64, n i64) i64 {
+	limit := max_cell(page_size) - leaf_head - key_len
+	if n <= limit {
+		return n
+	}
+	return limit - 4
+}
+
+fn cell_size(page []u8, at i64) i64 {
+	if page[8] == type_interior {
+		return interior_head + get_u16(page, at + 4)
+	}
+	key_len := get_u16(page, at)
+	n := i64(get_u32(page, at + 2))
+	local := local_size(len(page), key_len, n)
+	if local < n {
+		local += 4
+	}
+	return leaf_head + key_len + local
+}
+
+fn free_space(page []u8) i64 {
+	return get_u16(page, 12) - page_header - cell_count(page) * 2 + get_u16(page, 14)
+}
+
+// Child i of an interior page, where i = number of cells means the rightmost.
+fn child_at(page []u8, i i64) u32 {
+	if i == cell_count(page) {
+		return get_u32(page, 16)
+	}
+	return get_u32(page, cell_at(page, i))
+}
+
+fn set_child(page []u8, i i64, no u32) void {
+	if i == cell_count(page) {
+		put_u32(page, 16, no)
+	} else {
+		put_u32(page, cell_at(page, i), no)
+	}
+}
+
+// Moves all cells to the end of the page, so its free space is in one piece.
+fn compact_page(page []u8) void {
+	old := make([]u8, len(page))
+	copy(old, page)
+	top := len(page)
+	for i := range cell_count(page) {
+		at := cell_at(old, i)
+		size := cell_size(old, at)
+		top -= size
+		copy(page[top:], old[at:at + size])
+		put_u16(page, page_header + i * 2, top)
+	}
+	put_u16(page, 12, top)
+	put_u16(page, 14, 0)
+}
+
+// Inserts a cell before cell i. Returns false if it does not fit.
+fn insert_cell(page []u8, i i64, cell []u8) bool {
+	if free_space(page) < len(cell) + 2 {
+		return false
+	}
+	n := cell_count(page)
+	if get_u16(page, 12) - page_header - n * 2 < len(cell) + 2 {
+		compact_page(page)
+	}
+	top := get_u16(page, 12) - len(cell)
+	copy(page[top:], cell)
+	for j := n; j > i; j-- {
+		put_u16(page, page_header + j * 2, cell_at(page, j - 1))
+	}
+	put_u16(page, page_header + i * 2, top)
+	put_u16(page, 12, top)
+	put_u16(page, 10, n + 1)
+	return true
+}
+
+fn remove_cell(page []u8, i i64) void {
+	n := cell_count(page)
+	at := cell_at(page, i)
+	size := cell_size(page, at)
+	if at == get_u16(page, 12) {
+		put_u16(page, 12, at + size)
+	} else {
+		put_u16(page, 14, get_u16(page, 14) + size)
+	}
+	for j := i; j < n - 1; j++ {
+		put_u16(page, page_header + j * 2, cell_at(page, j + 1))
+	}
+	put_u16(page, 10, n - 1)
+	if n == 1 {
+		put_u16(page, 12, len(page))
+		put_u16(page, 14, 0)
+	}
+}
+
+// Returns the position of the first key that is at least key, and whether it is equal.
+fn search_leaf(page []u8, key []u8) (i64, bool) {
+	low := 0
+	high := cell_count(page)
+	for low < high {
+		mid := (low + high) / 2
+		c := compare_keys(cell_key(page, mid), key)
+		if c == 0 {
+			return mid, true
+		}
+		if c < 0 {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	return low, false
+}
+
+// Returns which child has key.
+fn search_interior(page []u8, key []u8) i64 {
+	low := 0
+	high := cell_count(page)
+	for low < high {
+		mid := (low + high) / 2
+		if compare_keys(key, cell_key(page, mid)) < 0 {
+			high = mid
+		} else {
+			low = mid + 1
+		}
+	}
+	return low
+}
+
+fn (tx *Tx) node(no u32) ([]u8, error) {
+	page := try tx.get(no)
+	if page[8] != type_leaf && page[8] != type_interior {
+		return nil, corrupt(page_name(no) + " is not part of a tree")
+	}
+	return page, nil
+}
+
+// Makes an empty tree and returns its root page.
+pub fn create_tree(tx *Tx) (u32, error) {
+	no, _ := try tx.alloc(type_leaf)
+	return no, nil
+}
+
+// Returns the value of key and whether there is one.
+pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
+	page := try tx.node(root)
+	for depth := 0; page[8] == type_interior; depth++ {
+		if depth > max_depth {
+			return nil, false, corrupt("a tree has a loop")
+		}
+		page = try tx.node(child_at(page, search_interior(page, key)))
+	}
+	i, found := search_leaf(page, key)
+	if !found {
+		return nil, false, nil
+	}
+	return try cell_value(tx, page, i), true, nil
+}
+
+// Returns the value of a leaf cell. It shares the page's memory if it has no overflow.
+fn cell_value(tx *Tx, page []u8, i i64) ([]u8, error) {
+	at := cell_at(page, i)
+	key_len := get_u16(page, at)
+	n := i64(get_u32(page, at + 2))
+	local := local_size(len(page), key_len, n)
+	start := at + leaf_head + key_len
+	if local == n {
+		return page[start:start + n], nil
+	}
+	out := make([]u8, n)
+	copy(out, page[start:start + local])
+	next := get_u32(page, start + local)
+	for done := local; done < n; {
+		over := try tx.get(next)
+		if over[8] != type_overflow {
+			return nil, corrupt(page_name(next) + " is not an overflow page")
+		}
+		done += copy(out[done:], over[page_header:])
+		next = get_u32(over, 16)
+	}
+	return out, nil
+}
+
+fn free_overflow(tx *Tx, page []u8, i i64) error {
+	at := cell_at(page, i)
+	key_len := get_u16(page, at)
+	n := i64(get_u32(page, at + 2))
+	local := local_size(len(page), key_len, n)
+	if local == n {
+		return nil
+	}
+	next := get_u32(page, at + leaf_head + key_len + local)
+	for left := n - local; left > 0; left -= len(page) - page_header {
+		over := try tx.get(next)
+		if over[8] != type_overflow {
+			return corrupt(page_name(next) + " is not an overflow page")
+		}
+		after := get_u32(over, 16)
+		try tx.free(next)
+		next = after
+	}
+	return nil
+}
+
+fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
+	page_size := tx.pager.page_size
+	local := local_size(page_size, len(key), len(value))
+	size := leaf_head + len(key) + local
+	if local < len(value) {
+		size += 4
+	}
+	cell := make([]u8, size)
+	put_u16(cell, 0, len(key))
+	put_u32(cell, 2, u32(len(value)))
+	copy(cell[leaf_head:], key)
+	copy(cell[leaf_head + len(key):], value[:local])
+	if local == len(value) {
+		return cell, nil
+	}
+	// Written back to front, so each page can link to the next.
+	room := page_size - page_header
+	rest := value[local:]
+	var next u32
+	for chunks := (len(rest) + room - 1) / room; chunks > 0; chunks-- {
+		no, page := try tx.alloc(type_overflow)
+		start := (chunks - 1) * room
+		end := start + room
+		if end > len(rest) {
+			end = len(rest)
+		}
+		copy(page[page_header:], rest[start:end])
+		put_u32(page, 16, next)
+		next = no
+	}
+	put_u32(cell, size - 4, next)
+	return cell, nil
+}
+
+fn make_interior_cell(child u32, key []u8) []u8 {
+	cell := make([]u8, interior_head + len(key))
+	put_u32(cell, 0, child)
+	put_u16(cell, 4, len(key))
+	copy(cell[interior_head:], key)
+	return cell
+}
+
+// A page on the way from the root to a leaf, and which child or cell it continues with.
+type Step struct {
+	no  u32
+	idx i64
+}
+
+// Finds the leaf for key. The last step is the position there.
+fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
+	path := make([]Step, 0, 6)
+	no := root
+	for {
+		if len(path) > max_depth {
+			return nil, false, corrupt("a tree has a loop")
+		}
+		page := try tx.node(no)
+		if page[8] == type_leaf {
+			i, found := search_leaf(page, key)
+			return append(path, Step{no: no, idx: i}), found, nil
+		}
+		i := search_interior(page, key)
+		path = append(path, Step{no: no, idx: i})
+		no = child_at(page, i)
+	}
+	return nil, false, nil
+}
+
+// Sets the value of key.
+pub fn put(tx *Tx, root u32, key []u8, value []u8) error {
+	if len(key) > max_key(tx.pager.page_size) {
+		return dberr.new(.too_big, "a key of " + strconv.itoa(len(key)) + " bytes is too long for an index or primary key; the limit is " + strconv.itoa(max_key(tx.pager.page_size)))
+	}
+	if len(value) > 0x7fffffff {
+		return dberr.new(.too_big, "a row is larger than 2 GiB")
+	}
+	path, found := try descend(tx, root, key)
+	leaf := path[len(path) - 1]
+	page := try tx.get_mut(leaf.no)
+	if found {
+		try free_overflow(tx, page, leaf.idx)
+		at := cell_at(page, leaf.idx)
+		old := cell_size(page, at)
+		cell := try make_leaf_cell(tx, key, value)
+		if len(cell) == old {
+			copy(page[at:], cell)
+			return nil
+		}
+		remove_cell(page, leaf.idx)
+		return insert_at(tx, path, cell)
+	}
+	return insert_at(tx, path, try make_leaf_cell(tx, key, value))
+}
+
+// Inserts a cell at the end of path, splitting pages that are full.
+fn insert_at(tx *Tx, path []Step, cell []u8) error {
+	level := len(path) - 1
+	for {
+		step := path[level]
+		page := try tx.get_mut(step.no)
+		if insert_cell(page, step.idx, cell) {
+			return nil
+		}
+		if level == 0 {
+			// The root keeps its number: its content moves to a new child, which is split instead.
+			no, child := try tx.alloc(page[8])
+			copy(child[8:], page[8:])
+			init_page(page, type_interior)
+			put_u32(page, 16, no)
+			moved := make([]Step, 0, len(path) + 1)
+			moved = append(moved, Step{no: step.no, idx: 0}, Step{no: no, idx: step.idx})
+			path = append(moved, ...path[1:])
+			level = 1
+			continue
+		}
+
+		is_last := step.idx == cell_count(page)
+		for i := 0; i < level && is_last; i++ {
+			above := try tx.get(path[i].no)
+			is_last = path[i].idx == cell_count(above)
+		}
+		right_no, right := try tx.alloc(page[8])
+		separator := split_page(page, right, step.idx, cell, is_last)
+		level--
+		parent := try tx.get_mut(path[level].no)
+		set_child(parent, path[level].idx, right_no)
+		cell = make_interior_cell(step.no, separator)
+	}
+	return nil
+}
+
+// Divides the cells of page and the new one at position idx between page and
+// the empty page right. Returns the key that separates them. With is_append,
+// page stays full, so that ascending inserts leave no gaps.
+fn split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
+	old := make([]u8, len(page))
+	copy(old, page)
+	n := cell_count(old)
+	cells := make([][]u8, 0, n + 1)
+	total := 0
+	for i := 0; i <= n; i++ {
+		if i == idx {
+			cells = append(cells, cell)
+			total += len(cell) + 2
+		}
+		if i < n {
+			at := cell_at(old, i)
+			size := cell_size(old, at)
+			cells = append(cells, old[at:at + size])
+			total += size + 2
+		}
+	}
+	is_leaf := old[8] == type_leaf
+	cut := n
+	if !is_append {
+		cut = 0
+		for used := 0; cut < n && used + (len(cells[cut]) + 2) / 2 < total / 2; cut++ {
+			used += len(cells[cut]) + 2
+		}
+		if cut == 0 {
+			cut = 1
+		}
+	}
+	last_child := get_u32(old, 16)
+	init_page(page, old[8])
+	for i := range cut {
+		insert_cell(page, i, cells[i]) or { panic("storage: a split page is too full") }
+	}
+	if is_leaf {
+		for i := cut; i <= n; i++ {
+			insert_cell(right, i - cut, cells[i]) or { panic("storage: a split page is too full") }
+		}
+		return shortest_separator(leaf_cell_key(cells[cut - 1]), leaf_cell_key(cells[cut]))
+	}
+	// The cell at the cut moves up. Its child becomes the rightmost of the left page.
+	put_u32(page, 16, get_u32(cells[cut], 0))
+	put_u32(right, 16, last_child)
+	for i := cut + 1; i <= n; i++ {
+		insert_cell(right, i - cut - 1, cells[i]) or { panic("storage: a split page is too full") }
+	}
+	up := cells[cut]
+	out := make([]u8, len(up) - interior_head)
+	copy(out, up[interior_head:])
+	return out
+}
+
+fn leaf_cell_key(cell []u8) []u8 {
+	return cell[leaf_head:leaf_head + get_u16(cell, 0)]
+}
+
+// Returns the shortest key that is above low and at most high.
+fn shortest_separator(low []u8, high []u8) []u8 {
+	n := 0
+	for n < len(low) && n < len(high) && low[n] == high[n] {
+		n++
+	}
+	if n < len(high) {
+		n++
+	}
+	out := make([]u8, n)
+	copy(out, high[:n])
+	return out
+}
+
+// Removes key and returns whether it was there.
+pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
+	path, found := try descend(tx, root, key)
+	if !found {
+		return false, nil
+	}
+	leaf := path[len(path) - 1]
+	page := try tx.get_mut(leaf.no)
+	try free_overflow(tx, page, leaf.idx)
+	remove_cell(page, leaf.idx)
+	for level := len(path) - 1; level > 0; level-- {
+		if !(try merge_with_sibling(tx, path[level - 1], path[level].no)) {
+			break
+		}
+	}
+	try shrink_root(tx, root)
+	return true, nil
+}
+
+// Joins a page that is mostly empty with a neighbor under the same parent, if
+// both fit in one page.
+fn merge_with_sibling(tx *Tx, above Step, no u32) (bool, error) {
+	page := try tx.get(no)
+	usable := len(page) - page_header
+	if free_space(page) < usable * 3 / 4 {
+		return false, nil
+	}
+	parent := try tx.get(above.no)
+	for _, left := range []i64{above.idx - 1, above.idx} {
+		if left < 0 || left >= cell_count(parent) {
+			continue
+		}
+		left_no := child_at(parent, left)
+		right_no := child_at(parent, left + 1)
+		left_page := try tx.node(left_no)
+		right_page := try tx.node(right_no)
+		used := 2 * usable - free_space(left_page) - free_space(right_page)
+		is_interior := page[8] == type_interior
+		if is_interior {
+			used += interior_head + len(cell_key(parent, left)) + 2
+		}
+		if used > usable {
+			continue
+		}
+		left_page = try tx.get_mut(left_no)
+		at := cell_count(left_page)
+		if is_interior {
+			_ = insert_cell(left_page, at, make_interior_cell(get_u32(left_page, 16), cell_key(parent, left)))
+			put_u32(left_page, 16, get_u32(right_page, 16))
+			at++
+		}
+		for i := range cell_count(right_page) {
+			from := cell_at(right_page, i)
+			_ = insert_cell(left_page, at + i, right_page[from:from + cell_size(right_page, from)])
+		}
+		changed := try tx.get_mut(above.no)
+		set_child(changed, left + 1, left_no)
+		remove_cell(changed, left)
+		try tx.free(right_no)
+		return true, nil
+	}
+	return false, nil
+}
+
+// Moves the content of the root's only child into the root.
+fn shrink_root(tx *Tx, root u32) error {
+	for {
+		page := try tx.get(root)
+		if page[8] != type_interior || cell_count(page) > 0 {
+			return nil
+		}
+		child_no := get_u32(page, 16)
+		child := try tx.node(child_no)
+		changed := try tx.get_mut(root)
+		copy(changed[8:], child[8:])
+		try tx.free(child_no)
+	}
+	return nil
+}
+
+// Removes all keys and keeps the root page.
+pub fn clear(tx *Tx, root u32) error {
+	try free_below(tx, root, 0)
+	page := try tx.get_mut(root)
+	init_page(page, type_leaf)
+	return nil
+}
+
+// Removes the tree and its root page.
+pub fn drop_tree(tx *Tx, root u32) error {
+	try free_below(tx, root, 0)
+	return tx.free(root)
+}
+
+fn free_below(tx *Tx, no u32, depth i64) error {
+	if depth > max_depth {
+		return corrupt("a tree has a loop")
+	}
+	page := try tx.node(no)
+	n := cell_count(page)
+	if page[8] == type_leaf {
+		for i := range n {
+			try free_overflow(tx, page, i)
+		}
+		return nil
+	}
+	for i := range n + 1 {
+		child := child_at(page, i)
+		try free_below(tx, child, depth + 1)
+		try tx.free(child)
+	}
+	return nil
+}
+
+// Returns the number of keys.
+pub fn count(tx *Tx, root u32) (i64, error) {
+	return count_below(tx, root, 0)
+}
+
+fn count_below(tx *Tx, no u32, depth i64) (i64, error) {
+	if depth > max_depth {
+		return 0, corrupt("a tree has a loop")
+	}
+	page := try tx.node(no)
+	if page[8] == type_leaf {
+		return cell_count(page), nil
+	}
+	total := 0
+	for i := range cell_count(page) + 1 {
+		total += try count_below(tx, child_at(page, i), depth + 1)
+	}
+	return total, nil
+}

@@ -1,0 +1,118 @@
+import (
+	"testing"
+)
+
+fn samples() []Value {
+	return []Value{
+		.null,
+		.boolean(false),
+		.boolean(true),
+		.integer(min_integer),
+		.integer(-256),
+		.integer(-1),
+		.integer(0),
+		.integer(1),
+		.integer(9223372036854775807),
+		.timestamp(-5),
+		.timestamp(0),
+		.timestamp(1700000000000000000),
+		.text(""),
+		.text("\0"),
+		.text("\0a"),
+		.text("a"),
+		.text("a\0"),
+		.text("a\0b"),
+		.text("ab"),
+		.text("b"),
+		.blob([]u8{}),
+		.blob([]u8{0}),
+		.blob([]u8{0, 0}),
+		.blob([]u8{0, 255}),
+		.blob([]u8{255}),
+	}
+}
+
+fn test_keys_sort_like_values_and_decode(t *testing.T) void {
+	all := samples()
+	for i, a := range all {
+		ka := append_key(append_key(nil, a), .integer(7))
+		v, n := decode_key(ka) catch err {
+			t.error(err.error())
+			return
+		}
+		t.assert(compare(v, a) == 0, "decodes " + a.sql())
+		t.equal(len(ka) - n, 9, "size of " + a.sql())
+		for j, b := range all {
+			kb := append_key(append_key(nil, b), .integer(7))
+			want := order(i, j)
+			t.assert(compare(a, b) == want, a.sql() + " vs " + b.sql())
+			// Only the order within a type has to match.
+			if a.type_of() == b.type_of() {
+				t.assert(compare_bytes(ka, kb) == want, "keys of " + a.sql() + " vs " + b.sql())
+			}
+		}
+	}
+	reals := []f64{-1e300, -2.5, -1e-300, 0.0, 1e-300, 0.5, 2.5, 1e300}
+	for i, a := range reals {
+		for j, b := range reals {
+			t.assert(compare_bytes(append_key(nil, .real(a)), append_key(nil, .real(b))) == order(i, j), "real keys")
+		}
+	}
+	t.assert(compare_bytes(append_key(nil, .real(-0.0)), append_key(nil, .real(0.0))) == 0, "zeros are one key")
+}
+
+fn test_rows_round_trip(t *testing.T) void {
+	all := append(samples(), Value.real(-0.5), Value.real(1e300))
+	b := encode_row(all)
+	out := make([]Value, len(all) + 1)
+	n := decode_row(b, nil, out) catch err {
+		t.error(err.error())
+		return
+	}
+	t.equal(n, len(all), "columns")
+	for i, v := range all {
+		t.assert(compare(v, out[i]) == 0 && v.type_of() == out[i].type_of(), v.sql())
+	}
+	for cut := range len(b) {
+		// Damaged rows are errors, not panics.
+		_, _ = decode_row(b[:cut], nil, out)
+	}
+}
+
+fn test_integers_and_reals_compare_exactly(t *testing.T) void {
+	big := 9007199254740993 // 2^53 + 1, which f64 cannot hold
+	t.equal(compare(.integer(big), .real(9007199254740992.0)), 1, "above")
+	t.equal(compare(.real(9007199254740992.0), .integer(big)), -1, "below")
+	t.equal(compare(.integer(9223372036854775807), .real(9223372036854775808.0)), -1, "max")
+	t.equal(compare(.integer(min_integer), .real(-9223372036854775808.0)), 0, "min")
+	t.equal(compare(.integer(-2), .real(-2.5)), 1, "negative")
+	_, ok := coerce(.integer(big), .real)
+	t.assert(!ok, "a lossy conversion is refused")
+}
+
+fn test_timestamps(t *testing.T) void {
+	for text, want := range map[str]str{
+		"2024-05-01": "2024-05-01T00:00:00Z",
+		"2024-05-01 10:30": "2024-05-01T10:30:00Z",
+		"2024-05-01T10:30:15.25Z": "2024-05-01T10:30:15.25Z",
+		"2024-05-01 10:30:15+02:00": "2024-05-01T08:30:15Z",
+		"1969-12-31 23:59:59.5": "1969-12-31T23:59:59.5Z",
+	} {
+		ns := parse_timestamp(text) catch err {
+			t.error(err.error())
+			continue
+		}
+		t.equal(format_timestamp(ns), want, text)
+	}
+	for _, bad := range []str{"", "yesterday", "2024-13-01", "2024-05-01x10:30", "3000-01-01", "1000-01-01", "2024-05-01 1"} {
+		_, err := parse_timestamp(bad)
+		t.assert(err != nil, "refuses " + bad)
+	}
+}
+
+fn test_utf8(t *testing.T) void {
+	t.assert(is_utf8("héllo €𝄞"), "valid")
+	for _, bad := range [][]u8{{0x80}, {0xc0, 0x80}, {0xe0, 0x80, 0x80}, {0xed, 0xa0, 0x80}, {0xf4, 0x90, 0x80, 0x80}, {0xe2, 0x82}} {
+		t.assert(!is_utf8(str(bad)), "invalid")
+	}
+}

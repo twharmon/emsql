@@ -1,0 +1,252 @@
+//! The storage engine: files, write-ahead log, page cache and B+trees.
+
+import (
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"sync"
+)
+
+// How a file is opened.
+pub type OpenMode enum {
+	read_only
+	read_write // creates the file if it does not exist
+}
+
+// File is random-access storage. The database and its log are one each.
+pub type File interface {
+	// Fills buf from offset and returns how many bytes there were before the end of the file.
+	read_at(buf []u8, offset i64) (i64, error)
+	// Writes all of data at offset, or fails.
+	write_at(data []u8, offset i64) error
+	size() (i64, error)
+	truncate(size i64) error
+	// Returns once everything written before is durable.
+	datasync() error
+	// Takes an advisory lock for as long as the file is open, if no other holder conflicts.
+	try_lock(exclusive bool) (bool, error)
+	close() error
+}
+
+// Vfs opens files. Tests replace it to inject faults.
+pub type Vfs interface {
+	open(path str, mode OpenMode) (File, error)
+	exists(path str) bool
+	remove(path str) error
+	// Makes the creation or removal of path durable.
+	sync_parent(path str) error
+}
+
+// OsVfs is the file system of the operating system.
+pub type OsVfs struct {}
+
+pub fn (v *OsVfs) open(path str, mode OpenMode) (File, error) {
+	flags := os.o_rdonly
+	if mode == .read_write {
+		flags = os.o_rdwr | os.o_create
+	}
+	f := try os.open_file(path, flags, 0x1a4)
+	return &OsFile{file: f}, nil
+}
+
+pub fn (v *OsVfs) exists(path str) bool {
+	return os.exists(path)
+}
+
+pub fn (v *OsVfs) remove(path str) error {
+	return os.remove(path)
+}
+
+pub fn (v *OsVfs) sync_parent(path str) error {
+	dir := "."
+	slash := strings.last_index_byte(path, '/')
+	if slash == 0 {
+		dir = "/"
+	} else if slash > 0 {
+		dir = path[:slash]
+	}
+	d := try os.open(dir)
+	err := d.sync()
+	try d.close()
+	return err
+}
+
+type OsFile struct {
+	file *os.File
+}
+
+pub fn (f *OsFile) read_at(buf []u8, offset i64) (i64, error) {
+	done := 0
+	for done < len(buf) {
+		n, err := f.file.read_at(buf[done:], offset + done)
+		done += n
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				return done, nil
+			}
+			return done, err
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return done, nil
+}
+
+pub fn (f *OsFile) write_at(data []u8, offset i64) error {
+	done := 0
+	for done < len(data) {
+		n := try f.file.write_at(data[done:], offset + done)
+		if n <= 0 {
+			return errors.new("short write")
+		}
+		done += n
+	}
+	return nil
+}
+
+pub fn (f *OsFile) size() (i64, error) {
+	info := try f.file.stat()
+	return info.size, nil
+}
+
+pub fn (f *OsFile) truncate(size i64) error {
+	return f.file.truncate(size)
+}
+
+pub fn (f *OsFile) datasync() error {
+	return f.file.datasync()
+}
+
+pub fn (f *OsFile) try_lock(exclusive bool) (bool, error) {
+	return f.file.try_lock(exclusive)
+}
+
+pub fn (f *OsFile) close() error {
+	return f.file.close()
+}
+
+const chunk_size i64 = 65536
+
+// MemVfs keeps files in memory. Each one is a separate file system.
+pub type MemVfs struct {
+	mu    sync.Mutex
+	files map[str]*MemFile
+}
+
+pub fn new_mem_vfs() *MemVfs {
+	return &MemVfs{files: make(map[str]*MemFile)}
+}
+
+pub fn (v *MemVfs) open(path str, mode OpenMode) (File, error) {
+	v.mu.lock()
+	defer v.mu.unlock()
+	f, ok := v.files[path]
+	if !ok {
+		if mode == .read_only {
+			return nil, errors.new("no such file: " + path)
+		}
+		f = &MemFile{}
+		v.files[path] = f
+	}
+	return f, nil
+}
+
+pub fn (v *MemVfs) exists(path str) bool {
+	v.mu.lock()
+	defer v.mu.unlock()
+	_, ok := v.files[path]
+	return ok
+}
+
+pub fn (v *MemVfs) remove(path str) error {
+	v.mu.lock()
+	defer v.mu.unlock()
+	delete(v.files, path)
+	return nil
+}
+
+pub fn (v *MemVfs) sync_parent(path str) error {
+	return nil
+}
+
+// Stores its bytes in chunks, so growing never copies them.
+type MemFile struct {
+	mu     sync.RWMutex
+	chunks [][]u8
+	length i64
+}
+
+pub fn (f *MemFile) read_at(buf []u8, offset i64) (i64, error) {
+	f.mu.rlock()
+	defer f.mu.runlock()
+	want := len(buf)
+	if want > f.length - offset {
+		want = f.length - offset
+	}
+	if want <= 0 {
+		return 0, nil
+	}
+	for done := 0; done < want; {
+		at := offset + done
+		done += copy(buf[done:want], f.chunks[at / chunk_size][at % chunk_size:])
+	}
+	return want, nil
+}
+
+pub fn (f *MemFile) write_at(data []u8, offset i64) error {
+	f.mu.lock()
+	defer f.mu.unlock()
+	end := offset + len(data)
+	for len(f.chunks) * chunk_size < end {
+		f.chunks = append(f.chunks, make([]u8, chunk_size))
+	}
+	for done := 0; done < len(data); {
+		at := offset + done
+		done += copy(f.chunks[at / chunk_size][at % chunk_size:], data[done:])
+	}
+	if end > f.length {
+		f.length = end
+	}
+	return nil
+}
+
+pub fn (f *MemFile) size() (i64, error) {
+	f.mu.rlock()
+	defer f.mu.runlock()
+	return f.length, nil
+}
+
+pub fn (f *MemFile) truncate(size i64) error {
+	f.mu.lock()
+	defer f.mu.unlock()
+	if size < f.length {
+		keep := (size + chunk_size - 1) / chunk_size
+		f.chunks = f.chunks[:keep]
+		if size % chunk_size != 0 {
+			last := f.chunks[keep - 1]
+			for i := size % chunk_size; i < chunk_size; i++ {
+				last[i] = 0
+			}
+		}
+	} else {
+		for len(f.chunks) * chunk_size < size {
+			f.chunks = append(f.chunks, make([]u8, chunk_size))
+		}
+	}
+	f.length = size
+	return nil
+}
+
+pub fn (f *MemFile) datasync() error {
+	return nil
+}
+
+pub fn (f *MemFile) try_lock(exclusive bool) (bool, error) {
+	return true, nil
+}
+
+pub fn (f *MemFile) close() error {
+	return nil
+}

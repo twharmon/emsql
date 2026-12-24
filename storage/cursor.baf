@@ -1,0 +1,185 @@
+type Level struct {
+	page []u8
+	idx  i64
+}
+
+// Cursor walks over a tree in either direction. It sees the tree as it was
+// when it moved there, so do not change the tree while using one.
+pub type Cursor struct {
+	tx     *Tx
+	root   u32
+	levels []Level
+	pub is_valid bool
+}
+
+pub fn new_cursor(tx *Tx, root u32) *Cursor {
+	return &Cursor{tx: tx, root: root, levels: make([]Level, 0, 4)}
+}
+
+fn (c *Cursor) push(no u32) ([]u8, error) {
+	if len(c.levels) > max_depth {
+		return nil, corrupt("a tree has a loop")
+	}
+	page := try c.tx.node(no)
+	c.levels = append(c.levels, Level{page: page})
+	return page, nil
+}
+
+// Moves to the first key that is at least key.
+pub fn (c *Cursor) seek(key []u8) error {
+	c.levels = c.levels[:0]
+	c.is_valid = false
+	no := c.root
+	for {
+		page := try c.push(no)
+		top := &c.levels[len(c.levels) - 1]
+		if page[8] == type_leaf {
+			top.idx, _ = search_leaf(page, key)
+			if top.idx < cell_count(page) {
+				c.is_valid = true
+				return nil
+			}
+			top.idx--
+			return c.next()
+		}
+		top.idx = search_interior(page, key)
+		no = child_at(page, top.idx)
+	}
+	return nil
+}
+
+// Moves to the last key that is below key.
+pub fn (c *Cursor) seek_before(key []u8) error {
+	c.levels = c.levels[:0]
+	c.is_valid = false
+	no := c.root
+	for {
+		page := try c.push(no)
+		top := &c.levels[len(c.levels) - 1]
+		if page[8] == type_leaf {
+			top.idx, _ = search_leaf(page, key)
+			return c.prev()
+		}
+		top.idx = search_interior(page, key)
+		no = child_at(page, top.idx)
+	}
+	return nil
+}
+
+pub fn (c *Cursor) first() error {
+	c.levels = c.levels[:0]
+	try c.down_first(c.root)
+	return c.settle_forward()
+}
+
+pub fn (c *Cursor) last() error {
+	c.levels = c.levels[:0]
+	try c.down_last(c.root)
+	return c.settle_backward()
+}
+
+fn (c *Cursor) down_first(no u32) error {
+	for {
+		page := try c.push(no)
+		if page[8] == type_leaf {
+			return nil
+		}
+		no = child_at(page, 0)
+	}
+	return nil
+}
+
+fn (c *Cursor) down_last(no u32) error {
+	for {
+		page := try c.push(no)
+		n := cell_count(page)
+		top := &c.levels[len(c.levels) - 1]
+		if page[8] == type_leaf {
+			top.idx = n - 1
+			return nil
+		}
+		top.idx = n
+		no = child_at(page, n)
+	}
+	return nil
+}
+
+pub fn (c *Cursor) next() error {
+	c.levels[len(c.levels) - 1].idx++
+	top := &c.levels[len(c.levels) - 1]
+	if top.idx < cell_count(top.page) {
+		c.is_valid = true
+		return nil
+	}
+	return c.settle_forward()
+}
+
+pub fn (c *Cursor) prev() error {
+	c.levels[len(c.levels) - 1].idx--
+	if c.levels[len(c.levels) - 1].idx >= 0 {
+		c.is_valid = true
+		return nil
+	}
+	return c.settle_backward()
+}
+
+// Goes on to the next leaf while the current one has no cell at the position.
+fn (c *Cursor) settle_forward() error {
+	for {
+		top := c.levels[len(c.levels) - 1]
+		if top.idx < cell_count(top.page) {
+			c.is_valid = true
+			return nil
+		}
+		for {
+			c.levels = c.levels[:len(c.levels) - 1]
+			if len(c.levels) == 0 {
+				c.is_valid = false
+				return nil
+			}
+			above := &c.levels[len(c.levels) - 1]
+			if above.idx < cell_count(above.page) {
+				above.idx++
+				try c.down_first(child_at(above.page, above.idx))
+				break
+			}
+		}
+	}
+	return nil
+}
+
+fn (c *Cursor) settle_backward() error {
+	for {
+		top := c.levels[len(c.levels) - 1]
+		if top.idx >= 0 && cell_count(top.page) > 0 {
+			c.is_valid = true
+			return nil
+		}
+		for {
+			c.levels = c.levels[:len(c.levels) - 1]
+			if len(c.levels) == 0 {
+				c.is_valid = false
+				return nil
+			}
+			above := &c.levels[len(c.levels) - 1]
+			if above.idx > 0 {
+				above.idx--
+				try c.down_last(child_at(above.page, above.idx))
+				break
+			}
+		}
+	}
+	return nil
+}
+
+// Returns the current key. It shares the page's memory.
+pub fn (c *Cursor) key() []u8 {
+	top := &c.levels[len(c.levels) - 1]
+	return cell_key(top.page, top.idx)
+}
+
+// Returns the current value, which may share the page's memory.
+pub fn (c *Cursor) value() ([]u8, error) {
+	top := &c.levels[len(c.levels) - 1]
+	return cell_value(c.tx, top.page, top.idx)
+}

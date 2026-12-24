@@ -1,0 +1,263 @@
+//! A file system in memory that can lose power, for tests.
+//!
+//! Writes reach the "disk" when they are synced. At a power loss, each sector
+//! written since the last sync may or may not have arrived, in any order, and
+//! the directory entry of a file whose parent was never synced may be gone.
+
+import (
+	"emsql/storage"
+	"errors"
+	"sync"
+)
+
+const sector i64 = 512
+
+type Write struct {
+	offset i64
+	data   []u8 // nil for a truncation to offset
+}
+
+type Node struct {
+	live      []u8
+	durable   []u8
+	pending   []Write
+	is_linked bool // whether the directory entry is durable
+}
+
+pub type SimFs struct {
+	mu        sync.Mutex
+	files     map[str]*Node
+	removed   map[str]*Node // files whose removal is not durable
+	rng       u64
+	// Fails every operation from this one on, like a machine that has lost power. 0 means never.
+	pub fail_at i64
+	pub ops     i64
+	// Makes the next sync fail once and drop what it should have written.
+	pub fail_next_sync  bool
+	// Makes the next write fail once, after writing half of the data.
+	pub fail_next_write bool
+	pub syncs   i64
+}
+
+pub fn create(seed u64) *SimFs {
+	return &SimFs{files: make(map[str]*Node), removed: make(map[str]*Node), rng: seed * 0x9e3779b97f4a7c15 + 1}
+}
+
+fn (fs *SimFs) random(n i64) i64 {
+	fs.rng = fs.rng ^ (fs.rng << 13)
+	fs.rng = fs.rng ^ (fs.rng >> 7)
+	fs.rng = fs.rng ^ (fs.rng << 17)
+	return i64((fs.rng >> 11) % u64(n))
+}
+
+fn (fs *SimFs) step() error {
+	fs.ops++
+	if fs.fail_at != 0 && fs.ops >= fs.fail_at {
+		return errors.new("simulated power loss")
+	}
+	return nil
+}
+
+fn apply(data []u8, w Write) []u8 {
+	if w.data == nil {
+		if w.offset <= len(data) {
+			return data[:w.offset]
+		}
+		return append(data, ...make([]u8, w.offset - len(data)))
+	}
+	end := w.offset + len(w.data)
+	if end > len(data) {
+		data = append(data, ...make([]u8, end - len(data)))
+	}
+	copy(data[w.offset:], w.data)
+	return data
+}
+
+fn clone(b []u8) []u8 {
+	out := make([]u8, len(b))
+	copy(out, b)
+	return out
+}
+
+// Returns the file system as it might be found after a power loss now.
+pub fn (fs *SimFs) crash() *SimFs {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	after := create(u64(fs.random(1 << 40)) + 1)
+	for path, node := range fs.files {
+		if !node.is_linked && fs.random(2) == 0 {
+			continue
+		}
+		after.files[path] = fs.survive(node)
+	}
+	for path, node := range fs.removed {
+		if fs.random(2) == 0 && !((after.files[path] or nil) != nil) {
+			after.files[path] = fs.survive(node)
+		}
+	}
+	return after
+}
+
+fn (fs *SimFs) survive(node *Node) *Node {
+	data := clone(node.durable)
+	mode := fs.random(4)
+	for _, w := range node.pending {
+		if w.data == nil {
+			if mode == 0 || mode != 1 && fs.random(2) == 0 {
+				data = apply(data, w)
+			}
+			continue
+		}
+		// Sectors arrive or not one by one. In two of the modes all or none do.
+		for at := 0; at < len(w.data); {
+			size := sector - (w.offset + at) % sector
+			if size > len(w.data) - at {
+				size = len(w.data) - at
+			}
+			if mode == 0 || mode != 1 && fs.random(4) != 0 {
+				data = apply(data, Write{offset: w.offset + at, data: w.data[at:at + size]})
+			}
+			at += size
+		}
+	}
+	return &Node{live: clone(data), durable: data, is_linked: true}
+}
+
+// Flips one bit of a file, as a failing disk might.
+pub fn (fs *SimFs) flip_bit(path str, offset i64) void {
+	node := fs.files[path] or { panic("simfs: no file " + path) }
+	node.live[offset] = node.live[offset] ^ 16
+}
+
+pub fn (fs *SimFs) file_size(path str) i64 {
+	node := fs.files[path] or nil
+	if node == nil {
+		return -1
+	}
+	return len(node.live)
+}
+
+pub fn (fs *SimFs) open(path str, mode storage.OpenMode) (storage.File, error) {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	try fs.step()
+	node := fs.files[path] or nil
+	if node == nil {
+		if mode == .read_only {
+			return nil, errors.new("no such file: " + path)
+		}
+		node = &Node{}
+		fs.files[path] = node
+	}
+	return &SimFile{fs: fs, node: node}, nil
+}
+
+pub fn (fs *SimFs) exists(path str) bool {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	return (fs.files[path] or nil) != nil
+}
+
+pub fn (fs *SimFs) remove(path str) error {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	try fs.step()
+	node := fs.files[path] or { return errors.new("no such file: " + path) }
+	if node.is_linked {
+		fs.removed[path] = node
+	}
+	delete(fs.files, path)
+	return nil
+}
+
+pub fn (fs *SimFs) sync_parent(path str) error {
+	fs.mu.lock()
+	defer fs.mu.unlock()
+	try fs.step()
+	for _, node := range fs.files {
+		node.is_linked = true
+	}
+	fs.removed = make(map[str]*Node)
+	return nil
+}
+
+type SimFile struct {
+	fs   *SimFs
+	node *Node
+}
+
+pub fn (f *SimFile) read_at(buf []u8, offset i64) (i64, error) {
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	if f.fs.fail_at != 0 && f.fs.ops >= f.fs.fail_at {
+		return 0, errors.new("simulated power loss")
+	}
+	if offset >= len(f.node.live) {
+		return 0, nil
+	}
+	return copy(buf, f.node.live[offset:]), nil
+}
+
+pub fn (f *SimFile) write_at(data []u8, offset i64) error {
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	failure := f.fs.step()
+	if f.fs.fail_next_write {
+		f.fs.fail_next_write = false
+		failure = errors.new("simulated full disk")
+	}
+	kept := clone(data)
+	if failure != nil {
+		// Some sectors may still have been written, but never half of one.
+		end := (offset + len(kept) / 2) / sector * sector
+		if end < offset {
+			end = offset
+		}
+		kept = kept[:end - offset]
+	}
+	w := Write{offset: offset, data: kept}
+	f.node.live = apply(f.node.live, w)
+	f.node.pending = append(f.node.pending, w)
+	return failure
+}
+
+pub fn (f *SimFile) size() (i64, error) {
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	return len(f.node.live), nil
+}
+
+pub fn (f *SimFile) truncate(size i64) error {
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	try f.fs.step()
+	w := Write{offset: size}
+	f.node.live = apply(f.node.live, w)
+	f.node.pending = append(f.node.pending, w)
+	return nil
+}
+
+pub fn (f *SimFile) datasync() error {
+	f.fs.mu.lock()
+	defer f.fs.mu.unlock()
+	try f.fs.step()
+	f.fs.syncs++
+	if f.fs.fail_next_sync {
+		f.fs.fail_next_sync = false
+		f.node.pending = nil
+		return errors.new("simulated I/O error")
+	}
+	for _, w := range f.node.pending {
+		f.node.durable = apply(f.node.durable, w)
+	}
+	f.node.pending = nil
+	return nil
+}
+
+pub fn (f *SimFile) try_lock(exclusive bool) (bool, error) {
+	return true, nil
+}
+
+pub fn (f *SimFile) close() error {
+	return nil
+}

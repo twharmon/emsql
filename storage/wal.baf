@@ -1,0 +1,245 @@
+import (
+	"crypto/rand"
+	"hash/crc32"
+)
+
+// The log is a header and then frames, each a frame header and a page.
+//
+// Header:
+//
+//	 0  [8]   magic
+//	 8  u32   page size
+//	12  u32   pages in the database file when the log started
+//	16  u64   database id
+//	24  u64   salt, new each time the log starts over
+//	32  u32   CRC32C of the 32 bytes above
+//
+// Frame header:
+//
+//	 0  u32   page number
+//	 4  u32   pages in the database, in the last frame of a commit, or else 0
+//	 8  u64   salt
+//	16  u32   CRC32C of the previous frame's checksum, the 16 bytes above and the page's checksum
+//	20  u32   reserved
+//
+// Checksums form a chain, so a frame counts only if all before it are intact.
+const wal_magic str = "emsqlwl1"
+const wal_header i64 = 64
+const frame_header i64 = 24
+const write_batch i64 = 256
+
+type WalHeader struct {
+	is_valid   bool
+	page_size  i64
+	base_pages u32
+	db_id      u64
+	salt       u64
+}
+
+fn (p *Pager) frame_offset(frame u32) i64 {
+	return wal_header + i64(frame - 1) * (p.page_size + frame_header)
+}
+
+fn (p *Pager) read_wal_header() (WalHeader, error) {
+	if p.wal == nil {
+		return WalHeader{}, nil
+	}
+	size := p.wal.size() catch err { return WalHeader{}, io_error(err, "size of the log") }
+	if size == 0 {
+		return WalHeader{}, nil
+	}
+	b := make([]u8, wal_header)
+	n := p.wal.read_at(b, 0) catch err { return WalHeader{}, io_error(err, "read the log") }
+	h := WalHeader{
+		page_size: i64(get_u32(b, 8)),
+		base_pages: get_u32(b, 12),
+		db_id: get_u64(b, 16),
+		salt: get_u64(b, 24),
+	}
+	h.is_valid = n == wal_header && str(b[:8]) == wal_magic && get_u32(b, 32) == crc32.checksum(b[:32], p.crc) && is_valid_page_size(h.page_size)
+	// The header is durable before the first frame is written, so only a log
+	// without frames can have a bad one after a crash.
+	if !h.is_valid && size > wal_header {
+		return h, corrupt("the log of " + p.path + " has a damaged header")
+	}
+	return h, nil
+}
+
+fn (p *Pager) frame_checksum(chain u32, head []u8, page []u8) u32 {
+	b := make([]u8, 24)
+	put_u32(b, 0, chain)
+	copy(b[4:], head[:16])
+	put_u32(b, 20, get_u32(page, 0))
+	return crc32.checksum(b, p.crc)
+}
+
+// Rebuilds the index from the frames up to the last complete commit.
+fn (p *Pager) recover(head WalHeader) error {
+	p.salt = head.salt
+	p.has_header = true
+	step := p.page_size + frame_header
+	buf := make([]u8, step)
+	page := buf[frame_header:]
+	pages := []u32{}
+	ends := []u32{}
+	var chain u32
+	committed := 0
+	for at := wal_header; ; at += step {
+		n := p.wal.read_at(buf, at) catch err { return io_error(err, "read the log") }
+		if n < step || get_u64(buf, 8) != p.salt {
+			break
+		}
+		no := get_u32(buf, 0)
+		sum := p.frame_checksum(chain, buf, page)
+		if sum != get_u32(buf, 16) || check_page(p.crc, page, no) != nil {
+			break
+		}
+		chain = sum
+		pages = append(pages, no)
+		ends = append(ends, get_u32(buf, 4))
+		if get_u32(buf, 4) != 0 {
+			committed = len(pages)
+			p.chain = chain
+		}
+	}
+	p.frame_pages = pages[:committed]
+	p.frame_ends = ends[:committed]
+	for i, no := range p.frame_pages {
+		p.shards[no & shard_mask].add_version(no, u32(i + 1), nil)
+	}
+	p.frames = u32(committed)
+	if committed > 0 && !p.opts.read_only && p.opts.sync != .off {
+		// The commits may have been written by a process that died before it synced them.
+		p.wal.datasync() catch err { return io_error(err, "sync the log") }
+	}
+	return nil
+}
+
+// Starts the log over if the database file has all of it and nobody reads it.
+fn (p *Pager) restart_wal() void {
+	p.mu.lock()
+	defer p.mu.unlock()
+	if p.frames == 0 || p.backfilled != p.frames {
+		return
+	}
+	for r := p.readers; r != nil; r = r.next {
+		if r.read_mark != 0 && !r.is_expired.load() {
+			return
+		}
+	}
+	for _, sh := range p.shards {
+		sh.mu.lock()
+		sh.clear_versions()
+		sh.mu.unlock()
+	}
+	p.frames = 0
+	p.backfilled = 0
+	p.generation++
+	p.frame_pages = p.frame_pages[:0]
+	p.frame_ends = p.frame_ends[:0]
+	p.has_header = false
+	p.salt = rand.next_u64()
+	p.chain = 0
+}
+
+fn (p *Pager) write_wal_header() error {
+	is_first := (p.wal.size() catch err { return err }) == 0
+	b := make([]u8, wal_header)
+	copy(b, wal_magic)
+	put_u32(b, 8, u32(p.page_size))
+	put_u32(b, 12, p.meta.page_count)
+	put_u64(b, 16, p.db_id)
+	put_u64(b, 24, p.salt)
+	put_u32(b, 32, crc32.checksum(b[:32], p.crc))
+	try p.wal.write_at(b, 0)
+	if p.opts.sync != .off {
+		try p.wal.datasync()
+		if is_first {
+			try p.vfs.sync_parent(p.wal_path())
+		}
+	}
+	p.has_header = true
+	return nil
+}
+
+// Appends the pages as one commit and publishes it. The caller holds the gate.
+fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
+	if p.broken != nil {
+		return p.broken
+	}
+	p.restart_wal()
+	if !p.has_header {
+		p.write_wal_header() catch err {
+			// A half-written header must not be followed by frames.
+			p.broken = io_error(err, "a write to the log failed earlier; reopen the database")
+			return io_error(err, "start the log")
+		}
+	}
+	step := p.page_size + frame_header
+	total := len(numbers)
+	chain := p.chain
+	batch := write_batch
+	if total < batch {
+		batch = total
+	}
+	buf := make([]u8, batch * step)
+	for start := 0; start < total; start += batch {
+		n := total - start
+		if n > batch {
+			n = batch
+		}
+		for i := range n {
+			b := buf[i * step:(i + 1) * step]
+			put_u32(b, 0, numbers[start + i])
+			put_u32(b, 4, 0)
+			if start + i == total - 1 {
+				put_u32(b, 4, meta.page_count)
+			}
+			put_u64(b, 8, p.salt)
+			chain = p.frame_checksum(chain, b, pages[start + i])
+			put_u32(b, 16, chain)
+			copy(b[frame_header:], pages[start + i])
+		}
+		p.wal.write_at(buf[:n * step], p.frame_offset(p.frames + u32(start) + 1)) catch err {
+			p.discard_tail(err)
+			return io_error(err, "write the log")
+		}
+	}
+	if p.opts.sync == .full {
+		p.wal.datasync() catch err {
+			// The kernel may have dropped the data, so the state of the file is unknown.
+			p.broken = io_error(err, "a sync of the log failed earlier; reopen the database")
+			return io_error(err, "sync the log")
+		}
+	}
+	p.chain = chain
+	for i, no := range numbers {
+		p.frame_pages = append(p.frame_pages, no)
+		var end u32
+		if i == total - 1 {
+			end = meta.page_count
+		}
+		p.frame_ends = append(p.frame_ends, end)
+		sh := p.shards[no & shard_mask]
+		sh.mu.lock()
+		sh.add_version(no, p.frames + u32(i) + 1, pages[i])
+		sh.mu.unlock()
+	}
+	p.mu.lock()
+	p.frames += u32(total)
+	p.meta = meta
+	pending := i64(p.frames - p.backfilled)
+	p.mu.unlock()
+	if pending >= p.opts.checkpoint_pages {
+		// The commit is safe in the log. If this fails, a later checkpoint copies the same pages again.
+		_, _ = p.checkpoint_locked()
+	}
+	return nil
+}
+
+// Removes frames of a commit that could not be written completely.
+fn (p *Pager) discard_tail(cause error) void {
+	p.wal.truncate(p.frame_offset(p.frames + 1)) catch {
+		p.broken = io_error(cause, "a write to the log failed earlier; reopen the database")
+	}
+}

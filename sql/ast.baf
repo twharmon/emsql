@@ -1,0 +1,331 @@
+import (
+	"emsql/types"
+)
+
+pub type Expr enum {
+	literal(types.Value)
+	column(*Column)
+	param(i64) // from 0
+	unary(*Unary)
+	binary(*Binary)
+	is_null(*IsNull)
+	between(*Between)
+	in_list(*InList)
+	in_query(*InQuery)
+	exists(*Select)
+	subquery(*Select)
+	like(*Like)
+	case_when(*Case)
+	cast(*Cast)
+	call(*Call)
+}
+
+pub type Column struct {
+	pub table  str // as written, or ""
+	pub name   str
+	// Set for the columns of *, which have a place even if their names repeat:
+	// the number of the source from 1, and the column from 0.
+	pub source i64
+	pub index  i64
+}
+
+pub type UnaryOp enum { neg, not }
+
+pub type Unary struct {
+	pub op    UnaryOp
+	pub value Expr
+}
+
+pub type BinaryOp enum {
+	any_of, all_of, eq, ne, lt, le, gt, ge
+	is_same      // IS NOT DISTINCT FROM
+	is_different // IS DISTINCT FROM
+	add, sub, mul, div, mod, concat
+}
+
+pub fn (op BinaryOp) sql() str {
+	switch op {
+	case .any_of: return "OR"
+	case .all_of: return "AND"
+	case .eq: return "="
+	case .ne: return "<>"
+	case .lt: return "<"
+	case .le: return "<="
+	case .gt: return ">"
+	case .ge: return ">="
+	case .is_same: return "IS NOT DISTINCT FROM"
+	case .is_different: return "IS DISTINCT FROM"
+	case .add: return "+"
+	case .sub: return "-"
+	case .mul: return "*"
+	case .div: return "/"
+	case .mod: return "%"
+	case .concat: return "||"
+	}
+}
+
+pub type Binary struct {
+	pub op    BinaryOp
+	pub left  Expr
+	pub right Expr
+}
+
+pub type IsNull struct {
+	pub value      Expr
+	pub is_negated bool
+}
+
+pub type Between struct {
+	pub value      Expr
+	pub low        Expr
+	pub high       Expr
+	pub is_negated bool
+}
+
+pub type InList struct {
+	pub value      Expr
+	pub items      []Expr
+	pub is_negated bool
+}
+
+pub type InQuery struct {
+	pub value      Expr
+	pub query      *Select
+	pub is_negated bool
+}
+
+pub type Like struct {
+	pub value      Expr
+	pub pattern    Expr
+	pub escape     *Expr
+	pub is_negated bool
+	// ILIKE
+	pub any_case   bool
+}
+
+pub type When struct {
+	pub test   Expr
+	pub result Expr
+}
+
+pub type Case struct {
+	pub operand   *Expr
+	pub whens     []When
+	pub otherwise *Expr
+}
+
+pub type Cast struct {
+	pub value  Expr
+	pub target types.Type
+}
+
+pub type Call struct {
+	pub name        str // in lower case
+	pub args        []Expr
+	pub is_star     bool
+	pub is_distinct bool
+}
+
+pub type Item struct {
+	pub value    Expr
+	pub alias    str
+	// * or table.*
+	pub is_star  bool
+	pub table    str
+	// The expression as written, which names the column when there is no alias.
+	pub text     str
+}
+
+pub type Join enum { cross, inner, left }
+
+pub type Source struct {
+	pub table str // or a query
+	pub query *Select
+	pub alias str
+	// How this source joins those before it.
+	pub join  Join
+	pub on    *Expr
+	pub using []str
+}
+
+pub type Core struct {
+	pub is_distinct bool
+	pub items       []Item
+	pub from        []Source
+	pub where       *Expr
+	pub group_by    []Expr
+	pub having      *Expr
+	// VALUES (...), (...) instead of the above.
+	pub values      [][]Expr
+}
+
+pub type Nulls enum { standard, first, last }
+
+pub type OrderTerm struct {
+	pub value      Expr
+	pub descending bool
+	pub nulls      Nulls
+}
+
+pub type Cte struct {
+	pub name    str
+	pub columns []str
+	pub query   *Select
+}
+
+pub type Select struct {
+	pub ctes     []Cte
+	pub cores    []Core
+	// union_all[i] says how cores[i + 1] is added.
+	pub union_all []bool
+	pub order_by []OrderTerm
+	pub limit    *Expr
+	pub offset   *Expr
+}
+
+pub type Assignment struct {
+	pub column str
+	pub value  Expr
+}
+
+pub type Conflict struct {
+	pub columns     []str // empty for any constraint
+	pub is_update   bool
+	pub assignments []Assignment
+	pub where       *Expr
+}
+
+pub type Insert struct {
+	pub table      str
+	pub alias      str
+	pub columns    []str
+	pub query      *Select // nil for DEFAULT VALUES
+	pub conflict   *Conflict
+	pub returning  []Item
+	// OVERRIDING SYSTEM VALUE
+	pub overriding bool
+}
+
+pub type Update struct {
+	pub table       str
+	pub alias       str
+	pub assignments []Assignment
+	pub where       *Expr
+	pub returning   []Item
+}
+
+pub type Delete struct {
+	pub table     str
+	pub alias     str
+	pub where     *Expr
+	pub returning []Item
+}
+
+pub type Identity enum { none, always, by_default }
+
+pub type ColumnDef struct {
+	pub name       str
+	pub kind       types.Type
+	pub not_null   bool
+	pub default_to *Expr
+	pub identity   Identity
+}
+
+pub type Action enum { no_action, restrict, cascade, set_null }
+
+pub fn (a Action) sql() str {
+	switch a {
+	case .no_action: return "NO ACTION"
+	case .restrict: return "RESTRICT"
+	case .cascade: return "CASCADE"
+	case .set_null: return "SET NULL"
+	}
+}
+
+pub type UniqueDef struct {
+	pub name               str
+	pub columns            []str
+	pub nulls_not_distinct bool
+}
+
+pub type ForeignKey struct {
+	pub name      str
+	pub columns   []str
+	pub parent    str
+	pub parent_columns []str // empty for the primary key
+	pub on_delete Action
+	pub on_update Action
+}
+
+pub type CheckDef struct {
+	pub name str
+	pub test Expr
+}
+
+pub type CreateTable struct {
+	pub name          str
+	pub if_not_exists bool
+	pub columns       []ColumnDef
+	pub primary_key   []str
+	pub uniques       []UniqueDef
+	pub foreign_keys  []ForeignKey
+	pub checks        []CheckDef
+}
+
+pub type CreateIndex struct {
+	pub name               str
+	pub if_not_exists      bool
+	pub is_unique          bool
+	pub table              str
+	pub columns            []str
+	pub nulls_not_distinct bool
+	pub where              *Expr
+}
+
+pub type Drop struct {
+	pub name      str
+	pub if_exists bool
+}
+
+pub type AlterKind enum { add_column, drop_column, rename_column, rename_table, restart_identity }
+
+pub type AlterTable struct {
+	pub table    str
+	pub kind     AlterKind
+	pub column   str
+	pub new_name str
+	// The next value of an identity column.
+	pub number   i64
+	// For ADD COLUMN: a table definition with the one column and its constraints.
+	pub addition *CreateTable
+}
+
+pub type Statement enum {
+	select(*Select)
+	insert(*Insert)
+	update(*Update)
+	delete(*Delete)
+	create_table(*CreateTable)
+	create_index(*CreateIndex)
+	drop_table(*Drop)
+	drop_index(*Drop)
+	alter_table(*AlterTable)
+	explain(*Parsed)
+	vacuum
+	checkpoint
+	integrity_check
+	begin
+	commit
+	rollback
+	defer_constraints(bool) // SET CONSTRAINTS ALL DEFERRED, or IMMEDIATE
+}
+
+// Parsed is a statement with what is known about its parameters.
+pub type Parsed struct {
+	pub statement   Statement
+	pub param_count i64
+	// The name of each parameter, or nil if they are numbered.
+	pub param_names []str
+	// The statement as written.
+	pub text        str
+}

@@ -1,0 +1,320 @@
+import (
+	"emsql/dberr"
+	"emsql/engine"
+	"emsql/types"
+	"iter"
+	"strconv"
+	"time"
+)
+
+// Column names the result column of a struct field. Attach it with `@emsql.col`.
+pub attr type Column struct {
+	pub name str
+}
+
+// Reads a field from the result column with this name instead of the field's
+// own name. With "-" the field is left alone.
+pub attr fn col(name str) Column {
+	if name == "" {
+		panic("a column needs a name")
+	}
+	return Column{name: name}
+}
+
+type NamedArg struct {
+	name  str
+	value any
+}
+
+// Returns an argument for the parameter `:name`.
+pub fn named(name str, value any) any {
+	return NamedArg{name: name, value: value}
+}
+
+fn to_params(p *engine.Prepared, args []any) ([]Value, error) {
+	names := p.param_names()
+	out := make([]Value, len(args))
+	if len(names) == 0 {
+		for i, a := range args {
+			switch type a {
+			case NamedArg: return nil, dberr.new(.misuse, "the statement has no named parameters")
+			default:
+			}
+			out[i] = try to_value(a, "$" + strconv.itoa(i + 1))
+		}
+		return out, nil
+	}
+	if len(args) != len(names) {
+		return nil, dberr.new(.misuse, "the statement has " + strconv.itoa(len(names)) + " named parameters but got " + strconv.itoa(len(args)) + " values")
+	}
+	is_set := make([]bool, len(names))
+	for _, a := range args {
+		arg := unbox<NamedArg>(a) or {
+			return nil, dberr.new(.misuse, "the statement has named parameters; pass them with emsql.named")
+		}
+		at := -1
+		for i, n := range names {
+			if n == arg.name {
+				at = i
+			}
+		}
+		if at < 0 {
+			return nil, dberr.new(.misuse, "the statement has no parameter :" + arg.name)
+		}
+		if is_set[at] {
+			return nil, dberr.new(.misuse, "the parameter :" + arg.name + " is given twice")
+		}
+		is_set[at] = true
+		out[at] = try to_value(arg.value, ":" + arg.name)
+	}
+	return out, nil
+}
+
+fn check_value(v Value, name str) (Value, error) {
+	switch v {
+	case .text(s):
+		if !types.is_utf8(s) {
+			return .null, dberr.new(.type_mismatch, "parameter " + name + " is not valid UTF-8; pass a []u8 for a BLOB")
+		}
+	case .real(f):
+		if f - f != 0.0 {
+			return .null, dberr.new(.out_of_range, "parameter " + name + " is not a finite number")
+		}
+		if f == 0.0 {
+			return .real(0.0), nil
+		}
+	default:
+	}
+	return v, nil
+}
+
+// Converts an argument. Pointers stand for values that can be NULL.
+fn to_value(a any, name str) (Value, error) {
+	switch type v := a {
+	case nil: return .null, nil
+	case i64: return .integer(v), nil
+	case str: return check_value(.text(v), name)
+	case bool: return .boolean(v), nil
+	case f64: return check_value(.real(v), name)
+	case []u8:
+		if v == nil {
+			return .null, nil
+		}
+		copy_of := make([]u8, len(v))
+		copy(copy_of, v)
+		return .blob(copy_of), nil
+	case time.Time:
+		ns := v.unix_nano()
+		if v.unix() > 9223372035 || v.unix() < -9223372035 {
+			return .null, dberr.new(.out_of_range, "parameter " + name + " is outside the range of TIMESTAMP")
+		}
+		return .timestamp(ns), nil
+	case Value: return check_value(v, name)
+	case i32: return .integer(i64(v)), nil
+	case i16: return .integer(i64(v)), nil
+	case i8: return .integer(i64(v)), nil
+	case u8: return .integer(i64(v)), nil
+	case u16: return .integer(i64(v)), nil
+	case u32: return .integer(i64(v)), nil
+	case u64:
+		if v > 9223372036854775807 {
+			return .null, dberr.new(.out_of_range, "parameter " + name + " does not fit in INTEGER")
+		}
+		return .integer(i64(v)), nil
+	case f32: return check_value(.real(f64(v)), name)
+	case *i64: return from_pointer(v, name)
+	case *str: return from_pointer(v, name)
+	case *bool: return from_pointer(v, name)
+	case *f64: return from_pointer(v, name)
+	case *time.Time: return from_pointer(v, name)
+	case *i32: return from_pointer(v, name)
+	case *u32: return from_pointer(v, name)
+	case *u64: return from_pointer(v, name)
+	case NamedArg: return .null, dberr.new(.misuse, "the statement has no named parameters")
+	default: return .null, dberr.new(.type_mismatch, "parameter " + name + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
+	}
+}
+
+fn from_pointer<T>(p *T, name str) (Value, error) {
+	if p == nil {
+		return .null, nil
+	}
+	return to_value(any(*p), name)
+}
+
+fn scan_error(v Value, column str, want str) error {
+	return &dberr.Error{code: .type_mismatch, message: "column " + column + " is " + v.type_of().sql() + ", which does not fit " + want, column: column}
+}
+
+// Stores v in dst, converting only where nothing is lost.
+fn scan_value<T>(dst *T, v Value, column str) error {
+	comptime if is_same<T, Value>() {
+		*dst = v
+		return nil
+	} else {
+	comptime if is_ptr<T>() {
+		if v.is_null() {
+			*dst = nil
+			return nil
+		}
+		p := new(elem_of<T>)
+		try scan_value(p, v, column)
+		*dst = p
+		return nil
+	} else {
+	if v.is_null() {
+		return &dberr.Error{code: .type_mismatch, message: "column " + column + " is NULL; use a pointer or emsql.Value for it", column: column}
+	}
+	comptime if is_same<T, str>() {
+		switch v {
+		case .text(s):
+			*dst = s
+			return nil
+		default: return scan_error(v, column, "str")
+		}
+	} else {
+	comptime if is_bool<T>() {
+		switch v {
+		case .boolean(b):
+			*dst = b
+			return nil
+		default: return scan_error(v, column, "bool")
+		}
+	} else {
+	comptime if is_int<T>() {
+		switch v {
+		case .integer(n):
+			out := T(n)
+			if i64(out) != n || n < 0 && out > T(0) {
+				return dberr.new(.out_of_range, "column " + column + " holds " + strconv.itoa(n) + ", which does not fit the integer type")
+			}
+			*dst = out
+			return nil
+		default: return scan_error(v, column, "an integer")
+		}
+	} else {
+	comptime if is_float<T>() {
+		switch v {
+		case .real(f):
+			*dst = T(f)
+			return nil
+		case .integer(n):
+			if types.compare_integer_real(n, f64(n)) == 0 {
+				*dst = T(n)
+				return nil
+			}
+		default:
+		}
+		return scan_error(v, column, "a float")
+	} else {
+	comptime if is_same<T, time.Time>() {
+		switch v {
+		case .timestamp(ns):
+			*dst = time.unix_nano(ns)
+			return nil
+		default: return scan_error(v, column, "time.Time")
+		}
+	} else {
+	comptime if is_same<T, []u8>() {
+		switch v {
+		case .blob(b):
+			*dst = b
+			return nil
+		default: return scan_error(v, column, "[]u8")
+		}
+	} else {
+		return dberr.new(.type_mismatch, "column " + column + " cannot be read into a field of this type")
+	} } } } } } } }
+}
+
+// Reads rows into values of type T.
+type Scanner<T> struct {
+	columns []str
+	places  []i64 // for each field its result column, or -1
+}
+
+fn new_scanner<T>(rows *engine.Rows) (*Scanner<T>, error) {
+	s := &Scanner<T>{columns: column_names(rows)}
+	comptime if is_struct<T>() && !is_same<T, time.Time>() {
+		comptime for f := range fields_of<T>() {
+			name := f.name
+			comptime if f.has_attr<Column>() {
+				name = f.attr<Column>().name
+			}
+			at := -1
+			if name != "-" {
+				at = find_column(s.columns, name)
+				if at < 0 {
+					return nil, dberr.new(.schema, "the result has no column " + name + ", which the struct wants")
+				}
+			}
+			s.places = append(s.places, at)
+		}
+	} else {
+		if len(s.columns) != 1 {
+			return nil, dberr.new(.schema, "the result has " + strconv.itoa(len(s.columns)) + " columns; read them into a struct")
+		}
+	}
+	return s, nil
+}
+
+fn (s *Scanner<T>) scan(dst *T, row []Value) error {
+	comptime if is_struct<T>() && !is_same<T, time.Time>() {
+		i := 0
+		comptime for f := range fields_of<T>() {
+			if s.places[i] >= 0 {
+				try scan_value(f.ptr(dst), row[s.places[i]], s.columns[s.places[i]])
+			}
+			i++
+		}
+		return nil
+	} else {
+		return scan_value(dst, row[0], s.columns[0])
+	}
+}
+
+// Returns the rows of a statement as values of type T: a struct whose fields are
+// found by name (see `col`), or one plain value for results with one column.
+//
+// Fields can be integers, floats, bool, str, []u8, time.Time and Value, and
+// pointers to them for columns that can be NULL.
+pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
+	return yield => {
+		rows := try tx.start(statement, args)
+		s := try new_scanner<T>(rows)
+		for {
+			row := try rows.next()
+			if row == nil {
+				return nil
+			}
+			var out T
+			try s.scan(&out, row)
+			if !yield(out) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+// Returns the first row, or `err_no_rows()`.
+pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
+	var out T
+	rows := try tx.start(statement, args)
+	s := try new_scanner<T>(rows)
+	row := try rows.next()
+	if row == nil {
+		return out, dberr.new(.no_rows, "the query returned no rows")
+	}
+	try s.scan(&out, row)
+	return out, nil
+}
+
+// Returns all rows.
+pub fn query_all<T>(tx *Tx, statement str, args ...any) ([]T, error) {
+	out := []T{}
+	try for v := range query<T>(tx, statement, ...args) {
+		out = append(out, v)
+	}
+	return out, nil
+}

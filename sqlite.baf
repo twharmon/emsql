@@ -1,0 +1,273 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/types"
+	"strconv"
+	"strings"
+)
+
+type Incoming struct {
+	table *sql.SqliteTable
+	rows  []sql.SqliteRows
+}
+
+// Imports a script written by `sqlite3 file .dump` in one transaction. Returns
+// what could not be translated.
+//
+// Declared types decide the column types, as long as all values fit: a DATETIME
+// column with other texts becomes TEXT, for example. A table without a primary key
+// gets a column `rowid`. Views and triggers are left out.
+pub fn (db *DB) import_sqlite(dump str) ([]str, error) {
+	notes := []str{}
+	tables := []*Incoming{}
+	by_name := make(map[str]*Incoming)
+	indexes := []*sql.CreateIndex{}
+	sequences := []sql.SqliteSequence{}
+	for _, statement := range try sql.parse_sqlite(dump) {
+		switch statement {
+		case .table(t):
+			i := &Incoming{table: t}
+			tables = append(tables, i)
+			by_name[strings.to_lower(t.def.name)] = i
+		case .rows(r):
+			i := by_name[strings.to_lower(r.table)] or nil
+			if i == nil {
+				return nil, dberr.new(.schema, "the dump has rows for " + r.table + " before its CREATE TABLE")
+			}
+			i.rows = append(i.rows, r)
+		case .index(i): indexes = append(indexes, i)
+		case .sequence(s): sequences = append(sequences, s)
+		case .skipped(text): notes = append(notes, "left out: " + text)
+		}
+	}
+	try db.write(tx => {
+		try tx.exec("SET CONSTRAINTS ALL DEFERRED")
+		for _, i := range tables {
+			for _, n := range i.table.notes {
+				notes = append(notes, i.table.def.name + ": left out " + n)
+			}
+			notes = try import_table(tx, i, indexes, notes)
+		}
+		for _, index := range indexes {
+			tx.exec(sql.print_create_index(index)) catch err {
+				notes = append(notes, "left out: index " + index.name + ", because " + reason(err))
+				continue
+			}
+		}
+		for _, s := range sequences {
+			t := tx.txn.schema.find(s.table)
+			if t != nil && t.identity >= 0 && s.last < 9223372036854775807 && s.last >= try tx.txn.next_identity(t) {
+				try tx.exec("ALTER TABLE " + sql.quote_name(t.name) + " ALTER COLUMN " + sql.quote_name(t.columns[t.identity].name) + " RESTART WITH " + strconv.itoa(s.last + 1))
+			}
+		}
+		return nil
+	})
+	return notes, nil
+}
+
+fn reason(err error) str {
+	return strings.trim_prefix(err.error(), "emsql: ")
+}
+
+fn place_of(def *sql.CreateTable, name str) i64 {
+	for i, c := range def.columns {
+		if strings.equal_fold(c.name, name) {
+			return i
+		}
+	}
+	return -1
+}
+
+fn import_table(tx *Tx, in *Incoming, indexes []*sql.CreateIndex, notes []str) ([]str, error) {
+	def := in.table.def
+	rows := [][]Value{}
+	for _, group := range in.rows {
+		for _, values := range group.rows {
+			if len(group.columns) == 0 {
+				if len(values) != len(def.columns) {
+					return nil, dberr.new(.schema, "a row of " + def.name + " has " + strconv.itoa(len(values)) + " values for " + strconv.itoa(len(def.columns)) + " columns")
+				}
+				rows = append(rows, values)
+				continue
+			}
+			row := make([]Value, len(def.columns))
+			for i, name := range group.columns {
+				at := place_of(def, name)
+				if at < 0 || i >= len(values) {
+					return nil, dberr.new(.schema, "a row of " + def.name + " does not fit its columns")
+				}
+				row[at] = values[i]
+			}
+			rows = append(rows, row)
+		}
+	}
+	for i, c := range def.columns {
+		kind := best_type(c.kind, rows, i)
+		if kind == .any {
+			// Keys need a type. INTEGER is a fair guess for a column without values.
+			is_key := false
+			for _, name := range def.primary_key {
+				is_key = is_key || strings.equal_fold(name, c.name)
+			}
+			if is_key {
+				return nil, dberr.new(.type_mismatch, "column " + def.name + "." + c.name + " is part of the primary key but has values of different types")
+			}
+		}
+		if kind != c.kind {
+			if c.kind != .any {
+				notes = append(notes, def.name + "." + c.name + " became " + kind.sql() + ", because its values do not fit " + c.kind.sql())
+			}
+			def.columns[i].kind = kind
+		}
+		for _, row := range rows {
+			v, _ := from_sqlite(row[i], kind)
+			row[i] = v
+		}
+		if d := c.default_to; d != nil {
+			switch *d {
+			case .literal(v):
+				fresh, ok := from_sqlite(v, kind)
+				if ok {
+					e := sql.Expr.literal(fresh)
+					def.columns[i].default_to = &e
+				} else {
+					def.columns[i].default_to = nil
+					notes = append(notes, def.name + ": left out the default of " + c.name)
+				}
+			default:
+			}
+		}
+	}
+	if len(def.primary_key) == 0 {
+		name := "rowid"
+		for place_of(def, name) >= 0 {
+			name = "_" + name
+		}
+		def.columns = append(def.columns, sql.ColumnDef{name: name, kind: .integer, identity: .by_default})
+		def.primary_key = []str{name}
+		notes = append(notes, def.name + ": added a primary key " + name)
+	}
+	notes = try create_what_works(tx, def, notes)
+
+	columns := ""
+	places := ""
+	n := 0
+	for i, c := range def.columns {
+		if len(rows) > 0 && i >= len(rows[0]) {
+			break
+		}
+		if i > 0 {
+			columns += ", "
+			places += ", "
+		}
+		columns += sql.quote_name(c.name)
+		n++
+		places += "$" + strconv.itoa(n)
+	}
+	insert := "INSERT INTO " + sql.quote_name(def.name) + " (" + columns + ") VALUES (" + places + ")"
+	for _, row := range rows {
+		args := make([]any, len(row))
+		for i, v := range row {
+			args[i] = v
+		}
+		try tx.exec(insert, ...args)
+	}
+	return notes, nil
+}
+
+// Creates a table, without the parts of its definition that do not fit.
+fn create_what_works(tx *Tx, def *sql.CreateTable, notes []str) ([]str, error) {
+	_, err := tx.exec(sql.print_create_table(def))
+	if err == nil {
+		return notes, nil
+	}
+	works := () => {
+		_, failed := tx.exec(sql.print_create_table(def))
+		if failed == nil {
+			_, failed = tx.exec("DROP TABLE " + sql.quote_name(def.name))
+		}
+		return failed
+	}
+	checks := def.checks
+	keys := def.foreign_keys
+	def.checks = nil
+	def.foreign_keys = nil
+	defaults := make([]*sql.Expr, len(def.columns))
+	for i, c := range def.columns {
+		defaults[i] = c.default_to
+		def.columns[i].default_to = nil
+	}
+	if works() != nil {
+		return nil, err
+	}
+	for i, d := range defaults {
+		if d != nil {
+			def.columns[i].default_to = d
+			if failed := works(); failed != nil {
+				def.columns[i].default_to = nil
+				notes = append(notes, def.name + ": left out the default of " + def.columns[i].name + ", because " + reason(failed))
+			}
+		}
+	}
+	for _, c := range checks {
+		before := def.checks
+		def.checks = append(append([]sql.CheckDef{}, ...before), c)
+		if failed := works(); failed != nil {
+			def.checks = before
+			notes = append(notes, def.name + ": left out CHECK (" + sql.print_expr(c.test) + "), because " + reason(failed))
+		}
+	}
+	for _, k := range keys {
+		before := def.foreign_keys
+		def.foreign_keys = append(append([]sql.ForeignKey{}, ...before), k)
+		if failed := works(); failed != nil {
+			def.foreign_keys = before
+			notes = append(notes, def.name + ": left out the foreign key to " + k.parent + ", because " + reason(failed))
+		}
+	}
+	_ = try tx.exec(sql.print_create_table(def))
+	return notes, nil
+}
+
+// Returns the declared type if all values fit it, or else the type that they have.
+fn best_type(declared types.Type, rows [][]Value, column i64) types.Type {
+	for _, kind := range []types.Type{declared, .integer, .real, .text, .blob} {
+		fits := kind != .any
+		for _, row := range rows {
+			if !fits {
+				break
+			}
+			_, ok := from_sqlite(row[column], kind)
+			fits = ok
+		}
+		if fits {
+			if declared == .any && len(rows) == 0 {
+				return .any
+			}
+			return kind
+		}
+	}
+	return .any
+}
+
+fn from_sqlite(v Value, kind types.Type) (Value, bool) {
+	switch v {
+	case .integer(n):
+		if kind == .boolean {
+			return .boolean(n == 1), n == 0 || n == 1
+		}
+	case .text(s):
+		if kind == .timestamp {
+			ns, err := types.parse_timestamp(s)
+			if err != nil {
+				return v, false
+			}
+			return .timestamp(ns), true
+		}
+	default:
+	}
+	if v.is_null() || kind == .any {
+		return v, true
+	}
+	return types.coerce(v, kind)
+}

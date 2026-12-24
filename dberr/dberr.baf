@@ -1,0 +1,117 @@
+//! The structured errors that every layer of emsql returns.
+
+// What went wrong. The constraint codes also match `constraint`.
+pub type Code enum {
+	internal
+	syntax
+	schema
+	type_mismatch
+	constraint
+	not_null
+	unique
+	check
+	foreign_key
+	out_of_range
+	corrupt
+	timeout
+	locked
+	io
+	read_only
+	too_big
+	no_rows
+	misuse
+	unsupported
+}
+
+// Error is the error type of emsql. Fields that do not apply are empty.
+pub type Error struct {
+	pub code       Code
+	pub message    str
+	pub table      str
+	pub column     str
+	pub constraint str
+	pub cause      error
+}
+
+pub fn (e *Error) error() str {
+	if e.cause != nil {
+		return "emsql: " + e.message + ": " + e.cause.error()
+	}
+	return "emsql: " + e.message
+}
+
+pub fn (e *Error) unwrap() error {
+	return e.cause
+}
+
+// Makes `errors.is(err, err_unique())` and its siblings work.
+pub fn (e *Error) is(target error) bool {
+	s := unbox<*Sentinel>(target) or { return false }
+	return e.code == s.code || s.code == .constraint && is_constraint(e.code)
+}
+
+pub fn is_constraint(code Code) bool {
+	return code == .constraint || code == .not_null || code == .unique || code == .check || code == .foreign_key
+}
+
+// Sentinel stands for all errors with one code.
+pub type Sentinel struct {
+	code Code
+	text str
+}
+
+pub fn (s *Sentinel) error() str {
+	return "emsql: " + s.text
+}
+
+var constraint_sentinel = Sentinel{code: .constraint, text: "constraint violated"}
+var not_null_sentinel = Sentinel{code: .not_null, text: "NOT NULL constraint violated"}
+var unique_sentinel = Sentinel{code: .unique, text: "UNIQUE constraint violated"}
+var check_sentinel = Sentinel{code: .check, text: "CHECK constraint violated"}
+var foreign_key_sentinel = Sentinel{code: .foreign_key, text: "FOREIGN KEY constraint violated"}
+var type_sentinel = Sentinel{code: .type_mismatch, text: "type mismatch"}
+var range_sentinel = Sentinel{code: .out_of_range, text: "value out of range"}
+var corrupt_sentinel = Sentinel{code: .corrupt, text: "database is corrupt"}
+var timeout_sentinel = Sentinel{code: .timeout, text: "timed out"}
+var locked_sentinel = Sentinel{code: .locked, text: "database is locked by another process"}
+var read_only_sentinel = Sentinel{code: .read_only, text: "transaction is read-only"}
+var no_rows_sentinel = Sentinel{code: .no_rows, text: "no rows"}
+var syntax_sentinel = Sentinel{code: .syntax, text: "syntax error"}
+var schema_sentinel = Sentinel{code: .schema, text: "schema error"}
+
+// Matches every violated constraint: NOT NULL, UNIQUE, CHECK and FOREIGN KEY.
+pub fn err_constraint() error { return &constraint_sentinel }
+
+pub fn err_not_null() error { return &not_null_sentinel }
+
+pub fn err_unique() error { return &unique_sentinel }
+
+pub fn err_check() error { return &check_sentinel }
+
+pub fn err_foreign_key() error { return &foreign_key_sentinel }
+
+pub fn err_type_mismatch() error { return &type_sentinel }
+
+pub fn err_out_of_range() error { return &range_sentinel }
+
+pub fn err_corrupt() error { return &corrupt_sentinel }
+
+pub fn err_timeout() error { return &timeout_sentinel }
+
+pub fn err_locked() error { return &locked_sentinel }
+
+pub fn err_read_only() error { return &read_only_sentinel }
+
+pub fn err_no_rows() error { return &no_rows_sentinel }
+
+pub fn err_syntax() error { return &syntax_sentinel }
+
+pub fn err_schema() error { return &schema_sentinel }
+
+pub fn new(code Code, message str) error {
+	return &Error{code: code, message: message}
+}
+
+pub fn wrap(code Code, cause error, message str) error {
+	return &Error{code: code, message: message, cause: cause}
+}

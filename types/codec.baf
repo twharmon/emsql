@@ -1,0 +1,292 @@
+import (
+	"emsql/dberr"
+	"strings"
+	"unsafe"
+)
+
+// Keys: each value is a tag and bytes that sort like the value does, and the
+// end of a value can be told from its bytes. So a key of several columns sorts
+// column by column, and can be decoded again.
+const tag_null u8 = 1
+const tag_false u8 = 2
+const tag_true u8 = 3
+const tag_integer u8 = 4
+const tag_real u8 = 5
+const tag_timestamp u8 = 6
+const tag_text u8 = 7
+const tag_blob u8 = 8
+// Larger than any tag.
+pub const key_end u8 = 0xff
+
+const sign_bit u64 = 0x8000000000000000
+
+fn compare_bytes(a []u8, b []u8) i64 {
+	return strings.compare(unsafe.str_from_bytes(a), unsafe.str_from_bytes(b))
+}
+
+fn append_u64_be(dst []u8, v u64) []u8 {
+	return append(dst, u8(v >> 56), u8(v >> 48), u8(v >> 40), u8(v >> 32), u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
+}
+
+fn u64_be(b []u8) u64 {
+	_ = b[7]
+	return u64(b[0]) << 56 | u64(b[1]) << 48 | u64(b[2]) << 40 | u64(b[3]) << 32 | u64(b[4]) << 24 | u64(b[5]) << 16 | u64(b[6]) << 8 | u64(b[7])
+}
+
+// A zero byte becomes 00 ff, and 00 01 ends the value.
+fn append_escaped(dst []u8, b []u8) []u8 {
+	start := 0
+	for i := range len(b) {
+		if b[i] == 0 {
+			dst = append(dst, ...b[start:i + 1])
+			dst = append(dst, 0xff)
+			start = i + 1
+		}
+	}
+	dst = append(dst, ...b[start:])
+	return append(dst, 0, 1)
+}
+
+// Appends v to a key.
+pub fn append_key(dst []u8, v Value) []u8 {
+	switch v {
+	case .null: return append(dst, tag_null)
+	case .boolean(b):
+		if b {
+			return append(dst, tag_true)
+		}
+		return append(dst, tag_false)
+	case .integer(n): return append_u64_be(append(dst, tag_integer), u64(n) ^ sign_bit)
+	case .timestamp(n): return append_u64_be(append(dst, tag_timestamp), u64(n) ^ sign_bit)
+	case .real(f):
+		if f == 0.0 {
+			f = 0.0
+		}
+		bits := unsafe.bit_cast<u64, f64>(f)
+		if bits == sign_bit {
+			bits = 0
+		}
+		if bits & sign_bit != 0 {
+			bits = bits ^ 0xffffffffffffffff
+		} else {
+			bits = bits ^ sign_bit
+		}
+		return append_u64_be(append(dst, tag_real), bits)
+	case .text(s): return append_escaped(append(dst, tag_text), []u8(s))
+	case .blob(b): return append_escaped(append(dst, tag_blob), b)
+	}
+}
+
+// Like `append_key`, but numbers that are equal get the same bytes whatever
+// their type. The result does not sort.
+pub fn append_group_key(dst []u8, v Value) []u8 {
+	switch v {
+	case .real(f):
+		if f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f64(i64(f)) == f {
+			return append_key(dst, .integer(i64(f)))
+		}
+	default:
+	}
+	return append_key(dst, v)
+}
+
+fn bad_key() error {
+	return dberr.new(.corrupt, "a key is damaged")
+}
+
+// Returns the length of the first value of a key.
+pub fn key_size(b []u8) (i64, error) {
+	if len(b) == 0 {
+		return 0, bad_key()
+	}
+	switch b[0] {
+	case tag_null, tag_false, tag_true: return 1, nil
+	case tag_integer, tag_real, tag_timestamp:
+		if len(b) < 9 {
+			return 0, bad_key()
+		}
+		return 9, nil
+	case tag_text, tag_blob:
+		for i := 1; i + 1 < len(b); i++ {
+			if b[i] == 0 {
+				if b[i + 1] == 1 {
+					return i + 2, nil
+				}
+				i++
+			}
+		}
+	default:
+	}
+	return 0, bad_key()
+}
+
+// Decodes the first value of a key and returns its length.
+pub fn decode_key(b []u8) (Value, i64, error) {
+	n := try key_size(b)
+	switch b[0] {
+	case tag_null: return .null, n, nil
+	case tag_false: return .boolean(false), n, nil
+	case tag_true: return .boolean(true), n, nil
+	case tag_integer: return .integer(i64(u64_be(b[1:]) ^ sign_bit)), n, nil
+	case tag_timestamp: return .timestamp(i64(u64_be(b[1:]) ^ sign_bit)), n, nil
+	case tag_real:
+		bits := u64_be(b[1:])
+		if bits & sign_bit != 0 {
+			bits = bits ^ sign_bit
+		} else {
+			bits = bits ^ 0xffffffffffffffff
+		}
+		return .real(unsafe.bit_cast<f64, u64>(bits)), n, nil
+	default:
+	}
+	raw := b[1:n - 2]
+	out := make([]u8, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		out = append(out, raw[i])
+		if raw[i] == 0 {
+			i++
+		}
+	}
+	if b[0] == tag_text {
+		return .text(unsafe.str_from_bytes(out)), n, nil
+	}
+	return .blob(out), n, nil
+}
+
+// Rows: the number of columns, then a tag and the content of each. Rows may
+// have fewer columns than their table, which got more later.
+fn append_uvarint(dst []u8, v u64) []u8 {
+	for v >= 128 {
+		dst = append(dst, u8(v) | 128)
+		v = v >> 7
+	}
+	return append(dst, u8(v))
+}
+
+pub fn encode_row(values []Value) []u8 {
+	size := 2
+	for _, v := range values {
+		size += 9
+		switch v {
+		case .text(s): size += len(s)
+		case .blob(b): size += len(b)
+		default:
+		}
+	}
+	out := append_uvarint(make([]u8, 0, size), u64(len(values)))
+	for _, v := range values {
+		switch v {
+		case .null: out = append(out, tag_null)
+		case .boolean(b):
+			if b {
+				out = append(out, tag_true)
+			} else {
+				out = append(out, tag_false)
+			}
+		case .integer(n): out = append_uvarint(append(out, tag_integer), u64(n << 1) ^ u64(n >> 63))
+		case .real(f): out = append_u64_be(append(out, tag_real), unsafe.bit_cast<u64, f64>(f))
+		case .timestamp(n): out = append_u64_be(append(out, tag_timestamp), u64(n))
+		case .text(s):
+			out = append_uvarint(append(out, tag_text), u64(len(s)))
+			out = append(out, ...s)
+		case .blob(b):
+			out = append_uvarint(append(out, tag_blob), u64(len(b)))
+			out = append(out, ...b)
+		}
+	}
+	return out
+}
+
+fn bad_row() error {
+	return dberr.new(.corrupt, "a row is damaged")
+}
+
+// Returns the value and the position after it, or a negative position.
+fn read_uvarint(b []u8, at i64) (u64, i64) {
+	var v u64
+	for shift := u64(0); at < len(b) && shift < 64; shift += 7 {
+		c := b[at]
+		at++
+		v = v | u64(c & 127) << shift
+		if c < 128 {
+			return v, at
+		}
+	}
+	return 0, -1
+}
+
+// Decodes the columns that are marked in wanted into out, and returns how many
+// columns the row has. A nil wanted means all.
+pub fn decode_row(b []u8, wanted []bool, out []Value) (i64, error) {
+	raw, at := read_uvarint(b, 0)
+	if at < 0 {
+		return 0, bad_row()
+	}
+	columns := i64(raw)
+	last := columns
+	if last > len(out) {
+		last = len(out)
+	}
+	if wanted != nil {
+		for last > 0 && !wanted[last - 1] {
+			last--
+		}
+	}
+	for i := range last {
+		if at >= len(b) {
+			return 0, bad_row()
+		}
+		want := wanted == nil || wanted[i]
+		tag := b[at]
+		at++
+		switch tag {
+		case tag_null:
+			if want {
+				out[i] = .null
+			}
+		case tag_false, tag_true:
+			if want {
+				out[i] = .boolean(tag == tag_true)
+			}
+		case tag_integer:
+			u, after := read_uvarint(b, at)
+			if after < 0 {
+				return 0, bad_row()
+			}
+			at = after
+			if want {
+				out[i] = .integer(i64(u >> 1) ^ -i64(u & 1))
+			}
+		case tag_real, tag_timestamp:
+			if at + 8 > len(b) {
+				return 0, bad_row()
+			}
+			if want {
+				bits := u64_be(b[at:])
+				if tag == tag_real {
+					out[i] = .real(unsafe.bit_cast<f64, u64>(bits))
+				} else {
+					out[i] = .timestamp(i64(bits))
+				}
+			}
+			at += 8
+		case tag_text, tag_blob:
+			u, after := read_uvarint(b, at)
+			if after < 0 || i64(u) < 0 || i64(u) > len(b) - after {
+				return 0, bad_row()
+			}
+			at = after + i64(u)
+			if want {
+				if tag == tag_text {
+					out[i] = .text(str(b[after:at]))
+				} else {
+					data := make([]u8, at - after)
+					copy(data, b[after:at])
+					out[i] = .blob(data)
+				}
+			}
+		default: return 0, bad_row()
+		}
+	}
+	return columns, nil
+}

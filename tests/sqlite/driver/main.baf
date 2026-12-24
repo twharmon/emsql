@@ -1,0 +1,70 @@
+//! Runs one statement per line of its input and prints one line of JSON for
+//! each. compare.py uses it.
+
+import (
+	"bufio"
+	"emsql"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"os"
+	"strings"
+)
+
+fn quote(s str) str {
+	return str(json.marshal<str>(&s) catch { return "\"?\"" })
+}
+
+fn encode(v emsql.Value) str {
+	switch v {
+	case .null: return "null"
+	case .integer, .real, .boolean: return v.string()
+	case .blob(b): return quote("x" + hex.encode_to_string(b))
+	default: return quote(v.string())
+	}
+}
+
+fn run(db *emsql.DB, line str) (str, error) {
+	if line == "CHECK" {
+		problems := try db.integrity_check()
+		if len(problems) > 0 {
+			return "{\"error\": " + quote("DAMAGED: " + problems[0]) + "}", nil
+		}
+		return "{\"rows\": []}", nil
+	}
+	if line == "VACUUM" {
+		return "{\"rows\": []}", db.vacuum()
+	}
+	rows := []str{}
+	use := (tx *emsql.Tx) error => {
+		try for row := range tx.query(line) {
+			cells := []str{}
+			for _, v := range row.values {
+				cells = append(cells, encode(v))
+			}
+			rows = append(rows, "[" + strings.join(cells, ", ") + "]")
+		}
+		return nil
+	}
+	if strings.has_prefix(line, "SELECT") || strings.has_prefix(line, "WITH") || strings.has_prefix(line, "EXPLAIN") {
+		try db.read(use)
+	} else {
+		try db.write(use)
+	}
+	return "{\"rows\": [" + strings.join(rows, ", ") + "]}", nil
+}
+
+fn main() error {
+	db := try emsql.open(os.args()[1])
+	out := bufio.new_writer(os.stdout())
+	input := try io.read_all(os.stdin())
+	for _, line := range strings.split(strings.trim_space(str(input)), "\n") {
+		text, err := run(db, line)
+		if err != nil {
+			text = "{\"error\": " + quote(err.error()) + "}"
+		}
+		_ = try out.write_string(text + "\n")
+	}
+	try out.flush()
+	return db.close()
+}

@@ -1,0 +1,4 @@
+.baf/
+/emsql
+*.emsql
+*.emsql-wal
