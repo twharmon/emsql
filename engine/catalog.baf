@@ -435,7 +435,7 @@ fn (t *Table) decode_shared(b []u8, wanted []bool, out []types.Value) error {
 }
 
 fn (t *Table) fill_missing(have i64, out []types.Value) error {
-	for i := have; i < len(t.columns); i++ {
+	for i := have; i < len(out); i++ {
 		out[i] = t.columns[i].missing
 	}
 	return nil

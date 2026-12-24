@@ -430,6 +430,7 @@ fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
 				return nil, mismatch("LIKE needs TEXT, not " + n.kind.sql())
 			}
 		}
+		l.find_shape()
 		return &Node{kind: .boolean, op: .like(l)}, nil
 	case .case_when(x):
 		return b.case_when(s, x)

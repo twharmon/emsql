@@ -234,6 +234,84 @@ fn min_of(a i64, b i64) i64 {
 	return b
 }
 
+// A lookup in a write transaction leaves the path to its key to the next change,
+// unless something changed in between.
+fn lookups_before_changes(seed u64) error {
+	db := try storage.open("db", options(storage.new_mem_vfs()))
+	tx := try db.begin_write()
+	roots := []u32{try storage.create_tree(tx), try storage.create_tree(tx)}
+	models := []map[str]str{make(map[str]str), make(map[str]str)}
+	r := &Rng{state: seed}
+	for step := range 6000 {
+		if step % 10 == 0 {
+			tx.begin_statement()
+		}
+		looked := r.next(2)
+		key := make_key(r.next(700))
+		value, found := try storage.get(tx, roots[looked], key)
+		want, is_there := models[looked][str(key)]
+		if found != is_there || found && str(value) != want {
+			return errors.new("a lookup is wrong at step " + strconv.itoa(step))
+		}
+		// Mostly the same key, but also others next to it, and the other tree.
+		if r.next(4) == 0 {
+			key = make_key(r.next(700))
+		}
+		changed := looked
+		if r.next(5) == 0 {
+			changed = 1 - looked
+		}
+		for range 1 + r.next(2) {
+			if r.next(3) == 0 {
+				_ = try storage.remove(tx, roots[changed], key)
+				delete(models[changed], str(key))
+			} else {
+				fresh := "value"[:r.next(6)] + strconv.itoa(step)
+				try storage.put(tx, roots[changed], key, []u8(fresh))
+				models[changed][str(key)] = fresh
+			}
+		}
+		if step % 10 == 9 {
+			// A lookup, and then a statement that is undone.
+			tx.begin_statement()
+			try storage.put(tx, roots[0], key, []u8("undone"))
+			_, _ = try storage.get(tx, roots[0], key)
+			tx.undo_statement()
+			_, is_left := try storage.get(tx, roots[0], key)
+			_, should := models[0][str(key)]
+			if is_left != should {
+				return errors.new("a lookup finds what was undone at step " + strconv.itoa(step))
+			}
+		}
+	}
+	for i, root := range roots {
+		c := storage.new_cursor(tx, root)
+		try c.first()
+		n := 0
+		for c.is_valid {
+			if str(try c.value()) != (models[i][str(c.key())] or "") {
+				return errors.new("a value is wrong")
+			}
+			n++
+			try c.next()
+		}
+		if n != len(models[i]) {
+			return errors.new("the number of keys is wrong")
+		}
+	}
+	try check(tx, roots)
+	tx.rollback()
+	return db.close()
+}
+
+fn test_lookups_before_changes(t *testing.T) void {
+	for seed := range 10 {
+		lookups_before_changes(u64(seed) + 1) catch err {
+			t.error(err.error())
+		}
+	}
+}
+
 fn test_search_among_uneven_keys(t *testing.T) void {
 	for kind := range 8 {
 		uneven_keys(kind) catch err {

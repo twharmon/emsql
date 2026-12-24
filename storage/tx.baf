@@ -46,6 +46,11 @@ type Changes struct {
 	spare      [][]u8
 	// Memory for one change of a tree at a time.
 	path       []Step
+	// The tree and key that path leads to, and whether the key is there. The root is 0
+	// if a page may have changed since.
+	path_root  u32
+	path_key   []u8
+	path_found bool
 	cell       []u8
 	scratch    []u8 // a page
 }
@@ -317,6 +322,7 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	if !tx.is_writable {
 		return nil, dberr.new(.read_only, "a read transaction cannot change the database")
 	}
+	tx.changes.path_root = 0
 	d := tx.find_dirty(no)
 	if d != nil {
 		if d.statement != tx.changes.statement {
@@ -340,6 +346,7 @@ fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
 	if d == nil || get_u16(d.data, 12) - page_header - cell_count(d.data) * 2 < room {
 		return nil
 	}
+	tx.changes.path_root = 0
 	if d.statement != tx.changes.statement {
 		if d.small_in != tx.changes.statement {
 			d.small_in = tx.changes.statement
@@ -371,13 +378,9 @@ fn (c *CellChange) take_back(page []u8, saved []u8) void {
 	n := cell_count(page)
 	switch c.kind {
 	case .inserted:
-		for i := c.idx; i < n - 1; i++ {
-			put_u16(page, page_header + i * 2, cell_at(page, i + 1))
-		}
+		close_place(page, c.idx, n)
 	case .removed:
-		for i := n; i > c.idx; i-- {
-			put_u16(page, page_header + i * 2, cell_at(page, i - 1))
-		}
+		open_place(page, c.idx, n)
 		put_u16(page, page_header + c.idx * 2, c.at)
 	case .overwritten:
 		copy(page[c.at:], saved[c.saved:c.saved + c.size])
@@ -423,6 +426,7 @@ fn (tx *Tx) find_dirty(no u32) *Dirty {
 
 // Has to follow each change of dirty.
 fn (tx *Tx) forget(no u32) void {
+	tx.changes.path_root = 0
 	if tx.changes.recent != nil {
 		tx.changes.recent[i64(no) & (max_recent - 1)] = {}
 	}

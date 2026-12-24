@@ -132,6 +132,16 @@ fn test_like(t *testing.T) void {
 		{"SELECT s FROM l WHERE s LIKE '%x%' ORDER BY s", "axb"},
 		{"SELECT count(*) FROM l WHERE s LIKE '%'", "9"},
 		{"SELECT count(*) FROM l WHERE s LIKE '%%'", "9"},
+		{"SELECT s FROM l WHERE s LIKE 'a%%' ORDER BY s", "a\na%b\na_\naab\nab\naxb"},
+		{"SELECT s FROM l WHERE s LIKE '%%b' ORDER BY s", "a%b\naab\nab\naxb\nb\näb"},
+		{"SELECT s FROM l WHERE s LIKE '%a'", "a"},
+		{"SELECT s FROM l WHERE s LIKE 'b%'", "b"},
+		{"SELECT s FROM l WHERE s LIKE 'ab'", "ab"},
+		{"SELECT s FROM l WHERE s LIKE 'AB'", ""},
+		{"SELECT count(*) FROM l WHERE s LIKE ''", "1"},
+		{"SELECT count(*) FROM l WHERE s NOT LIKE 'a%'", "3"},
+		{"SELECT count(*) FROM l WHERE s NOT LIKE '%x%'", "8"},
+		{"SELECT count(*) FROM l WHERE NULL LIKE 'a%' OR NULL NOT LIKE '%a'", "0"},
 		{"SELECT s FROM l WHERE s LIKE 'a!%%' ESCAPE '!'", "a%b"},
 		{"SELECT s FROM l WHERE s LIKE '%!%' ESCAPE '!'", ""},
 		{"SELECT s FROM l WHERE s LIKE '%!_' ESCAPE '!'", "a_"},
@@ -446,4 +456,50 @@ fn test_now_is_the_same_in_a_statement(t *testing.T) void {
 		return nil
 	}))
 	ok(t, db.close())
+}
+
+// With a limit, a sort drops rows before it computes all of them. The result has to
+// be the start of what the sort gives without one.
+fn test_sorts_with_a_limit(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER, name TEXT, r REAL)")
+	ok(t, db.write(tx => {
+		for i := range 3000 {
+			try tx.exec("INSERT INTO a VALUES ($1, CASE WHEN $2 % 11 = 0 THEN NULL ELSE $2 END, CASE WHEN $3 = 0 THEN NULL ELSE 'the same start ' || CAST($3 AS TEXT) END, $4)", i, i * 7919 % 101, i * 31 % 7, f64(i * 13 % 50) / 4.0)
+		}
+		return nil
+	}))
+	check := (tx *Tx) error => {
+		for _, items := range []str{"id", "id, k", "name, id", "id, k + 1", "DISTINCT k, name"} {
+			orders := []str{"1", "1 DESC"}
+			if !strings.has_prefix(items, "DISTINCT") {
+				orders = append(orders, "k", "k DESC", "name, k", "name DESC, k DESC", "k NULLS LAST, name", "k % 5, r DESC, name", "r, k % 3", "name, k DESC, 1")
+			}
+			for _, order := range orders {
+				sql := "SELECT " + items + " FROM a WHERE id <> 5 ORDER BY " + order
+				all := try rows_of(tx, sql)
+				for _, limit := range []i64{0, 1, 3, 40} {
+					for _, offset := range []i64{0, 2} {
+						some := try rows_of(tx, sql + " LIMIT " + strconv.itoa(limit) + " OFFSET " + strconv.itoa(offset))
+						same(t, strings.join(some, ";"), strings.join(all[offset:offset + limit], ";"))
+					}
+				}
+			}
+		}
+		return nil
+	}
+	ok(t, db.read(check))
+	ok(t, db.write(check))
+	ok(t, db.close())
+}
+
+fn rows_of(tx *Tx, sql str) ([]str, error) {
+	out := []str{}
+	try for row := range tx.query(sql) {
+		line := ""
+		for _, v := range row.values {
+			line += v.string() + ","
+		}
+		out = append(out, line)
+	}
+	return out, nil
 }

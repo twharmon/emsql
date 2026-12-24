@@ -22,6 +22,7 @@ type LevelState struct {
 	is_empty  bool // no row can match, because of on_before
 	level     *Level
 	x         *CoreRun
+	regs      []types.Value // for the columns of a table, up to the last one that is needed
 	cursor    *storage.Cursor
 	ranges    []Range
 	at        i64 // the next range
@@ -335,7 +336,7 @@ fn (s *LevelState) next_stored() (bool, error) {
 		return true, s.read_entry()
 	}
 	src := s.level.source
-	return true, src.table.decode_shared(try s.cursor.value(), src.needed, s.registers())
+	return true, src.table.decode_shared(try s.cursor.value(), src.needed, s.regs)
 }
 
 // Returns the registers for the columns of the source.
@@ -354,7 +355,7 @@ fn (s *LevelState) next_point() (bool, error) {
 	if !found {
 		return false, nil
 	}
-	return true, src.table.decode_shared(b, src.needed, s.registers())
+	return true, src.table.decode_shared(b, src.needed, s.regs)
 }
 
 // Reads the row of the index entry at the cursor.
@@ -384,7 +385,7 @@ fn (s *LevelState) read_entry() error {
 	if !found {
 		return dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
 	}
-	return t.decode_shared(b, src.needed, s.registers())
+	return t.decode_shared(b, src.needed, s.regs)
 }
 
 // Moves the cursor to the next entry in one of the ranges.
@@ -524,11 +525,13 @@ type CoreRun struct {
 	depth         i64
 	is_open       bool
 	is_done       bool
+	reads_table   bool // whether all there is to do is to read a part of one table
 	// Groups that were not returned yet.
 	groups        []*Group
 	at            i64
 	seen          map[str]bool // for DISTINCT
 	next_values   i64
+	sorter        *Sorter // which can drop rows early, or nil
 	// With reuses_row, every row is this one, and is lost with the next.
 	reuses_row    bool
 	row           []types.Value
@@ -561,6 +564,12 @@ fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
 	for i, l := range plan.levels {
 		x.levels[i].level = l
 		x.levels[i].x = x
+		src := l.source
+		last := len(src.needed)
+		for last > 0 && !src.needed[last - 1] {
+			last--
+		}
+		x.levels[i].regs = x.own_frame.regs[src.base:src.base + last]
 	}
 	return x
 }
@@ -580,7 +589,7 @@ fn (x *CoreRun) reset() void {
 	}
 	for i := range len(x.levels) {
 		s := &x.levels[i]
-		*s = LevelState{level: s.level, x: x, cursor: s.cursor, ranges: s.ranges[:0], point: s.point, low: s.low, high: s.high}
+		*s = LevelState{level: s.level, x: x, regs: s.regs, cursor: s.cursor, ranges: s.ranges[:0], point: s.point, low: s.low, high: s.high}
 	}
 	// Whoever asks for reused rows is done with the last one.
 	row := x.row
@@ -595,6 +604,22 @@ fn (x *CoreRun) advance() (bool, error) {
 	if x.is_done {
 		return false, nil
 	}
+	if x.reads_table {
+		// The same as below, without the steps that only joins need.
+		s := &x.levels[0]
+		filters := s.level.filters
+		if s.is_exact {
+			filters = s.level.other_filters
+		}
+		for try s.next_entry() {
+			try s.level.source.table.decode_shared(try s.cursor.value(), s.level.source.needed, s.regs)
+			if len(filters) == 0 || (try all_true(filters, x.frame)) {
+				return true, nil
+			}
+		}
+		x.is_done = true
+		return false, nil
+	}
 	if !x.is_open {
 		x.is_open = true
 		if !(try all_true(x.plan.filters, x.frame)) {
@@ -605,8 +630,15 @@ fn (x *CoreRun) advance() (bool, error) {
 			x.is_done = true
 			return true, nil
 		}
-		try x.levels[0].open()
+		s := &x.levels[0]
+		try s.open()
 		x.depth = 0
+		l := s.level
+		t := l.source.table
+		if len(x.levels) == 1 && !s.is_empty && !l.is_left && t != nil && !t.is_system && len(l.hash_outer) == 0 && !l.access.is_point && l.access.index == nil {
+			x.reads_table = true
+			return x.advance()
+		}
 	}
 	for x.depth >= 0 {
 		if try x.levels[x.depth].next() {
@@ -641,8 +673,13 @@ fn (x *CoreRun) next() ([]types.Value, error) {
 			if p.having != nil && !(try is_true(p.having, x.frame)) {
 				continue
 			}
-		} else if !(try x.advance()) {
-			return nil, nil
+		} else {
+			if !(try x.advance()) {
+				return nil, nil
+			}
+			if x.sorter != nil && (try x.sorter.is_late(x.frame)) {
+				continue
+			}
 		}
 		row := try x.output(p.items)
 		if p.is_distinct {
@@ -870,6 +907,9 @@ type SelectRun struct {
 	left        i64 // rows until the limit, or -1
 	sorter      *Sorter
 	next_sorted i64
+	order       []SortKey // or nil if the rows come in order
+	distinct_to i64 // the last core whose rows are compared with those before, or -1
+	target      []types.Value // where the sorter wants the next row, or nil
 	reuses_rows bool // see CoreRun
 	is_whole    bool // the statement is nothing but this
 	is_values   bool // the rows are from VALUES, so none share the memory of a page
@@ -908,10 +948,12 @@ fn (x *SelectRun) open(plan *SelectPlan, run *Run, outer *Frame) error {
 	if x.skip < 0 {
 		x.skip = 0
 	}
+	x.order = x.find_order()
+	x.distinct_to = x.last_distinct()
 	return nil
 }
 
-fn (x *SelectRun) order() []SortKey {
+fn (x *SelectRun) find_order() []SortKey {
 	if len(x.plan.cores) > 1 {
 		return x.plan.order
 	}
@@ -927,12 +969,11 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 	if x.left == 0 {
 		return nil, nil
 	}
-	order := x.order()
 	for {
 		var row []types.Value
-		if len(order) > 0 {
+		if len(x.order) > 0 {
 			if x.sorter == nil {
-				try x.sort(order)
+				try x.sort(x.order)
 			}
 			s := x.sorter
 			if x.next_sorted < len(s.rows) {
@@ -967,14 +1008,24 @@ fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 			}
 			x.core.reuses_row = x.reuses_rows || x.sorter != nil
 			x.core.shares_memory = x.sorter != nil || x.is_values
+			if x.sorter != nil && x.sorter.keys != nil {
+				x.core.sorter = x.sorter
+			}
+		}
+		if x.target != nil {
+			x.core.row = x.target
 		}
 		row := try x.core.next()
 		if row == nil {
+			if x.target != nil {
+				x.core.row = nil
+				x.core.sorter = nil
+			}
 			x.core = nil
 			x.at++
 			continue
 		}
-		if x.at <= x.last_distinct() {
+		if x.at <= x.distinct_to {
 			key := row_text(row)
 			if x.seen == nil {
 				x.seen = make(map[str]bool)
@@ -1011,6 +1062,9 @@ type Sorter struct {
 	rows  []SortEntry
 	next  *SortedRow // for the next row
 	free  []*SortedRow // for the rows after that
+	// The expressions of the keys, if a row can be dropped before the rest of it is
+	// computed, or else nil.
+	keys  []*Node
 	worst SortEntry // the last row that is worth keeping, once there are enough
 }
 
@@ -1039,6 +1093,56 @@ fn new_sorter(order []SortKey, width i64, keep i64) *Sorter {
 	}
 	s.take_next()
 	return s
+}
+
+// Rows can be dropped by their keys if nothing but the sorter needs them, and if
+// what is left out cannot fail.
+fn (s *Sorter) set_first_keys(plan *SelectPlan) void {
+	core := plan.cores[0]
+	if s.keep <= 0 || len(plan.cores) > 1 || core.is_distinct || core.grouping != nil || len(core.values) > 0 {
+		return
+	}
+	for _, n := range core.items {
+		if !is_plain(n) {
+			return
+		}
+	}
+	keys := []*Node{}
+	for i, k := range s.order {
+		n := k.node
+		if k.column >= 0 {
+			n = core.items[k.column]
+		}
+		if i > 0 && !is_plain(n) {
+			return
+		}
+		keys = append(keys, n)
+	}
+	s.keys = keys
+}
+
+fn is_plain(n *Node) bool {
+	switch n.op {
+	case .slot, .constant, .param:
+		return true
+	default:
+		return false
+	}
+}
+
+// Whether the current row comes after all those that are worth keeping.
+fn (s *Sorter) is_late(f *Frame) (bool, error) {
+	if s.keys == nil || s.worst.row == nil {
+		return false, nil
+	}
+	for i, n := range s.keys {
+		c := s.compare_values(try eval(n, f), s.worst.row.values[s.at[i]], i)
+		if c != 0 {
+			return c > 0, nil
+		}
+	}
+	// Of equal rows, the first come first.
+	return true, nil
 }
 
 // Finds memory for the next row.
@@ -1149,9 +1253,11 @@ fn (s *Sorter) compare_from(a SortEntry, b SortEntry, key i64) i64 {
 }
 
 fn (s *Sorter) compare_key(a SortEntry, b SortEntry, key i64) i64 {
+	return s.compare_values(a.row.values[s.at[key]], b.row.values[s.at[key]], key)
+}
+
+fn (s *Sorter) compare_values(x types.Value, y types.Value, key i64) i64 {
 	k := s.order[key]
-	x := a.row.values[s.at[key]]
-	y := b.row.values[s.at[key]]
 	if x.is_null() || y.is_null() {
 		if x.is_null() && y.is_null() {
 			return 0
@@ -1176,12 +1282,12 @@ fn (x *SelectRun) sort(order []SortKey) error {
 	}
 	s := new_sorter(order, len(x.plan.columns), keep)
 	x.sorter = s
+	s.set_first_keys(x.plan)
 	for {
-		row := try x.next_unsorted()
-		if row == nil {
+		x.target = s.next.values[:s.width]
+		if (try x.next_unsorted()) == nil {
 			break
 		}
-		copy(s.next.values, row)
 		for i, k := range order {
 			if k.column < 0 {
 				s.next.values[s.at[i]] = try eval(k.node, x.core.frame)

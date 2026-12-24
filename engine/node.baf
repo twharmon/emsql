@@ -4,6 +4,7 @@ import (
 	"emsql/sql"
 	"emsql/storage"
 	"emsql/types"
+	"strings"
 )
 
 // Node is an expression with its names resolved and its type known. Nodes are
@@ -80,6 +81,49 @@ type Like struct {
 	escape     *Node
 	is_negated bool
 	any_case   bool
+	// What a constant pattern looks for, if that is simple.
+	shape      LikeShape
+	text       str
+}
+
+// LikeShape is a pattern without wildcards but for % at its ends.
+type LikeShape enum {
+	other
+	whole
+	prefix
+	suffix
+	inside
+}
+
+fn (l *Like) find_shape() void {
+	if l.escape != nil || l.any_case {
+		return
+	}
+	switch l.pattern.op {
+	case .constant(v):
+		switch v {
+		case .text(p):
+			text := strings.trim_left(p, "%")
+			opens := len(text) < len(p)
+			middle := strings.trim_right(text, "%")
+			closes := len(middle) < len(text)
+			if strings.index_byte(middle, '%') >= 0 || strings.index_byte(middle, '_') >= 0 {
+				return
+			}
+			l.text = middle
+			if opens && (closes || middle == "") {
+				l.shape = .inside
+			} else if opens {
+				l.shape = .suffix
+			} else if closes {
+				l.shape = .prefix
+			} else {
+				l.shape = .whole
+			}
+		default:
+		}
+	default:
+	}
 }
 
 type When struct {
@@ -435,6 +479,24 @@ fn eval_in_list(l *InList, f *Frame) (types.Value, error) {
 @hint.no_inline()
 fn eval_like(l *Like, f *Frame) (types.Value, error) {
 	v := try eval(l.value, f)
+	if l.shape != .other {
+		if v.is_null() {
+			return .null, nil
+		}
+		s := try text_of(v, "LIKE")
+		found := false
+		switch l.shape {
+		case .prefix:
+			found = strings.has_prefix(s, l.text)
+		case .suffix:
+			found = strings.has_suffix(s, l.text)
+		case .inside:
+			found = strings.contains(s, l.text)
+		default:
+			found = s == l.text
+		}
+		return .boolean(found != l.is_negated), nil
+	}
 	p := try eval(l.pattern, f)
 	escape := types.Value.null
 	if l.escape != nil {

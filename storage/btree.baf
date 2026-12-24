@@ -108,6 +108,16 @@ fn (tx *Tx) compact_page(page []u8) void {
 	put_u16(page, 14, 0)
 }
 
+// Moves the positions of the cells from i on up by one. There are n.
+fn open_place(page []u8, i i64, n i64) void {
+	copy(page[page_header + i * 2 + 2:], page[page_header + i * 2:page_header + n * 2])
+}
+
+// Moves the positions of the cells after i down by one. There are n.
+fn close_place(page []u8, i i64, n i64) void {
+	copy(page[page_header + i * 2:], page[page_header + i * 2 + 2:page_header + n * 2])
+}
+
 // Inserts a cell before cell i. Returns false if it does not fit.
 fn (tx *Tx) insert_cell(page []u8, i i64, cell []u8) bool {
 	if free_space(page) < len(cell) + 2 {
@@ -119,9 +129,7 @@ fn (tx *Tx) insert_cell(page []u8, i i64, cell []u8) bool {
 	}
 	top := get_u16(page, 12) - len(cell)
 	copy(page[top:], cell)
-	for j := n; j > i; j-- {
-		put_u16(page, page_header + j * 2, cell_at(page, j - 1))
-	}
+	open_place(page, i, n)
 	put_u16(page, page_header + i * 2, top)
 	put_u16(page, 12, top)
 	put_u16(page, 10, n + 1)
@@ -137,9 +145,7 @@ fn remove_cell(page []u8, i i64) void {
 	} else {
 		put_u16(page, 14, get_u16(page, 14) + size)
 	}
-	for j := i; j < n - 1; j++ {
-		put_u16(page, page_header + j * 2, cell_at(page, j + 1))
-	}
+	close_place(page, i, n)
 	put_u16(page, 10, n - 1)
 	if n == 1 {
 		put_u16(page, 12, len(page))
@@ -209,9 +215,7 @@ fn overwrite_cell(page []u8, at i64, size i64, cell []u8) void {
 fn drop_cell(page []u8, i i64) void {
 	n := cell_count(page)
 	put_u16(page, 14, get_u16(page, 14) + cell_size(page, cell_at(page, i)))
-	for j := i; j < n - 1; j++ {
-		put_u16(page, page_header + j * 2, cell_at(page, j + 1))
-	}
+	close_place(page, i, n)
 	put_u16(page, 10, n - 1)
 }
 
@@ -356,6 +360,15 @@ pub fn create_tree(tx *Tx) (u32, error) {
 
 // Returns the value of key and whether there is one.
 pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
+	if tx.is_writable && !tx.is_done {
+		// Whoever looks for a key is likely to change it next, which needs the path.
+		path, found := try descend(tx, root, key, true)
+		if !found {
+			return nil, false, nil
+		}
+		leaf := path[len(path) - 1]
+		return try cell_value(tx, try tx.get(leaf.no), leaf.idx), true, nil
+	}
 	page := try find_leaf(tx, root, key)
 	i, found := search_leaf(page, key)
 	if !found {
@@ -544,9 +557,15 @@ pub fn get_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, bool, error) {
 }
 
 // Finds the leaf for key. The last step is the position there. The path is valid
-// until the next call.
-fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
-	path := tx.changes.path[:0]
+// until the next call. With keeps_path, that returns the same path if it is for the
+// same key and nothing changed since.
+fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
+	c := tx.changes
+	if c.path_root == root && bytes.compare(c.path_key, key) == 0 {
+		return c.path, c.path_found, nil
+	}
+	c.path_root = 0
+	path := c.path[:0]
 	no := root
 	for {
 		if len(path) > max_depth {
@@ -556,7 +575,12 @@ fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
 		if page[8] == type_leaf {
 			i, found := search_leaf(page, key)
 			path = append(path, Step{no: no, idx: i})
-			tx.changes.path = path
+			c.path = path
+			if keeps_path {
+				c.path_key = append(c.path_key[:0], ...key)
+				c.path_found = found
+				c.path_root = root
+			}
 			return path, found, nil
 		}
 		i := search_interior(page, key)
@@ -584,24 +608,27 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 	if len(value) > 0x7fffffff {
 		return false, dberr.new(.too_big, "a row is larger than 2 GiB")
 	}
-	path, found := try descend(tx, root, key)
+	path, found := try descend(tx, root, key, false)
 	leaf := path[len(path) - 1]
 	if found {
 		if only_new {
 			return false, nil
 		}
 		if !has_overflow(try tx.get(leaf.no), leaf.idx) && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
-			cell := try make_leaf_cell(tx, key, value)
 			now := try tx.get(leaf.no)
 			at := cell_at(now, leaf.idx)
-			size := cell_size(now, at)
-			if size >= len(cell) {
+			spare := cell_size(now, at) - leaf_head - len(key) - len(value)
+			if spare >= 0 {
 				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
 				if page != nil {
-					overwrite_cell(page, at, size, cell)
+					// The key is there already.
+					put_u32(page, at + 2, u32(len(value)))
+					copy(page[at + leaf_head + len(key):], value)
+					put_u16(page, 14, get_u16(page, 14) + spare)
 					return true, nil
 				}
 			}
+			cell := try make_leaf_cell(tx, key, value)
 			page := tx.get_for_cell(leaf.no, .replaced, leaf.idx, len(cell))
 			if page != nil {
 				replace_cell(page, leaf.idx, cell)
@@ -745,7 +772,7 @@ fn shortest_separator(low []u8, high []u8) []u8 {
 
 // Removes key and returns whether it was there.
 pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
-	path, found := try descend(tx, root, key)
+	path, found := try descend(tx, root, key, false)
 	if !found {
 		return false, nil
 	}
