@@ -95,6 +95,10 @@ A commit is on the disk when `write` returns. It goes to a log, `app.emsql-wal`,
 checkpoint, which happens every 1000 pages and on closing. Every page and every entry of the log has a CRC-32C, which is
 checked when it is read. The next `open` recovers after a crash.
 
+So a database that is open for writing is two files. Closing it removes the log and leaves one. After a crash the log stays
+and may hold commits that `app.emsql` does not have yet, so keep the two together until the next `open`. To copy a database
+that is in use, call `db.backup(path)` instead of copying the file.
+
 While the log is above 256 MiB, read transactions older than a minute are ended with `err_timeout`, so that it can start
 over. `Options` changes these numbers.
 
