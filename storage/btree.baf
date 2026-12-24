@@ -91,10 +91,10 @@ fn set_child(page []u8, i i64, no u32) void {
 
 // Moves all cells to the end of the page, so its free space is in one piece.
 fn (tx *Tx) compact_page(page []u8) void {
-	if len(tx.scratch) != len(page) {
-		tx.scratch = make([]u8, len(page))
+	if len(tx.changes.scratch) != len(page) {
+		tx.changes.scratch = make([]u8, len(page))
 	}
-	old := tx.scratch
+	old := tx.changes.scratch
 	copy(old, page)
 	top := len(page)
 	for i := range cell_count(page) {
@@ -197,6 +197,14 @@ fn replace_cell(page []u8, i i64, cell []u8) void {
 	put_u16(page, 14, garbage)
 }
 
+// Puts a cell in the place of one that has size bytes, which are enough for it.
+fn overwrite_cell(page []u8, at i64, size i64, cell []u8) void {
+	copy(page[at:], cell)
+	if len(cell) < size {
+		put_u16(page, 14, get_u16(page, 14) + size - len(cell))
+	}
+}
+
 // Removes cell i, which stays where it is as garbage.
 fn drop_cell(page []u8, i i64) void {
 	n := cell_count(page)
@@ -207,11 +215,74 @@ fn drop_cell(page []u8, i i64) void {
 	put_u16(page, 10, n - 1)
 }
 
+// Returns bytes 1 to 8 of the key at a position in the page, with zeros for those it lacks.
+fn key_number(page []u8, at i64, size i64) u64 {
+	if hint.unlikely(at + 9 > len(page)) {
+		return 0
+	}
+	v := get_u64_be(page, at + 1)
+	if hint.unlikely(size < 9) {
+		if size < 2 {
+			return 0
+		}
+		return v & (0xffffffffffffffff << u64(72 - size * 8))
+	}
+	return v
+}
+
+// Guesses the position of a key from its distance to the first and the last one.
+// The numbers in a page are often close to evenly spaced, as those of an identity
+// column are, so the guess is right or nearly so. A guess that is far off costs
+// two comparisons.
+fn guess(first u64, last u64, wanted u64, n i64) i64 {
+	if wanted <= first {
+		return 0
+	}
+	if wanted >= last {
+		return n - 1
+	}
+	span := last - first
+	part := wanted - first
+	if span >> 48 != 0 {
+		span = span >> 16
+		part = part >> 16
+	}
+	return i64(part * u64(n - 1) / span)
+}
+
 // Returns the position of the first key that is at least key, and whether it is equal.
 fn search_leaf(page []u8, key []u8) (i64, bool) {
 	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
+	if high > 4 && len(key) >= 9 {
+		at := cell_at(page, 0)
+		end := cell_at(page, high - 1)
+		size := get_u16(page, at)
+		end_size := get_u16(page, end)
+		if size > 0 && end_size > 0 && page[at + leaf_head] == key[0] && page[end + leaf_head] == key[0] {
+			first := key_number(page, at + leaf_head, size)
+			last := key_number(page, end + leaf_head, end_size)
+			mid := guess(first, last, needle.second, high)
+			for step := 1; step <= 8; step *= 8 {
+				at = cell_at(page, mid)
+				c := needle.compare(page, at + leaf_head, get_u16(page, at))
+				if c == 0 {
+					return mid, true
+				}
+				if c < 0 {
+					low = mid + 1
+					mid += step
+				} else {
+					high = mid
+					mid -= step
+				}
+				if mid < low || mid >= high {
+					break
+				}
+			}
+		}
+	}
 	for low < high {
 		mid := (low + high) / 2
 		at := cell_at(page, mid)
@@ -233,6 +304,30 @@ fn search_interior(page []u8, key []u8) i64 {
 	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
+	if high > 4 && len(key) >= 9 {
+		at := cell_at(page, 0)
+		end := cell_at(page, high - 1)
+		size := get_u16(page, at + 4)
+		end_size := get_u16(page, end + 4)
+		if size > 0 && end_size > 0 && page[at + interior_head] == key[0] && page[end + interior_head] == key[0] {
+			first := key_number(page, at + interior_head, size)
+			last := key_number(page, end + interior_head, end_size)
+			mid := guess(first, last, needle.second, high)
+			for step := 1; step <= 8; step *= 8 {
+				at = cell_at(page, mid)
+				if needle.compare(page, at + interior_head, get_u16(page, at + 4)) > 0 {
+					high = mid
+					mid -= step
+				} else {
+					low = mid + 1
+					mid += step
+				}
+				if mid < low || mid >= high {
+					break
+				}
+			}
+		}
+	}
 	for low < high {
 		mid := (low + high) / 2
 		at := cell_at(page, mid)
@@ -366,10 +461,10 @@ fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 	if local < len(value) {
 		size += 4
 	}
-	if cap(tx.cell) < size {
-		tx.cell = make([]u8, size, 2 * size)
+	if cap(tx.changes.cell) < size {
+		tx.changes.cell = make([]u8, size, 2 * size)
 	}
-	cell := tx.cell[:size]
+	cell := tx.changes.cell[:size]
 	put_u16(cell, 0, len(key))
 	put_u32(cell, 2, u32(len(value)))
 	copy(cell[leaf_head:], key)
@@ -451,7 +546,7 @@ pub fn get_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, bool, error) {
 // Finds the leaf for key. The last step is the position there. The path is valid
 // until the next call.
 fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
-	path := tx.path[:0]
+	path := tx.changes.path[:0]
 	no := root
 	for {
 		if len(path) > max_depth {
@@ -461,7 +556,7 @@ fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
 		if page[8] == type_leaf {
 			i, found := search_leaf(page, key)
 			path = append(path, Step{no: no, idx: i})
-			tx.path = path
+			tx.changes.path = path
 			return path, found, nil
 		}
 		i := search_interior(page, key)
@@ -499,10 +594,11 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 			cell := try make_leaf_cell(tx, key, value)
 			now := try tx.get(leaf.no)
 			at := cell_at(now, leaf.idx)
-			if cell_size(now, at) == len(cell) {
+			size := cell_size(now, at)
+			if size >= len(cell) {
 				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
 				if page != nil {
-					copy(page[at:], cell)
+					overwrite_cell(page, at, size, cell)
 					return true, nil
 				}
 			}
@@ -517,8 +613,8 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 		at := cell_at(page, leaf.idx)
 		old := cell_size(page, at)
 		cell := try make_leaf_cell(tx, key, value)
-		if len(cell) == old {
-			copy(page[at:], cell)
+		if len(cell) <= old {
+			overwrite_cell(page, at, old, cell)
 			return true, nil
 		}
 		remove_cell(page, leaf.idx)

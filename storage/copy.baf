@@ -64,7 +64,7 @@ pub fn (tx *Tx) replace_with(other *Tx) error {
 		page := try other.get(no)
 		fresh := make([]u8, len(page))
 		copy(fresh, page)
-		tx.set_dirty(no, tx.dirty[no] or nil, fresh)
+		tx.set_dirty(no, tx.find_dirty(no), fresh)
 	}
 	tx.meta.page_count = other.meta.page_count
 	tx.meta.free_head = other.meta.free_head

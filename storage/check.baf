@@ -30,8 +30,10 @@ fn (r *Report) visit(no u32, what str) ([]u8, bool) {
 		return nil, false
 	}
 	r.seen[no] = true
-	if d := r.tx.dirty[no] or nil; d != nil {
-		return d.data, true
+	if r.tx.is_writable {
+		if d := r.tx.find_dirty(no); d != nil {
+			return d.data, true
+		}
 	}
 	frame, _ := r.tx.pager.cache.find(no, r.tx.read_mark)
 	page := make([]u8, r.tx.pager.page_size)

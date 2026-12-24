@@ -30,6 +30,7 @@ type InsertPlan struct {
 	returning    []*Node
 	defaults     []i64 // the columns that get their DEFAULT
 	has_identity bool // whether the identity column is given
+	is_single    bool // whether query is one row of VALUES
 	finds_first  bool // whether to look for a conflict before storing a row
 }
 
@@ -40,6 +41,11 @@ type ChangePlan struct {
 	is_delete bool
 	set       []SetColumn
 	returning []*Node
+	// Whether there is at most one row, and nothing needs its values after it is
+	// stored. They can then share the memory of its page.
+	is_single bool
+	// Whether a DELETE needs nothing of a row but its keys.
+	keys_only bool
 }
 
 fn (b *Binder) change_table(name str) (*Table, error) {
@@ -159,6 +165,7 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 			p.defaults = append(p.defaults, i)
 		}
 	}
+	p.is_single = p.query != nil && len(p.query.cores) == 1 && len(p.query.cores[0].values) == 1 && p.query.limit == nil && p.query.offset == nil
 	p.has_identity = slices.contains(p.columns, t.identity)
 	p.finds_first = p.has_conflict || slices.contains_func(t.indexes, index => index.is_unique)
 	nodes, columns := try b.returning(t, q.alias, q.returning)
@@ -177,11 +184,34 @@ fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Exp
 	if where != nil {
 		conditions = split_all_of(try b.condition(s, *where), conditions)
 	}
+	// DELETE only needs what is in keys, unless something else looks at the rows.
+	// The planner does not see that: it would prefer an index with these columns,
+	// but rows are deleted fastest in the order of the table.
+	needed := slices.clone(src.needed)
+	needs_all := !is_delete || len(returning) > 0 || len(t.referenced_by) > 0
+	for _, index := range t.indexes {
+		needs_all = needs_all || index.where != nil
+		for _, c := range index.columns {
+			needed[c] = true
+		}
+	}
+	for _, c := range t.primary_key {
+		needed[c] = true
+	}
 	for i := range len(src.needed) {
 		src.needed[i] = true
 	}
 	p.core = &CorePlan{slots: s.slots}
 	try plan_joins(p.core, s, conditions, false)
+	if !needs_all {
+		p.keys_only = true
+		copy(src.needed, needed)
+	}
+	p.is_single = !is_delete && len(p.core.levels) == 1 && p.core.levels[0].access.is_point && len(returning) == 0 && len(t.foreign_keys) == 0 && len(t.referenced_by) == 0
+	for _, c := range p.set {
+		// The old row goes before the new one is stored.
+		p.is_single = p.is_single && !has_column(t.primary_key, c.column)
+	}
 	nodes, columns := try b.returning(t, alias, returning)
 	p.returning = nodes
 	return p, columns, nil
@@ -426,6 +456,44 @@ fn (r *Run) delete_rows(t *Table, rows [][]types.Value) error {
 			}
 		}
 		r.note_parent(t, row, nil)
+	}
+	return nil
+}
+
+// Deletes the rows that x finds, of which only the keys matter. They are kept in
+// one piece of memory: for each row its key and those of its index entries.
+fn (r *Run) delete_by_key(t *Table, x *CoreRun, out *Rows) error {
+	keys := r.key[:0]
+	ends := make([]i64, 0, 8)
+	for try x.advance() {
+		start := len(keys)
+		keys = t.append_row_key(keys, x.frame.regs)
+		end := len(keys)
+		ends = append(ends, end)
+		for _, index := range t.indexes {
+			keys = index.append_prefix(keys, x.frame.regs)
+			keys = append(keys, ...keys[start:end])
+			ends = append(ends, len(keys))
+		}
+		out.affected++
+	}
+	// One tree after the other, so that its pages stay in the cache of the processor.
+	step := len(t.indexes) + 1
+	for tree := range step {
+		root := t.root
+		if tree > 0 {
+			root = t.indexes[tree - 1].root
+		}
+		for i := tree; i < len(ends); i += step {
+			start := 0
+			if i > 0 {
+				start = ends[i - 1]
+			}
+			_ = try storage.remove(r.tx, root, keys[start:ends[i]])
+		}
+	}
+	if cap(keys) <= 1 << 16 {
+		r.key = keys
 	}
 	return nil
 }
@@ -714,6 +782,11 @@ fn (r *Run) save_identity(t *Table) error {
 
 fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 	t := p.table
+	if p.is_single {
+		// One row of VALUES needs no query.
+		try r.insert_row(p, nil, r.open_whole(p.query.cores[0]), out)
+		return r.save_identity(t)
+	}
 	source := [][]types.Value{}
 	if p.query == nil {
 		source = append(source, []types.Value{})
@@ -732,72 +805,84 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 		}
 	}
 	for _, values := range source {
-		if len(r.row) != len(t.columns) {
-			// Columns without a value stay NULL, as a statement always gives the same ones.
-			r.row = make([]types.Value, len(t.columns))
+		try r.insert_row(p, values, nil, out)
+	}
+	return r.save_identity(t)
+}
+
+// Inserts a row with the given values, or with those that x has.
+fn (r *Run) insert_row(p *InsertPlan, values []types.Value, x *CoreRun, out *Rows) error {
+	t := p.table
+	if len(r.row) != len(t.columns) {
+		// Columns without a value stay NULL, as a statement always gives the same ones.
+		r.row = make([]types.Value, len(t.columns))
+	}
+	row := r.row
+	if x != nil {
+		for i, n := range x.plan.values[0] {
+			row[p.columns[i]] = try convert_for(try eval(n, x.frame), t, p.columns[i])
 		}
-		row := r.row
+	} else {
 		for i, c := range p.columns {
 			row[c] = try convert_for(values[i], t, c)
 		}
-		for _, c := range p.defaults {
-			row[c] = try convert_for(try eval(t.columns[c].default_to, &Frame{run: r}), t, c)
-		}
-		if id := t.identity; id >= 0 {
-			next := try r.next_identity(t)
-			if p.has_identity {
-				if t.columns[id].identity == .always && !p.overriding {
-					return column_error(.constraint, t, id, "is GENERATED ALWAYS; leave it out, or use OVERRIDING SYSTEM VALUE")
+	}
+	for _, c := range p.defaults {
+		row[c] = try convert_for(try eval(t.columns[c].default_to, &Frame{run: r}), t, c)
+	}
+	if id := t.identity; id >= 0 {
+		next := try r.next_identity(t)
+		if p.has_identity {
+			if t.columns[id].identity == .always && !p.overriding {
+				return column_error(.constraint, t, id, "is GENERATED ALWAYS; leave it out, or use OVERRIDING SYSTEM VALUE")
+			}
+			n := integer_of(row[id])
+			if !row[id].is_null() && n >= next {
+				r.sequence = n
+				if n < 9223372036854775807 {
+					r.sequence = n + 1
 				}
-				n := integer_of(row[id])
-				if !row[id].is_null() && n >= next {
-					r.sequence = n
-					if n < 9223372036854775807 {
-						r.sequence = n + 1
-					}
-				}
-			} else {
-				if next == 9223372036854775807 {
-					return column_error(.out_of_range, t, id, "has no numbers left")
-				}
-				row[id] = .integer(next)
-				r.sequence = next + 1
 			}
-		}
-		try r.check_row(t, row)
-
-		stored := row
-		if !p.finds_first {
-			if !(try r.store_row(t, row, true)) {
-				return unique_error(t, nil, row)
-			}
-			out.affected++
-			try r.add_returning(p.returning, stored, out)
-			continue
-		}
-		conflict, index := try r.find_conflict(p, row)
-		if conflict != nil {
-			if !p.has_conflict || !p.any_target && index != p.target {
-				return unique_error(t, index, row)
-			}
-			if !p.is_update {
-				continue
-			}
-			b, _ := try storage.get(r.tx, t.root, conflict)
-			old := try t.read(b)
-			f := &Frame{run: r, regs: append(append([]types.Value{}, ...old), ...row)}
-			if p.where != nil && !(try is_true(p.where, f)) {
-				continue
-			}
-			stored = try new_row(t, p.set, old, f)
-			try r.update_rows(t, []RowChange{RowChange{old: old, row: stored}})
 		} else {
-			_ = try r.store_row(t, row, false)
+			if next == 9223372036854775807 {
+				return column_error(.out_of_range, t, id, "has no numbers left")
+			}
+			row[id] = .integer(next)
+			r.sequence = next + 1
+		}
+	}
+	try r.check_row(t, row)
+
+	stored := row
+	if !p.finds_first {
+		if !(try r.store_row(t, row, true)) {
+			return unique_error(t, nil, row)
 		}
 		out.affected++
-		try r.add_returning(p.returning, stored, out)
+		return r.add_returning(p.returning, stored, out)
 	}
-	return r.save_identity(t)
+	conflict, index := try r.find_conflict(p, row)
+	if conflict != nil {
+		if !p.has_conflict || !p.any_target && index != p.target {
+			return unique_error(t, index, row)
+		}
+		if !p.is_update {
+			return nil
+		}
+		b, _ := try storage.get(r.tx, t.root, conflict)
+		old := try t.read(b)
+		f := &Frame{run: r, regs: append(append([]types.Value{}, ...old), ...row)}
+		if p.where != nil && !(try is_true(p.where, f)) {
+			return nil
+		}
+		stored = slices.clone(old)
+		try set_values(t, p.set, stored, f, false)
+		try r.update_rows(t, []RowChange{RowChange{old: old, row: stored}})
+	} else {
+		_ = try r.store_row(t, row, false)
+	}
+	out.affected++
+	return r.add_returning(p.returning, stored, out)
 }
 
 // Returns a row that conflicts with a new one, and the index where. The target
@@ -826,16 +911,16 @@ fn (r *Run) find_conflict(p *InsertPlan, row []types.Value) ([]u8, *Index, error
 	return nil, nil, nil
 }
 
-fn new_row(t *Table, set []SetColumn, old []types.Value, f *Frame) ([]types.Value, error) {
-	row := slices.clone(old)
+// Computes the new values of a row, which starts as a copy of the old one.
+fn set_values(t *Table, set []SetColumn, row []types.Value, f *Frame, can_share bool) error {
 	for _, s := range set {
 		v := try convert_for(try eval(s.value, f), t, s.column)
-		if !s.is_given {
+		if !s.is_given && !can_share {
 			v = types.own(v)
 		}
 		row[s.column] = v
 	}
-	return row, nil
+	return nil
 }
 
 fn (r *Run) add_returning(nodes []*Node, row []types.Value, out *Rows) error {
@@ -870,15 +955,31 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	}
 	// All rows are found, and their new values computed, before any changes.
 	x := r.open_whole(p.core)
+	if p.keys_only {
+		return r.delete_by_key(t, x, out)
+	}
 	rows := [][]types.Value{}
 	changes := r.changes[:0]
 	for try x.advance() {
+		if p.is_single {
+			if len(r.old) != len(t.columns) {
+				r.old = make([]types.Value, len(t.columns))
+				r.row = make([]types.Value, len(t.columns))
+			}
+			copy(r.old, x.frame.regs)
+			copy(r.row, x.frame.regs)
+			try set_values(t, p.set, r.row, x.frame, true)
+			changes = append(changes, RowChange{old: r.old, row: r.row})
+			continue
+		}
 		old := slices.map(x.frame.regs[:len(t.columns)], types.own)
 		if p.is_delete {
 			rows = append(rows, old)
 			try r.add_returning(p.returning, old, out)
 		} else {
-			changes = append(changes, RowChange{old: old, row: try new_row(t, p.set, old, x.frame)})
+			row := slices.clone(old)
+			try set_values(t, p.set, row, x.frame, false)
+			changes = append(changes, RowChange{old: old, row: row})
 		}
 	}
 	if p.is_delete {

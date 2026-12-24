@@ -150,6 +150,98 @@ fn test_random_operations_match_a_model(t *testing.T) void {
 	}
 }
 
+fn number_key(tag u8, n u64) []u8 {
+	key := []u8{tag}
+	for i := range 8 {
+		key = append(key, u8(n >> u64(56 - 8 * i)))
+	}
+	return key
+}
+
+// The search guesses from the first 9 bytes of keys. Finds each key and the gaps next
+// to it, for keys that are spaced unevenly, shorter or longer than that.
+fn uneven_keys(kind i64) error {
+	keys := []str{}
+	for i := range 3000 {
+		n := u64(i) * 3
+		tag := u8(4)
+		switch kind {
+		case 1:
+			n = u64(i) * 0x9e3779b97f4a7c15
+		case 2:
+			n = u64(i) * u64(i) * u64(i) * 1000003
+		case 3:
+			// Most are close to each other, but some are at the other end.
+			if i % 60 == 0 {
+				n = 0xffffffffffffffff - n
+			}
+		case 4:
+			tag = u8(i % 3 + 1)
+		case 5:
+			n = u64(i / 40) << 40 | u64(i % 40)
+		default:
+		}
+		key := number_key(tag, n)
+		if kind == 6 {
+			key = key[:1 + i % 9]
+		}
+		if kind == 7 {
+			key = append(key, u8(i % 5), u8(i % 7))
+			key = key[:9 + i % 3]
+		}
+		keys = append(keys, str(key))
+	}
+	slices.sort(keys)
+	keys = slices.compact(keys)
+
+	db := try storage.open("db", options(storage.new_mem_vfs()))
+	tx := try db.begin_write()
+	root := try storage.create_tree(tx)
+	for i := range len(keys) {
+		// Not in order, so that pages are divided in the middle.
+		k := keys[i * 7919 % len(keys)]
+		try storage.put(tx, root, []u8(k), []u8(k))
+	}
+	try check(tx, []u32{root})
+	try tx.commit()
+
+	read := try db.begin_read()
+	c := storage.new_cursor(read, root)
+	for i, k := range keys {
+		value, found := try storage.get(read, root, []u8(k))
+		if !found || str(value) != k {
+			return errors.new("a key is not found, kind " + strconv.itoa(kind))
+		}
+		// Just above the key comes the next one.
+		above := k + "\0"
+		_, found = try storage.get(read, root, []u8(above))
+		if found != slices.contains(keys[i:min_of(i + 2, len(keys))], above) {
+			return errors.new("a key is found that is not there, kind " + strconv.itoa(kind))
+		}
+		try c.seek([]u8(above))
+		if c.is_valid != (i + 1 < len(keys)) || c.is_valid && str(c.key()) != keys[i + 1] {
+			return errors.new("a cursor stops at the wrong key, kind " + strconv.itoa(kind))
+		}
+	}
+	read.rollback()
+	return db.close()
+}
+
+fn min_of(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+fn test_search_among_uneven_keys(t *testing.T) void {
+	for kind := range 8 {
+		uneven_keys(kind) catch err {
+			t.error(err.error())
+		}
+	}
+}
+
 // Statements that change a few rows of a page take the changes back one by one,
 // and those that change many go back to a copy.
 fn undo_changes() error {
@@ -163,7 +255,7 @@ fn undo_changes() error {
 		model[str(key)] = "value " + strconv.itoa(100 + i)
 	}
 	for n := range 40 {
-		for kind := range 4 {
+		for kind := range 5 {
 			tx.begin_statement()
 			for i := range n {
 				key := make_key(i % 12)
@@ -174,6 +266,8 @@ fn undo_changes() error {
 					try storage.put(tx, root, key, []u8("longer value " + strconv.itoa(i)))
 				case 2:
 					_ = try storage.remove(tx, root, key)
+				case 3:
+					try storage.put(tx, root, key, []u8("less"[:4 - i / 12]))
 				default:
 					try storage.put(tx, root, make_key(100 + i), []u8("new"))
 				}

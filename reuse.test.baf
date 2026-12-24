@@ -3,6 +3,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A transaction keeps the memory of a statement for the next time, and rows can
@@ -352,5 +353,97 @@ fn test_lookups_near_the_last(t *testing.T) void {
 	}
 	ok(t, db.read(check))
 	ok(t, db.write(check))
+	ok(t, db.close())
+}
+
+// An update that finds one row by its key reads and writes the memory of a page.
+fn test_updates_of_one_row(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT NOT NULL, y TEXT NOT NULL, n INTEGER NOT NULL CHECK (n < 100)); CREATE INDEX ax ON a (x)")
+	ok(t, db.write(tx => {
+		for i := range 500 {
+			try tx.exec("INSERT INTO a VALUES ($1, $2, $3, 0)", i, "a long value for x " + strconv.itoa(i), "y" + strconv.itoa(i))
+		}
+		for i := range 500 {
+			// Shorter and longer rows, whose values come from each other.
+			try tx.exec("UPDATE a SET x = y, y = x, n = n + 1 WHERE id = $1", i)
+			if i % 3 == 0 {
+				try tx.exec("UPDATE a SET y = 'short' WHERE id = $1", i)
+			}
+			if i % 5 == 0 {
+				try tx.exec("UPDATE a SET y = y || y || y WHERE id = $1", i)
+			}
+			// Fails, and changes nothing.
+			_, err := tx.exec("UPDATE a SET x = '', y = '', n = 100 WHERE id = $1", i)
+			same(t, err != nil, true)
+		}
+		try tx.exec("UPDATE a SET id = 1000, x = y WHERE id = 7")
+		return nil
+	}))
+	ok(t, db.read(tx => {
+		for i := range 500 {
+			x := "y" + strconv.itoa(i)
+			y := "a long value for x " + strconv.itoa(i)
+			if i % 3 == 0 {
+				y = "short"
+			}
+			if i % 5 == 0 {
+				y = y + y + y
+			}
+			id := i
+			if i == 7 {
+				id = 1000
+				x = y
+			}
+			same(t, try query_one<str>(tx, "SELECT x || '/' || y || '/' || CAST(n AS TEXT) FROM a WHERE id = $1", id), x + "/" + y + "/1")
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM a WHERE x = $1", x), 1)
+		}
+		return nil
+	}))
+	problems, err := db.integrity_check()
+	ok(t, err)
+	same(t, len(problems), 0)
+	ok(t, db.close())
+}
+
+// DELETE keeps only the keys of rows, unless something needs more.
+fn test_deletes(t *testing.T) void {
+	for _, extra := range []str{"", "CREATE INDEX ak ON a (k, name)", "CREATE INDEX ap ON a (k) WHERE name <> 'n3'", "CREATE TABLE b (a INTEGER PRIMARY KEY, FOREIGN KEY (a) REFERENCES a (id) ON DELETE CASCADE)"} {
+		db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, name TEXT NOT NULL, note TEXT); " + extra)
+		ok(t, db.write(tx => {
+			for i := range 2000 {
+				try tx.exec("INSERT INTO a VALUES ($1, $2, $3, 'note')", i, i % 50, "n" + strconv.itoa(i % 7))
+			}
+			same(t, (try tx.exec("DELETE FROM a WHERE name = 'n3' AND k < 25")).rows_affected, 144)
+			same(t, (try tx.exec("DELETE FROM a WHERE k IN (1, 2, 1)")).rows_affected, 68)
+			_, err := tx.exec("DELETE FROM a WHERE 10 / (id - 1999) < 5")
+			same(t, err != nil, true)
+			same(t, try query_one<i64>(tx, "SELECT count(*) FROM a"), 1788)
+			same(t, try query_one<str>(tx, "SELECT max(note) FROM a WHERE id = 5"), "note")
+			return nil
+		}))
+		problems, err := db.integrity_check()
+		ok(t, err)
+		same(t, len(problems), 0)
+		ok(t, db.close())
+	}
+}
+
+// The clock is read when a statement first asks for it, and only then.
+fn test_now_is_the_same_in_a_statement(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, at TIMESTAMP NOT NULL)")
+	ok(t, db.write(tx => {
+		try tx.exec("INSERT INTO a SELECT 1, now() UNION ALL SELECT 2, now() UNION ALL SELECT 3, now()")
+		same(t, try query_one<i64>(tx, "SELECT count(DISTINCT at) FROM a"), 1)
+		before := time.now()
+		for range 3 {
+			// The same statement again asks the clock again.
+			at := try query_one<time.Time>(tx, "SELECT now()")
+			same(t, at.unix_nano() >= before.unix_nano(), true)
+			before = at
+			time.sleep(time.nanoseconds(time.millisecond))
+			same(t, (try query_one<time.Time>(tx, "SELECT now()")).unix_nano() > before.unix_nano(), true)
+		}
+		return nil
+	}))
 	ok(t, db.close())
 }

@@ -1,5 +1,4 @@
 import (
-	"hint"
 	"bytes"
 	"math"
 	"emsql/dberr"
@@ -27,7 +26,9 @@ type LevelState struct {
 	ranges    []Range
 	at        i64 // the next range
 	in_range  bool
-	point     []u8 // the key, when the access is a point
+	point     []u8 // the key, or what all keys of the ranges start with
+	low       []u8 // memory for the ends of a range
+	high      []u8
 	has_point bool
 	finger    storage.Finger // where the last row of the table was
 	matched   bool // whether a LEFT JOIN found a row
@@ -42,6 +43,11 @@ type LevelState struct {
 	scanned   i64
 	// Whether the ranges have only rows that meet the conditions they come from.
 	is_exact  bool
+}
+
+// Puts prefix and the key of v in the memory of out.
+fn bound_in(out []u8, prefix []u8, v types.Value) []u8 {
+	return types.append_key(append(out[:0], ...prefix), v)
 }
 
 fn append_bound(prefix []u8, v types.Value) []u8 {
@@ -101,9 +107,6 @@ fn (s *LevelState) open_ranges() error {
 	s.has_point = false
 	s.is_exact = true
 	prefix := s.point[:0]
-	if !a.is_point {
-		prefix = make([]u8, 0, 24)
-	}
 	for i, n := range a.equal {
 		v := try eval(n, f)
 		if v.is_null() {
@@ -119,8 +122,8 @@ fn (s *LevelState) open_ranges() error {
 		}
 		prefix = types.append_key(prefix, v)
 	}
+	s.point = prefix
 	if a.is_point {
-		s.point = prefix
 		s.has_point = true
 		return nil
 	}
@@ -150,43 +153,42 @@ fn (s *LevelState) open_ranges() error {
 	r := Range{}
 	if len(prefix) > 0 {
 		r.start = prefix
-		r.end = after(prefix)
+		s.high = append(append(s.high[:0], ...prefix), types.key_end)
+		r.end = s.high
 	}
 	if a.low != nil || a.high != nil {
 		kind := t.columns[path_column(t, path, len(a.equal))].kind
 		// NULL sorts first and is never inside a range.
-		r.start = after_null(prefix)
+		s.low = append(bound_in(s.low, prefix, .null), types.key_end)
 		if a.low != nil {
 			v := try eval(a.low, f)
 			if v.is_null() {
 				return nil
 			}
 			converted, is_exact := try convert_bound(v, kind)
-			r.start = append_bound(prefix, converted)
+			s.low = bound_in(s.low, prefix, converted)
 			s.is_exact = s.is_exact && is_exact
 			if is_exact && a.low_op == .gt {
-				r.start = after(r.start)
+				s.low = append(s.low, types.key_end)
 			}
 		}
+		r.start = s.low
 		if a.high != nil {
 			v := try eval(a.high, f)
 			if v.is_null() {
 				return nil
 			}
 			converted, is_exact := try convert_bound(v, kind)
-			r.end = append_bound(prefix, converted)
+			s.high = bound_in(s.high, prefix, converted)
 			s.is_exact = s.is_exact && is_exact
 			if !is_exact || a.high_op == .le {
-				r.end = after(r.end)
+				s.high = append(s.high, types.key_end)
 			}
+			r.end = s.high
 		}
 	}
 	s.ranges = append(s.ranges, r)
 	return nil
-}
-
-fn after_null(prefix []u8) []u8 {
-	return after(types.append_key(append([]u8{}, ...prefix), .null))
 }
 
 // Returns column i of the key of an index or a table. The key of an index goes on
@@ -342,8 +344,6 @@ fn (s *LevelState) registers() []types.Value {
 	return s.x.frame.regs[src.base:src.base + len(src.columns)]
 }
 
-// These are not one function because of their stack frames, see compute.
-@hint.no_inline()
 fn (s *LevelState) next_point() (bool, error) {
 	if !s.has_point {
 		return false, nil
@@ -358,7 +358,6 @@ fn (s *LevelState) next_point() (bool, error) {
 }
 
 // Reads the row of the index entry at the cursor.
-@hint.no_inline()
 fn (s *LevelState) read_entry() error {
 	src := s.level.source
 	t := src.table
@@ -389,7 +388,6 @@ fn (s *LevelState) read_entry() error {
 }
 
 // Moves the cursor to the next entry in one of the ranges.
-@hint.no_inline()
 fn (s *LevelState) next_entry() (bool, error) {
 	a := &s.level.access
 	if s.cursor == nil {
@@ -433,7 +431,6 @@ fn (s *LevelState) next_entry() (bool, error) {
 }
 
 // Moves the cursor to the start of a range, or to its end to go backwards.
-@hint.no_inline()
 fn (s *LevelState) seek(r Range) error {
 	c := s.cursor
 	if s.level.access.is_reverse {
@@ -583,9 +580,14 @@ fn (x *CoreRun) reset() void {
 	}
 	for i := range len(x.levels) {
 		s := &x.levels[i]
-		*s = LevelState{level: s.level, x: x, cursor: s.cursor, ranges: s.ranges[:0], point: s.point}
+		*s = LevelState{level: s.level, x: x, cursor: s.cursor, ranges: s.ranges[:0], point: s.point, low: s.low, high: s.high}
 	}
-	*x = CoreRun{plan: x.plan, run: x.run, own_frame: x.own_frame, frame: x.frame, levels: x.levels}
+	// Whoever asks for reused rows is done with the last one.
+	row := x.row
+	for i := range len(row) {
+		row[i] = .null
+	}
+	*x = CoreRun{plan: x.plan, run: x.run, own_frame: x.own_frame, frame: x.frame, levels: x.levels, row: row}
 }
 
 // Moves to the next row of the join.

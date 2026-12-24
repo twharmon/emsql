@@ -104,7 +104,7 @@ pub type Run struct {
 	tx     *storage.Tx
 	schema *Schema
 	params []types.Value
-	now    i64
+	now    i64 // or 0 before the statement asks for it
 	// Results of subqueries that do not depend on the row.
 	cache  []*SubResult
 
@@ -125,6 +125,7 @@ pub type Run struct {
 	key      []u8
 	entry    []u8
 	row      []types.Value
+	old      []types.Value
 }
 
 type SubResult struct {
@@ -243,9 +244,9 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 	}
 }
 
-// The rest of eval. Baf clears the stack frame of a function in each call, which
-// costs more than most cases need, so this only chooses, and each case that needs
-// memory is a function of its own. See BAF_PROBLEMS.md.
+// The rest of eval. This only chooses, and each case that needs memory is a function
+// of its own: in one function, the simple cases would pay for the stack frame of the
+// others. See BAF_PROBLEMS.md.
 @hint.no_inline()
 fn compute(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {

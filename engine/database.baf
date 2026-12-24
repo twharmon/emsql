@@ -6,7 +6,6 @@ import (
 	"emsql/storage"
 	"emsql/types"
 	"sync"
-	"time"
 )
 
 // Database is an open database file with the caches that its tasks share.
@@ -235,7 +234,7 @@ fn (x *Txn) check_deferred() error {
 }
 
 fn (x *Txn) new_run(params []types.Value) *Run {
-	return &Run{db: x.db, tx: x.tx, schema: x.schema, params: params, now: time.now().unix_nano()}
+	return &Run{db: x.db, tx: x.tx, schema: x.schema, params: params}
 }
 
 // Returns a Run for a statement, if possible the one from the last time.
@@ -250,7 +249,6 @@ fn (x *Txn) take_run(p *Prepared, params []types.Value) *Run {
 			}
 			r.params = params
 			r.schema = x.schema
-			r.now = time.now().unix_nano()
 			return r
 		}
 	}
@@ -280,7 +278,18 @@ fn (x *Txn) give_back(r *Run) void {
 	for i := range len(r.row) {
 		r.row[i] = .null
 	}
-	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, changes: r.changes, cache: r.cache, key: r.key, entry: r.entry, row: r.row}
+	for i := range len(r.old) {
+		r.old[i] = .null
+	}
+	r.params = nil
+	r.schema = nil
+	r.now = 0
+	r.has_sequence = false
+	if r.checks != nil || r.checked != nil || r.actions != nil {
+		r.checks = nil
+		r.checked = nil
+		r.actions = nil
+	}
 	if len(k.runs) == max_idle {
 		k.runs = slices.delete(k.runs, 0, 1)
 	}

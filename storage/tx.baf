@@ -23,7 +23,20 @@ pub type Tx struct {
 	prev       *Tx
 	next       *Tx
 
+	changes *Changes // nil in a read transaction
+	// Interior pages that a read transaction has used. Nobody changes a page that
+	// it can see. Allocated with the second lookup, as many have only one.
+	upper   []Upper
+	lookups i64
+}
+
+// Changes is what only a write transaction needs. It is apart from Tx, so that
+// read transactions need less memory.
+type Changes struct {
 	dirty      map[u32]*Dirty
+	// Pages of dirty that were used last, by the end of their number, which is
+	// faster than the map. Allocated once there are a few.
+	recent     []Recent
 	// A page is copied before its first change in a statement, so it can be undone.
 	statement  i64
 	undo       []Undo
@@ -35,10 +48,6 @@ pub type Tx struct {
 	path       []Step
 	cell       []u8
 	scratch    []u8 // a page
-	// Interior pages that a read transaction has used. Nobody changes a page that
-	// it can see. Allocated with the second lookup, as many have only one.
-	upper      []Upper
-	lookups    i64
 }
 
 type Upper struct {
@@ -47,6 +56,13 @@ type Upper struct {
 }
 
 const max_upper i64 = 16
+
+type Recent struct {
+	no   u32
+	page *Dirty
+}
+
+const max_recent i64 = 128
 
 type Dirty struct {
 	data      []u8
@@ -142,9 +158,9 @@ pub fn (p *Pager) begin_write() (*Tx, error) {
 		p.gate.release()
 		return nil, p.broken
 	}
-	tx := &Tx{pager: p, is_writable: true, dirty: make(map[u32]*Dirty), started: time.monotonic_now(), statement: 1}
+	tx := &Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: &Changes{dirty: make(map[u32]*Dirty), statement: 1}}
 	tx.take_snapshot()
-	tx.saved_meta = tx.meta
+	tx.changes.saved_meta = tx.meta
 	return tx, nil
 }
 
@@ -168,11 +184,7 @@ fn (tx *Tx) finish() void {
 	tx.is_done = true
 	tx.upper = nil
 	if tx.is_writable {
-		tx.dirty = nil
-		tx.undo = nil
-		tx.saved = nil
-		tx.spare = nil
-		tx.scratch = nil
+		tx.changes = &Changes{}
 		tx.pager.gate.release()
 		return
 	}
@@ -197,17 +209,17 @@ pub fn (tx *Tx) commit() error {
 		return done_error()
 	}
 	defer tx.finish()
-	if !tx.is_writable || len(tx.dirty) == 0 && tx.meta == tx.state.meta {
+	if !tx.is_writable || len(tx.changes.dirty) == 0 && tx.meta == tx.state.meta {
 		return nil
 	}
 	p := tx.pager
-	tx.statement++
+	tx.changes.statement++
 	tx.meta.change_counter++
 	first := try tx.first_page()
 	write_meta(first, tx.meta, p.page_size, p.db_id)
 
-	numbers := make([]u32, 0, len(tx.dirty))
-	for no, _ := range tx.dirty {
+	numbers := make([]u32, 0, len(tx.changes.dirty))
+	for no, _ := range tx.changes.dirty {
 		if no <= tx.meta.page_count {
 			numbers = append(numbers, no)
 		}
@@ -215,7 +227,7 @@ pub fn (tx *Tx) commit() error {
 	slices.sort(numbers)
 	pages := make([][]u8, len(numbers))
 	for i, no := range numbers {
-		d := tx.dirty[no] or {
+		d := tx.changes.dirty[no] or {
 			panic("storage: lost a page")
 		}
 		seal_page(p.crc, d.data, no)
@@ -228,7 +240,7 @@ pub fn (tx *Tx) commit() error {
 fn (tx *Tx) first_page() ([]u8, error) {
 	if tx.state.meta.page_count == 0 {
 		page := make([]u8, tx.pager.page_size)
-		tx.dirty[1] = &Dirty{data: page, statement: tx.statement}
+		tx.changes.dirty[1] = &Dirty{data: page, statement: tx.changes.statement}
 		return page, nil
 	}
 	return tx.get_mut(1)
@@ -242,35 +254,37 @@ pub fn (tx *Tx) lane(n i64) i64 {
 
 // Marks the start of a statement, the unit that `undo_statement` reverts.
 pub fn (tx *Tx) begin_statement() void {
-	tx.statement++
-	for _, u := range tx.undo {
-		if u.copy != nil && len(tx.spare) < max_spare {
-			tx.spare = append(tx.spare, u.copy)
+	tx.changes.statement++
+	for _, u := range tx.changes.undo {
+		if u.copy != nil && len(tx.changes.spare) < max_spare {
+			tx.changes.spare = append(tx.changes.spare, u.copy)
 		}
 	}
-	tx.undo = tx.undo[:0]
-	tx.saved = tx.saved[:0]
-	tx.saved_meta = tx.meta
+	tx.changes.undo = tx.changes.undo[:0]
+	tx.changes.saved = tx.changes.saved[:0]
+	tx.changes.saved_meta = tx.meta
 }
 
 // Reverts all changes since `begin_statement`.
 pub fn (tx *Tx) undo_statement() void {
-	for i := len(tx.undo) - 1; i >= 0; i-- {
-		u := tx.undo[i]
+	for i := len(tx.changes.undo) - 1; i >= 0; i-- {
+		u := tx.changes.undo[i]
 		if u.prev == nil {
-			delete(tx.dirty, u.no)
+			delete(tx.changes.dirty, u.no)
+			tx.forget(u.no)
 		} else {
 			if u.copy != nil {
 				u.prev.data = u.copy
 			}
-			u.small.take_back(u.prev.data, tx.saved)
-			tx.dirty[u.no] = u.prev
+			u.small.take_back(u.prev.data, tx.changes.saved)
+			tx.changes.dirty[u.no] = u.prev
+			tx.forget(u.no)
 		}
 	}
-	tx.undo = tx.undo[:0]
-	tx.saved = tx.saved[:0]
-	tx.meta = tx.saved_meta
-	tx.statement++
+	tx.changes.undo = tx.changes.undo[:0]
+	tx.changes.saved = tx.changes.saved[:0]
+	tx.meta = tx.changes.saved_meta
+	tx.changes.statement++
 }
 
 // Returns a page for reading. A page of a write transaction can change with the
@@ -280,7 +294,7 @@ fn (tx *Tx) get(no u32) ([]u8, error) {
 		if tx.is_done {
 			return nil, done_error()
 		}
-		d := tx.dirty[no] or nil
+		d := tx.find_dirty(no)
 		if d != nil {
 			return d.data, nil
 		}
@@ -303,11 +317,11 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	if !tx.is_writable {
 		return nil, dberr.new(.read_only, "a read transaction cannot change the database")
 	}
-	d := tx.dirty[no] or nil
+	d := tx.find_dirty(no)
 	if d != nil {
-		if d.statement != tx.statement {
-			tx.undo = append(tx.undo, Undo{no: no, prev: d, copy: tx.copy_page(d.data)})
-			d.statement = tx.statement
+		if d.statement != tx.changes.statement {
+			tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: d, copy: tx.copy_page(d.data)})
+			d.statement = tx.changes.statement
 		}
 		return d.data, nil
 	}
@@ -322,13 +336,13 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 // Returns a page that the transaction has changed before, for a small change of
 // cell idx, or nil if the page has to be copied first or lacks the room.
 fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
-	d := tx.dirty[no] or nil
+	d := tx.find_dirty(no)
 	if d == nil || get_u16(d.data, 12) - page_header - cell_count(d.data) * 2 < room {
 		return nil
 	}
-	if d.statement != tx.statement {
-		if d.small_in != tx.statement {
-			d.small_in = tx.statement
+	if d.statement != tx.changes.statement {
+		if d.small_in != tx.changes.statement {
+			d.small_in = tx.changes.statement
 			d.small = 0
 		}
 		if d.small == max_small {
@@ -341,11 +355,11 @@ fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
 			change.at = cell_at(d.data, idx)
 		}
 		if kind == .overwritten {
-			change.saved = len(tx.saved)
+			change.saved = len(tx.changes.saved)
 			change.size = cell_size(d.data, change.at)
-			tx.saved = append(tx.saved, ...d.data[change.at:change.at + change.size])
+			tx.changes.saved = append(tx.changes.saved, ...d.data[change.at:change.at + change.size])
 		}
-		tx.undo = append(tx.undo, Undo{no: no, prev: d, small: change})
+		tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: d, small: change})
 	}
 	return d.data
 }
@@ -375,9 +389,9 @@ fn (c *CellChange) take_back(page []u8, saved []u8) void {
 
 fn (tx *Tx) copy_page(page []u8) []u8 {
 	var out []u8
-	if n := len(tx.spare); n > 0 {
-		out = tx.spare[n - 1]
-		tx.spare = tx.spare[:n - 1]
+	if n := len(tx.changes.spare); n > 0 {
+		out = tx.changes.spare[n - 1]
+		tx.changes.spare = tx.changes.spare[:n - 1]
 	} else {
 		out = make([]u8, len(page))
 	}
@@ -386,8 +400,32 @@ fn (tx *Tx) copy_page(page []u8) []u8 {
 }
 
 fn (tx *Tx) set_dirty(no u32, prev *Dirty, page []u8) void {
-	tx.undo = append(tx.undo, Undo{no: no, prev: prev})
-	tx.dirty[no] = &Dirty{data: page, statement: tx.statement}
+	tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: prev})
+	tx.changes.dirty[no] = &Dirty{data: page, statement: tx.changes.statement}
+	tx.forget(no)
+}
+
+// Returns what the transaction made of a page, or nil if it did not change it.
+fn (tx *Tx) find_dirty(no u32) *Dirty {
+	at := i64(no) & (max_recent - 1)
+	if tx.changes.recent != nil && tx.changes.recent[at].no == no {
+		return tx.changes.recent[at].page
+	}
+	d := tx.changes.dirty[no] or nil
+	if d != nil && len(tx.changes.dirty) > 4 {
+		if tx.changes.recent == nil {
+			tx.changes.recent = make([]Recent, max_recent)
+		}
+		tx.changes.recent[at] = Recent{no: no, page: d}
+	}
+	return d
+}
+
+// Has to follow each change of dirty.
+fn (tx *Tx) forget(no u32) void {
+	if tx.changes.recent != nil {
+		tx.changes.recent[i64(no) & (max_recent - 1)] = {}
+	}
 }
 
 // Free pages are listed in trunk pages, themselves free: after the header come
@@ -423,12 +461,12 @@ fn (tx *Tx) alloc(kind u8) (u32, []u8, error) {
 	}
 	page := make([]u8, tx.pager.page_size)
 	init_page(page, kind)
-	tx.set_dirty(no, tx.dirty[no] or nil, page)
+	tx.set_dirty(no, tx.find_dirty(no), page)
 	return no, page, nil
 }
 
 fn (tx *Tx) free(no u32) error {
-	d := tx.dirty[no] or nil
+	d := tx.find_dirty(no)
 	head := tx.meta.free_head
 	tx.meta.free_count++
 	if head != 0 {
@@ -439,8 +477,9 @@ fn (tx *Tx) free(no u32) error {
 			put_u32(trunk, free_entries + count * 4, no)
 			put_u32(trunk, page_header, u32(count + 1))
 			if d != nil {
-				tx.undo = append(tx.undo, Undo{no: no, prev: d})
-				delete(tx.dirty, no)
+				tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: d})
+				delete(tx.changes.dirty, no)
+				tx.forget(no)
 			}
 			return nil
 		}

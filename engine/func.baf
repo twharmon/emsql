@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Func enum {
@@ -187,6 +188,9 @@ fn integer_arg(v types.Value, what str) (i64, error) {
 fn eval_call(c *Call, f *Frame) (types.Value, error) {
 	switch c.func {
 	case .now:
+		if f.run.now == 0 {
+			f.run.now = time.now().unix_nano()
+		}
 		return .timestamp(f.run.now), nil
 	case .coalesce:
 		for _, a := range c.args {
