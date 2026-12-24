@@ -324,9 +324,13 @@ class Gen:
             text += " ON CONFLICT DO NOTHING"
         elif c < 0.75:
             col, k = self.pick(others)
+            # Both evaluate a subquery once, but at different times: it sees the
+            # rows that were stored so far.
+            self.plain = True
             text += f" ON CONFLICT ({', '.join(info['key'])}) DO UPDATE SET {col} = {self.pick(['excluded.' + col, self.literal(k), self.expr([(t, c, k) for c, k in info['cols']] + [('excluded', c, k) for c, k in cols], k, 1)])}"
             if self.chance(0.3):
                 text += f" WHERE {self.predicate([(t, c, k) for c, k in info['cols']], 1)}"
+            self.plain = False
         if self.chance(0.3):
             text += " RETURNING " + self.expr([(t, c, k) for c, k in info["cols"]], "int", 1).replace(t + ".", "")
         return text, False

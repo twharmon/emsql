@@ -183,6 +183,27 @@ fn (n *Needle) compare(page []u8, at i64, size i64) i64 {
 	return bytes.compare(page[at:at + size], n.key)
 }
 
+// Puts a cell in the place of cell i, which stays where it is as garbage. The
+// page must have room for it in one piece.
+fn replace_cell(page []u8, i i64, cell []u8) void {
+	garbage := get_u16(page, 14) + cell_size(page, cell_at(page, i))
+	top := get_u16(page, 12) - len(cell)
+	copy(page[top:], cell)
+	put_u16(page, page_header + i * 2, top)
+	put_u16(page, 12, top)
+	put_u16(page, 14, garbage)
+}
+
+// Removes cell i, which stays where it is as garbage.
+fn drop_cell(page []u8, i i64) void {
+	n := cell_count(page)
+	put_u16(page, 14, get_u16(page, 14) + cell_size(page, cell_at(page, i)))
+	for j := i; j < n - 1; j++ {
+		put_u16(page, page_header + j * 2, cell_at(page, j + 1))
+	}
+	put_u16(page, 10, n - 1)
+}
+
 // Returns the position of the first key that is at least key, and whether it is equal.
 fn search_leaf(page []u8, key []u8) (i64, bool) {
 	needle := new_needle(key)
@@ -279,6 +300,12 @@ fn long_value(tx *Tx, begin []u8, next u32, n i64) ([]u8, error) {
 		next = get_u32(over, 16)
 	}
 	return out, nil
+}
+
+fn has_overflow(page []u8, i i64) bool {
+	at := cell_at(page, i)
+	n := i64(get_u32(page, at + 2))
+	return local_size(len(page), get_u16(page, at), n) < n
 }
 
 fn free_overflow(tx *Tx, page []u8, i i64) error {
@@ -378,28 +405,61 @@ fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
 
 // Sets the value of key.
 pub fn put(tx *Tx, root u32, key []u8, value []u8) error {
+	_ = try store(tx, root, key, value, false)
+	return nil
+}
+
+// Stores a value under a new key. If the key exists, nothing changes and the
+// result is false.
+pub fn add(tx *Tx, root u32, key []u8, value []u8) (bool, error) {
+	return store(tx, root, key, value, true)
+}
+
+fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 	if len(key) > max_key(tx.pager.page_size) {
-		return dberr.new(.too_big, "a key of " + strconv.itoa(len(key)) + " bytes is too long for an index or primary key; the limit is " + strconv.itoa(max_key(tx.pager.page_size)))
+		return false, dberr.new(.too_big, "a key of " + strconv.itoa(len(key)) + " bytes is too long for an index or primary key; the limit is " + strconv.itoa(max_key(tx.pager.page_size)))
 	}
 	if len(value) > 0x7fffffff {
-		return dberr.new(.too_big, "a row is larger than 2 GiB")
+		return false, dberr.new(.too_big, "a row is larger than 2 GiB")
 	}
 	path, found := try descend(tx, root, key)
 	leaf := path[len(path) - 1]
-	page := try tx.get_mut(leaf.no)
 	if found {
+		if only_new {
+			return false, nil
+		}
+		if !has_overflow(try tx.get(leaf.no), leaf.idx) && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
+			cell := try make_leaf_cell(tx, key, value)
+			now := try tx.get(leaf.no)
+			at := cell_at(now, leaf.idx)
+			if cell_size(now, at) == len(cell) {
+				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
+				if page != nil {
+					copy(page[at:], cell)
+					return true, nil
+				}
+			}
+			page := tx.get_for_cell(leaf.no, .replaced, leaf.idx, len(cell))
+			if page != nil {
+				replace_cell(page, leaf.idx, cell)
+				return true, nil
+			}
+		}
+		page := try tx.get_mut(leaf.no)
 		try free_overflow(tx, page, leaf.idx)
 		at := cell_at(page, leaf.idx)
 		old := cell_size(page, at)
 		cell := try make_leaf_cell(tx, key, value)
 		if len(cell) == old {
 			copy(page[at:], cell)
-			return nil
+			return true, nil
 		}
 		remove_cell(page, leaf.idx)
-		return insert_at(tx, path, cell)
+		try insert_at(tx, path, cell)
+		return true, nil
 	}
-	return insert_at(tx, path, try make_leaf_cell(tx, key, value))
+	try insert_at(tx, path, try make_leaf_cell(tx, key, value))
+	return true, nil
 }
 
 // Inserts a cell at the end of path, splitting pages that are full.
@@ -407,7 +467,10 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 	level := len(path) - 1
 	for {
 		step := path[level]
-		page := try tx.get_mut(step.no)
+		page := tx.get_for_cell(step.no, .inserted, step.idx, len(cell) + 2)
+		if page == nil {
+			page = try tx.get_mut(step.no)
+		}
 		if insert_cell(page, step.idx, cell) {
 			return nil
 		}
@@ -524,9 +587,17 @@ pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
 		return false, nil
 	}
 	leaf := path[len(path) - 1]
-	page := try tx.get_mut(leaf.no)
-	try free_overflow(tx, page, leaf.idx)
-	remove_cell(page, leaf.idx)
+	var page []u8
+	if !has_overflow(try tx.get(leaf.no), leaf.idx) {
+		page = tx.get_for_cell(leaf.no, .removed, leaf.idx, 0)
+	}
+	if page != nil {
+		drop_cell(page, leaf.idx)
+	} else {
+		page = try tx.get_mut(leaf.no)
+		try free_overflow(tx, page, leaf.idx)
+		remove_cell(page, leaf.idx)
+	}
 	for level := len(path) - 1; level > 0; level-- {
 		if !(try merge_with_sibling(tx, path[level - 1], path[level].no)) {
 			break

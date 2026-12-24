@@ -27,6 +27,7 @@ pub type Tx struct {
 	// A page is copied before its first change in a statement, so it can be undone.
 	statement  i64
 	undo       []Undo
+	saved      []u8 // old cells, see CellChange
 	saved_meta Meta
 	// Copies that are no longer needed, for the next statements.
 	spare      [][]u8
@@ -37,14 +38,43 @@ pub type Tx struct {
 
 type Dirty struct {
 	data      []u8
-	statement i64
+	statement i64 // the last statement that has a copy of the page to go back to
+	// How many small changes the statement small_in has made without a copy.
+	small_in  i64
+	small     i64
 }
 
 type Undo struct {
-	no   u32
-	prev *Dirty // nil if the page was not changed before
-	copy []u8 // what prev had if it was changed in place, or else nil
+	no    u32
+	prev  *Dirty // nil if the page was not changed before
+	copy  []u8 // what prev had if it was changed in place, or else nil
+	// A small change in place, which needs no copy.
+	small CellChange
 }
+
+// CellChange says how to take back a change of one cell. That is possible
+// because such changes write to free space and leave old cells as they are, or
+// keep the bytes that they overwrite.
+type CellChange struct {
+	kind   CellChangeKind
+	idx    i64
+	at     i64 // the position of the cell that was replaced or removed
+	saved  i64 // where Tx.saved has the bytes of the cell that was overwritten
+	size   i64
+	header u64 // the page from byte 8 to 16, as it was
+}
+
+type CellChangeKind enum {
+	none
+	inserted
+	replaced
+	overwritten
+	removed
+}
+
+// After this many small changes to a page in a statement, a copy takes less
+// memory than remembering more of them.
+const max_small i64 = 16
 
 const max_spare i64 = 64
 
@@ -126,6 +156,7 @@ fn (tx *Tx) finish() void {
 	if tx.is_writable {
 		tx.dirty = nil
 		tx.undo = nil
+		tx.saved = nil
 		tx.spare = nil
 		tx.pager.gate.release()
 		return
@@ -197,6 +228,7 @@ pub fn (tx *Tx) begin_statement() void {
 		}
 	}
 	tx.undo = tx.undo[:0]
+	tx.saved = tx.saved[:0]
 	tx.saved_meta = tx.meta
 }
 
@@ -210,10 +242,12 @@ pub fn (tx *Tx) undo_statement() void {
 			if u.copy != nil {
 				u.prev.data = u.copy
 			}
+			u.small.take_back(u.prev.data, tx.saved)
 			tx.dirty[u.no] = u.prev
 		}
 	}
 	tx.undo = tx.undo[:0]
+	tx.saved = tx.saved[:0]
 	tx.meta = tx.saved_meta
 	tx.statement++
 }
@@ -262,6 +296,60 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	copy(page, old)
 	tx.set_dirty(no, nil, page)
 	return page, nil
+}
+
+// Returns a page that the transaction has changed before, for a small change of
+// cell idx, or nil if the page has to be copied first or lacks the room.
+fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
+	d := tx.dirty[no] or nil
+	if d == nil || get_u16(d.data, 12) - page_header - cell_count(d.data) * 2 < room {
+		return nil
+	}
+	if d.statement != tx.statement {
+		if d.small_in != tx.statement {
+			d.small_in = tx.statement
+			d.small = 0
+		}
+		if d.small == max_small {
+			return nil
+		}
+		d.small++
+		change := CellChange{kind: kind, idx: idx}
+		change.header = get_u64(d.data, 8)
+		if kind != .inserted {
+			change.at = cell_at(d.data, idx)
+		}
+		if kind == .overwritten {
+			change.saved = len(tx.saved)
+			change.size = cell_size(d.data, change.at)
+			tx.saved = append(tx.saved, ...d.data[change.at:change.at + change.size])
+		}
+		tx.undo = append(tx.undo, Undo{no: no, prev: d, small: change})
+	}
+	return d.data
+}
+
+fn (c *CellChange) take_back(page []u8, saved []u8) void {
+	if c.kind == .none {
+		return
+	}
+	n := cell_count(page)
+	switch c.kind {
+	case .inserted:
+		for i := c.idx; i < n - 1; i++ {
+			put_u16(page, page_header + i * 2, cell_at(page, i + 1))
+		}
+	case .removed:
+		for i := n; i > c.idx; i-- {
+			put_u16(page, page_header + i * 2, cell_at(page, i - 1))
+		}
+		put_u16(page, page_header + c.idx * 2, c.at)
+	case .overwritten:
+		copy(page[c.at:], saved[c.saved:c.saved + c.size])
+	default:
+		put_u16(page, page_header + c.idx * 2, c.at)
+	}
+	put_u64(page, 8, c.header)
 }
 
 fn (tx *Tx) copy_page(page []u8) []u8 {

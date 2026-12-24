@@ -33,7 +33,7 @@ fn main() error {
 }
 ```
 
-[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.19.
+[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.20.
 
 ## Using it
 
@@ -128,24 +128,24 @@ emsql against SQLite in three ways: 3.54 called from C, and through `database/sq
 [mattn/go-sqlite3](https://github.com/mattn/go-sqlite3), which calls SQLite in C, and
 [modernc.org/sqlite](https://modernc.org/sqlite), which is SQLite translated to Go. All have a write-ahead log, full
 syncs and a cache of 64 MiB, and sort in memory. 200,000 rows on Linux with btrfs and 8 cores (Ryzen 7 7840HS),
-Baf 0.0.19, medians of four rounds:
+Baf 0.0.20, medians of four rounds:
 
 |                                    |   emsql | SQLite, C | Go, mattn | Go, modernc | emsql / SQLite, C | emsql / Go, mattn | emsql / Go, modernc |
 | ---------------------------------- | ------: | --------: | --------: | ----------: | ----------------: | ----------------: | ------------------: |
-| Insert a row with an index         | 1.71 µs |   0.75 µs |   1.31 µs |     1.80 µs |              2.3x |              1.3x |                1.0x |
-| Read a row by primary key          | 0.73 µs |   0.29 µs |   1.43 µs |     1.69 µs |              2.6x |              0.5x |                0.4x |
-| Read a row through an index        | 0.98 µs |   0.43 µs |   1.58 µs |     1.96 µs |              2.3x |              0.6x |                0.5x |
-| Read a range of 100, per row       | 0.10 µs |   0.03 µs |   0.22 µs |     0.12 µs |              3.0x |              0.5x |                0.8x |
-| Scan with LIKE and sum, per row    | 0.10 µs |   0.04 µs |   0.04 µs |     0.07 µs |              2.6x |              2.7x |                1.4x |
-| Join by primary key, per row       | 0.43 µs |   0.14 µs |   0.15 µs |     0.29 µs |              3.1x |              2.9x |                1.5x |
-| GROUP BY into 1000 groups, per row | 0.11 µs |   0.17 µs |   0.17 µs |     0.26 µs |              0.6x |              0.7x |                0.4x |
-| ORDER BY with LIMIT 1, per row     | 0.12 µs |   0.04 µs |   0.04 µs |     0.08 µs |              2.9x |              3.2x |                1.4x |
-| ORDER BY of all rows, per row      | 0.33 µs |   0.50 µs |   0.50 µs |     0.88 µs |              0.6x |              0.6x |                0.4x |
-| Update a row by primary key        | 2.37 µs |   0.66 µs |   1.10 µs |     1.54 µs |              3.6x |              2.2x |                1.5x |
-| Delete every other row, per row    | 1.45 µs |   0.80 µs |   0.82 µs |     1.08 µs |              1.8x |              1.8x |                1.3x |
-| Durable commit of one update       |  3.2 ms |    3.3 ms |    3.3 ms |      3.2 ms |              1.0x |              1.0x |                1.0x |
+| Insert a row with an index         | 1.51 µs |   0.78 µs |   1.39 µs |     1.97 µs |              1.9x |              1.1x |                0.8x |
+| Read a row by primary key          | 0.81 µs |   0.31 µs |   1.60 µs |     1.91 µs |              2.6x |              0.5x |                0.4x |
+| Read a row through an index        | 1.08 µs |   0.46 µs |   1.74 µs |     2.18 µs |              2.4x |              0.6x |                0.5x |
+| Read a range of 100, per row       | 0.11 µs |   0.04 µs |   0.24 µs |     0.14 µs |              2.7x |              0.4x |                0.8x |
+| Scan with LIKE and sum, per row    | 0.10 µs |   0.04 µs |   0.04 µs |     0.08 µs |              2.4x |              2.5x |                1.3x |
+| Join by primary key, per row       | 0.46 µs |   0.14 µs |   0.17 µs |     0.31 µs |              3.2x |              2.8x |                1.5x |
+| GROUP BY into 1000 groups, per row | 0.11 µs |   0.18 µs |   0.18 µs |     0.28 µs |              0.6x |              0.6x |                0.4x |
+| ORDER BY with LIMIT 1, per row     | 0.12 µs |   0.04 µs |   0.04 µs |     0.11 µs |              2.8x |              3.1x |                1.1x |
+| ORDER BY of all rows, per row      | 0.35 µs |   0.55 µs |   0.56 µs |     0.99 µs |              0.6x |              0.6x |                0.3x |
+| Update a row by primary key        | 2.34 µs |   0.71 µs |   1.19 µs |     1.74 µs |              3.3x |              2.0x |                1.3x |
+| Delete every other row, per row    | 1.58 µs |   0.88 µs |   0.93 µs |     1.13 µs |              1.8x |              1.7x |                1.4x |
+| Durable commit of one update       |  3.4 ms |    3.3 ms |    3.3 ms |      3.4 ms |              1.0x |              1.0x |                1.0x |
 | Size of the file                   | 17.2 MB |    8.2 MB |    8.2 MB |      8.2 MB |              2.1x |              2.1x |                2.1x |
-| Weighted average of the times      | 0.79 µs |   0.38 µs |   0.94 µs |     1.17 µs |              2.1x |              0.8x |                0.7x |
+| Weighted average of the times      | 0.82 µs |   0.40 µs |   1.02 µs |     1.30 µs |              2.0x |              0.8x |                0.6x |
 
 The average is a geometric mean, so slow operations do not count for more than fast ones. Reading has 70 % of the weight
 and writing 30 %; the weights are in `bench/run.py`.
@@ -154,10 +154,10 @@ Reads by primary key in a transaction each, in millions per second. SQLite has a
 
 | Tasks       |    1 |    2 |    4 |    8 |   16 |
 | ----------- | ---: | ---: | ---: | ---: | ---: |
-| emsql       | 0.83 | 1.57 | 2.54 | 3.74 | 4.05 |
-| SQLite, C   | 0.64 | 0.68 | 3.42 | 4.02 | 4.20 |
-| Go, mattn   | 0.32 | 0.45 | 0.75 | 0.79 | 0.82 |
-| Go, modernc | 0.26 | 0.52 | 0.61 | 0.76 | 0.72 |
+| emsql       | 0.68 | 1.41 | 2.39 | 3.40 | 3.61 |
+| SQLite, C   | 0.57 | 0.66 | 2.25 | 3.86 | 4.09 |
+| Go, mattn   | 0.29 | 0.41 | 0.71 | 0.74 | 0.78 |
+| Go, modernc | 0.23 | 0.48 | 0.57 | 0.73 | 0.68 |
 
 With one or two threads, most of the time of SQLite in C goes into locking the file here. emsql locks it only once, when it
 opens it.

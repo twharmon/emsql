@@ -367,12 +367,7 @@ pub fn is_utf8(s str) bool {
 pub fn own(v Value) Value {
 	switch v {
 	case .text(s):
-		if len(s) == 0 {
-			return .text("")
-		}
-		out := make([]u8, len(s))
-		copy(out, s)
-		return .text(unsafe.str_from_bytes(out))
+		return .text(strings.clone(s))
 	case .blob(b):
 		out := make([]u8, len(b))
 		copy(out, b)

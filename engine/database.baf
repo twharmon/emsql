@@ -193,7 +193,7 @@ fn (x *Txn) give_back(r *Run) void {
 	if cap(r.encoded) > 1 << 16 {
 		r.encoded = nil
 	}
-	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, cache: r.cache}
+	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, changes: r.changes, cache: r.cache}
 	if len(x.idle) == max_idle {
 		x.idle = slices.delete(x.idle, 0, 1)
 	}
@@ -326,7 +326,7 @@ pub fn (r *Rows) reuse_rows() void {
 // Returns the next row, or nil after the last.
 pub fn (r *Rows) next() ([]types.Value, error) {
 	if r.is_open {
-		return try r.query.next(), nil
+		return r.query.next()
 	}
 	if r.at >= len(r.buffer) {
 		return nil, nil

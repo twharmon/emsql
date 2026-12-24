@@ -150,6 +150,50 @@ fn test_random_operations_match_a_model(t *testing.T) void {
 	}
 }
 
+// Statements that change a few rows of a page take the changes back one by one,
+// and those that change many go back to a copy.
+fn undo_changes() error {
+	db := try storage.open("u", options(storage.new_mem_vfs()))
+	tx := try db.begin_write()
+	root := try storage.create_tree(tx)
+	model := make(map[str]str)
+	for i := range 12 {
+		key := make_key(i)
+		try storage.put(tx, root, key, []u8("value " + strconv.itoa(100 + i)))
+		model[str(key)] = "value " + strconv.itoa(100 + i)
+	}
+	for n := range 40 {
+		for kind := range 4 {
+			tx.begin_statement()
+			for i := range n {
+				key := make_key(i % 12)
+				switch kind {
+				case 0:
+					try storage.put(tx, root, key, []u8("other " + strconv.itoa(200 + i)))
+				case 1:
+					try storage.put(tx, root, key, []u8("longer value " + strconv.itoa(i)))
+				case 2:
+					_ = try storage.remove(tx, root, key)
+				default:
+					try storage.put(tx, root, make_key(100 + i), []u8("new"))
+				}
+			}
+			tx.undo_statement()
+			verify(tx, root, model) catch err {
+				return errors.new(fmt.sprintf("%d changes of kind %d: %s", n, kind, err.error()))
+			}
+		}
+	}
+	tx.rollback()
+	return db.close()
+}
+
+fn test_undo_of_few_and_many_changes(t *testing.T) void {
+	undo_changes() catch err {
+		t.error(err.error())
+	}
+}
+
 // Runs commits until the power fails at operation fail_at. Whatever is on the
 // disk then must be the state after the last successful commit, or after the
 // one that was under way.

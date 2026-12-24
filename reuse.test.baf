@@ -163,3 +163,33 @@ fn test_bounds_are_exact(t *testing.T) void {
 	})
 	ok(t, db.close())
 }
+
+// Without a unique index, a new row is stored without looking for its key first.
+fn test_same_primary_key(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER NOT NULL DEFAULT 7); CREATE INDEX a_n ON a (n)")
+	add := (statement str) (i64, error) => {
+		changed := 0
+		try db.write(tx => {
+			changed = (try tx.exec(statement)).rows_affected
+			return nil
+		})
+		return changed, nil
+	}
+	total := () i64 => {
+		n := -1
+		ok(t, db.read(tx => {
+			n = try query_one<i64>(tx, "SELECT sum(id * 100 + n) FROM a")
+			return nil
+		}))
+		return n
+	}
+	same(t, add("INSERT INTO a VALUES (1, 1), (2, 2)") catch 0, 2)
+	_, failed := add("INSERT INTO a VALUES (3, 3), (1, 9)")
+	fails(t, failed, err_unique(), "a already has a row with (id) = (1)")
+	same(t, total(), 303)
+	same(t, add("INSERT INTO a VALUES (3, 3), (1, 9) ON CONFLICT DO NOTHING") catch 0, 1)
+	same(t, total(), 606)
+	same(t, add("INSERT INTO a (id) VALUES (3), (4) ON CONFLICT (id) DO UPDATE SET n = excluded.n + 1") catch 0, 2)
+	same(t, total(), 1018)
+	ok(t, db.close())
+}

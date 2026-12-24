@@ -27,6 +27,9 @@ type InsertPlan struct {
 	set          []SetColumn
 	where        *Node
 	returning    []*Node
+	defaults     []i64 // the columns that get their DEFAULT
+	has_identity bool // whether the identity column is given
+	finds_first  bool // whether to look for a conflict before storing a row
 }
 
 // Changes the rows that core finds. UPDATE has a set, DELETE does not.
@@ -144,6 +147,13 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 			}
 		}
 	}
+	for i, c := range t.columns {
+		if c.default_to != nil && !slices.contains(p.columns, i) {
+			p.defaults = append(p.defaults, i)
+		}
+	}
+	p.has_identity = slices.contains(p.columns, t.identity)
+	p.finds_first = p.has_conflict || slices.contains_func(t.indexes, index => index.is_unique)
 	nodes, columns := try b.returning(t, q.alias, q.returning)
 	p.returning = nodes
 	return p, columns, nil
@@ -294,16 +304,25 @@ fn (r *Run) put_row(t *Table, key []u8, row []types.Value) error {
 }
 
 // Stores a new row that has no conflicts.
-fn (r *Run) store_row(t *Table, row []types.Value) error {
+// Stores a new row and its index entries. With only_new, the result is false if
+// there is a row with the same primary key, and nothing changes.
+fn (r *Run) store_row(t *Table, row []types.Value, only_new bool) (bool, error) {
 	key := t.row_key(row)
-	try r.put_row(t, key, row)
+	if only_new {
+		r.encoded = types.append_row(r.encoded[:0], row)
+		if !(try storage.add(r.tx, t.root, key, r.encoded)) {
+			return false, nil
+		}
+	} else {
+		try r.put_row(t, key, row)
+	}
 	for _, index := range t.indexes {
 		if try index.covers_row(r, row) {
 			try storage.put(r.tx, index.root, entry_key(index, row, key), nil)
 		}
 	}
 	r.note_child(t, row, nil)
-	return nil
+	return true, nil
 }
 
 type RowChange struct {
@@ -689,23 +708,17 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 			source = append(source, row)
 		}
 	}
-	plain := &Frame{run: r}
 	for _, values := range source {
 		row := make([]types.Value, len(t.columns))
-		given := make([]bool, len(t.columns))
 		for i, c := range p.columns {
 			row[c] = try convert_for(values[i], t, c)
-			given[c] = true
 		}
-		for i, c := range t.columns {
-			if given[i] || c.default_to == nil {
-				continue
-			}
-			row[i] = try convert_for(try eval(c.default_to, plain), t, i)
+		for _, c := range p.defaults {
+			row[c] = try convert_for(try eval(t.columns[c].default_to, &Frame{run: r}), t, c)
 		}
 		if id := t.identity; id >= 0 {
 			next := try r.next_identity(t)
-			if given[id] {
+			if p.has_identity {
 				if t.columns[id].identity == .always && !p.overriding {
 					return column_error(.constraint, t, id, "is GENERATED ALWAYS; leave it out, or use OVERRIDING SYSTEM VALUE")
 				}
@@ -727,6 +740,14 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 		try r.check_row(t, row)
 
 		stored := row
+		if !p.finds_first {
+			if !(try r.store_row(t, row, true)) {
+				return unique_error(t, nil, row)
+			}
+			out.affected++
+			try r.add_returning(p.returning, stored, out)
+			continue
+		}
 		conflict, index := try r.find_conflict(p, row)
 		if conflict != nil {
 			if !p.has_conflict || !p.any_target && index != p.target {
@@ -744,7 +765,7 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 			stored = try new_row(t, p.set, old, f)
 			try r.update_rows(t, []RowChange{RowChange{old: old, row: stored}})
 		} else {
-			try r.store_row(t, row)
+			_ = try r.store_row(t, row, false)
 		}
 		out.affected++
 		try r.add_returning(p.returning, stored, out)
@@ -812,7 +833,7 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	// All rows are found, and their new values computed, before any changes.
 	x := r.open_whole(p.core)
 	rows := [][]types.Value{}
-	changes := []RowChange{}
+	changes := r.changes[:0]
 	for try x.advance() {
 		old := slices.map(x.frame.regs[:len(t.columns)], types.own)
 		if p.is_delete {
@@ -830,6 +851,10 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	try r.update_rows(t, changes)
 	for _, c := range changes {
 		try r.add_returning(p.returning, c.row, out)
+	}
+	if len(changes) == 1 {
+		changes[0] = {}
+		r.changes = changes
 	}
 	return nil
 }

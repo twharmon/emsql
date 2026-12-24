@@ -120,6 +120,7 @@ pub type Run struct {
 	prepared *Prepared
 	core     *CoreRun // the main one of the statement
 	encoded  []u8
+	changes  []RowChange
 }
 
 type SubResult struct {
@@ -225,7 +226,6 @@ fn is_constant(n *Node) bool {
 	return result
 }
 
-// Returning `try f(), nil` instead of f() avoids a slow copy, see BAF_PROBLEMS.md.
 fn eval(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {
 	case .slot(i):
@@ -235,7 +235,7 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 	case .param(i):
 		return f.run.params[i], nil
 	default:
-		return try compute(n, f), nil
+		return compute(n, f)
 	}
 }
 
@@ -245,7 +245,7 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 fn compute(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {
 	case .slot, .constant, .param:
-		return try eval(n, f), nil
+		return eval(n, f)
 	case .outer(o):
 		at := f
 		for range o.depth {
@@ -255,11 +255,11 @@ fn compute(n *Node, f *Frame) (types.Value, error) {
 	case .compare(c):
 		a := try eval(c.left, f)
 		b := try eval(c.right, f)
-		return try compare_values(c.op, a, b), nil
+		return compare_values(c.op, a, b)
 	case .all_of(p):
-		return try eval_all_of(p, f), nil
+		return eval_all_of(p, f)
 	case .any_of(p):
-		return try eval_any_of(p, f), nil
+		return eval_any_of(p, f)
 	case .invert(x):
 		v := try eval(x, f)
 		switch v {
@@ -274,7 +274,7 @@ fn compute(n *Node, f *Frame) (types.Value, error) {
 		case .null:
 			return v, nil
 		case .integer(i):
-			return try subtract(0, i), nil
+			return subtract(0, i)
 		case .real(r):
 			return .real(-r), nil
 		default:
@@ -290,28 +290,28 @@ fn compute(n *Node, f *Frame) (types.Value, error) {
 	case .arith(c):
 		a := try eval(c.left, f)
 		b := try eval(c.right, f)
-		return try arithmetic(c.op, a, b), nil
+		return arithmetic(c.op, a, b)
 	case .concat(p):
-		return try eval_concat(p, f), nil
+		return eval_concat(p, f)
 	case .null_test(t):
 		v := try eval(t.value, f)
 		return .boolean(v.is_null() != t.is_negated), nil
 	case .in_list(l):
-		return try eval_in_list(l, f), nil
+		return eval_in_list(l, f)
 	case .in_query(q):
-		return try eval_in_query(q, f), nil
+		return eval_in_query(q, f)
 	case .exists(q):
-		return try eval_exists(q, f), nil
+		return eval_exists(q, f)
 	case .scalar(q):
-		return try eval_scalar(q, f), nil
+		return eval_scalar(q, f)
 	case .like(l):
-		return try eval_like(l, f), nil
+		return eval_like(l, f)
 	case .case_when(c):
-		return try eval_case(c, f), nil
+		return eval_case(c, f)
 	case .cast(x):
-		return try cast_value(try eval(x, f), n.kind), nil
+		return cast_value(try eval(x, f), n.kind)
 	case .call(c):
-		return try eval_call(c, f), nil
+		return eval_call(c, f)
 	}
 }
 
@@ -438,13 +438,13 @@ fn eval_case(c *Case, f *Frame) (types.Value, error) {
 		}
 		try need_boolean(t)
 		if is_true_value(t) {
-			return try eval(w.result, f), nil
+			return eval(w.result, f)
 		}
 	}
 	if c.otherwise == nil {
 		return .null, nil
 	}
-	return try eval(c.otherwise, f), nil
+	return eval(c.otherwise, f)
 }
 
 // Evaluates a condition. NULL counts as false.
