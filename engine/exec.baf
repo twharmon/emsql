@@ -1,4 +1,5 @@
 import (
+	"bytes"
 	"math"
 	"emsql/dberr"
 	"emsql/storage"
@@ -132,8 +133,8 @@ fn (s *LevelState) open_ranges() error {
 				keys = append(keys, append_bound(prefix, converted))
 			}
 		}
-		slices.sort_func(keys, storage.compare_keys)
-		keys = slices.compact_func(keys, (p, q []u8) => storage.compare_keys(p, q) == 0)
+		slices.sort_func(keys, bytes.compare)
+		keys = slices.compact_func(keys, (p, q []u8) => bytes.compare(p, q) == 0)
 		if a.is_reverse {
 			slices.reverse(keys)
 		}
@@ -363,7 +364,7 @@ fn (s *LevelState) next_stored() (bool, error) {
 		}
 		r := s.ranges[s.at - 1]
 		key := c.key()
-		if a.is_reverse && r.start != nil && storage.compare_keys(key, r.start) < 0 || !a.is_reverse && r.end != nil && storage.compare_keys(key, r.end) >= 0 {
+		if a.is_reverse && r.start != nil && bytes.compare(key, r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(key, r.end) >= 0 {
 			s.in_range = false
 			continue
 		}

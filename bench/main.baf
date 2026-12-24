@@ -1,0 +1,146 @@
+//! The emsql half of the benchmark, see run.py. sqlite.c and go/main.go do the same work.
+
+import (
+	"emsql"
+	"fmt"
+	"os"
+	"strconv"
+	"task"
+	"time"
+)
+
+fn report(name str, count i64, start i64) void {
+	fmt.printf("%s\t%d\n", name, (time.monotonic_now() - start) / count)
+}
+
+// A row number that jumps around the table.
+fn spread(i i64, rows i64) i64 {
+	return i * 7919 % rows
+}
+
+fn read_one(tx *emsql.Tx, id i64) error {
+	_ = try emsql.query_one<str>(tx, "SELECT name FROM t WHERE id = $1", id)
+	return nil
+}
+
+// Runs a query that returns one number.
+fn number(db *emsql.DB, sql str) error {
+	return db.read(tx => {
+		_ = try emsql.query_one<i64>(tx, sql)
+		return nil
+	})
+}
+
+fn main() error {
+	rows := try strconv.parse_i64(os.args()[2], 10)
+	db := try emsql.open(os.args()[1])
+	defer db.close()
+	try db.exec("CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER NOT NULL, name TEXT NOT NULL)")
+	try db.exec("CREATE INDEX tk ON t (k)")
+
+	start := time.monotonic_now()
+	try db.write(tx => {
+		for i := range rows {
+			try tx.exec("INSERT INTO t VALUES ($1, $2, $3)", i, spread(i, rows), "name of the row")
+		}
+		return nil
+	})
+	report("insert", rows, start)
+
+	start = time.monotonic_now()
+	try db.read(tx => {
+		for i := range rows {
+			try read_one(tx, spread(i, rows))
+		}
+		return nil
+	})
+	report("read by key", rows, start)
+
+	start = time.monotonic_now()
+	try db.read(tx => {
+		for i := range rows {
+			_ = try emsql.query_one<str>(tx, "SELECT name FROM t WHERE k = $1", spread(i, rows))
+		}
+		return nil
+	})
+	report("read by index", rows, start)
+
+	start = time.monotonic_now()
+	try db.read(tx => {
+		for i := range rows / 40 {
+			sum := 0
+			try for v := range emsql.query<i64>(tx, "SELECT k FROM t WHERE id >= $1 ORDER BY id LIMIT 100", spread(i, rows)) {
+				sum += v
+			}
+			if sum < 0 {
+				fmt.println("")
+			}
+		}
+		return nil
+	})
+	report("range", rows / 40 * 100, start)
+
+	start = time.monotonic_now()
+	for range 5 {
+		try number(db, "SELECT sum(k) FROM t WHERE name LIKE 'n%'")
+	}
+	report("scan", 5 * rows, start)
+
+	start = time.monotonic_now()
+	for range 3 {
+		try number(db, "SELECT count(*) FROM t a JOIN t b ON b.id = a.k WHERE a.id % 2 = 0")
+	}
+	report("join", 3 * rows / 2, start)
+
+	start = time.monotonic_now()
+	for range 3 {
+		try number(db, "SELECT count(*) FROM (SELECT k % 1000 AS g, sum(id) AS s FROM t GROUP BY k % 1000) q")
+	}
+	report("group", 3 * rows, start)
+
+	start = time.monotonic_now()
+	for range 3 {
+		try number(db, "SELECT id FROM t ORDER BY name, k DESC LIMIT 1")
+	}
+	report("sort", 3 * rows, start)
+
+	start = time.monotonic_now()
+	try db.write(tx => {
+		for i := range rows {
+			try tx.exec("UPDATE t SET name = $1 WHERE id = $2", "another name", spread(i, rows))
+		}
+		return nil
+	})
+	report("update", rows, start)
+
+	start = time.monotonic_now()
+	for i := range rows / 1000 {
+		try db.exec("UPDATE t SET k = k + 1 WHERE id = $1", spread(i, rows))
+	}
+	report("commit", rows / 1000, start)
+
+	for _, tasks := range []i64{1, 2, 4, 8, 16} {
+		start = time.monotonic_now()
+		try task.scope(s => {
+			for w := range tasks {
+				s.spawn(() error => {
+					for i := range rows / 2 {
+						try db.read(tx => read_one(tx, spread(i + w * 1000, rows)))
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+		// Reads per second, all tasks together.
+		fmt.printf("parallel %d\t%d\n", tasks, tasks * (rows / 2) * 1000000000 / (time.monotonic_now() - start))
+	}
+
+	start = time.monotonic_now()
+	try db.write(tx => {
+		try tx.exec("DELETE FROM t WHERE id % 2 = 0")
+		return nil
+	})
+	report("delete", rows / 2, start)
+	return nil
+}

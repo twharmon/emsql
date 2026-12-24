@@ -1,4 +1,5 @@
 import (
+	"bytes"
 	"strconv"
 )
 
@@ -103,10 +104,10 @@ fn (r *Report) check_node(no u32, name str, low []u8, high []u8, depth i64) i64 
 		}
 		used += cell_size(page, at)
 		key := cell_key(page, i)
-		if before != nil && (compare_keys(before, key) > 0 || i > 0 && compare_keys(before, key) == 0) {
+		if before != nil && (bytes.compare(before, key) > 0 || i > 0 && bytes.compare(before, key) == 0) {
 			r.add(page_name(no) + " of " + name + " has keys out of order")
 		}
-		if high != nil && compare_keys(key, high) >= 0 {
+		if high != nil && bytes.compare(key, high) >= 0 {
 			r.add(page_name(no) + " of " + name + " has a key that belongs further right")
 		}
 		before = key

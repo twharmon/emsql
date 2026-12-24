@@ -33,7 +33,7 @@ fn main() error {
 }
 ```
 
-[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.18.
+[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.19.
 
 ## Using it
 
@@ -124,25 +124,42 @@ The import picks strict types from the declared types and the values, and lists 
 
 ## Speed
 
-200,000 rows, one task, on one Linux machine with a btrfs disk. SQLite was called from Python, which adds to its times.
+emsql against SQLite 3.54 called from C, and against [modernc.org/sqlite](https://modernc.org/sqlite), which is SQLite
+translated to Go, used through `database/sql`. All have a write-ahead log, full syncs and a cache of 64 MiB. 200,000 rows on
+Linux with btrfs and 8 cores (Ryzen 7 7840HS), Baf 0.0.19, medians of six rounds:
 
-| | emsql | SQLite |
-|---|---|---|
-| read a row by primary key | 1.4 µs | 1.4 µs |
-| read a row through an index | 1.8 µs | 3.3 µs |
-| insert a row with an index, in one transaction | 3.3 µs | 1.2 µs |
-| scan a row | 0.18 µs | 0.04 µs |
-| join a row | 0.67 µs | 0.16 µs |
-| durable commit | 3.3 ms | 3.3 ms |
+| | emsql | SQLite, C | SQLite, Go | emsql / SQLite, C | emsql / SQLite, Go |
+|---|---|---|---|---|---|
+| Insert a row with an index | 3.23 µs | 0.78 µs | 1.93 µs | 4.2x | 1.7x |
+| Read a row by primary key | 1.31 µs | 0.30 µs | 1.87 µs | 4.4x | 0.7x |
+| Read a row through an index | 1.65 µs | 0.45 µs | 2.15 µs | 3.7x | 0.8x |
+| Read a range of 100, per row | 0.17 µs | 0.04 µs | 0.13 µs | 4.8x | 1.3x |
+| Scan with LIKE and sum, per row | 0.17 µs | 0.04 µs | 0.08 µs | 4.2x | 2.3x |
+| Join by primary key, per row | 0.66 µs | 0.15 µs | 0.32 µs | 4.6x | 2.1x |
+| GROUP BY into 1000 groups, per row | 0.15 µs | 0.14 µs | 0.22 µs | 1.1x | 0.7x |
+| ORDER BY with LIMIT 1, per row | 0.34 µs | 0.04 µs | 0.09 µs | 8.2x | 3.9x |
+| Update a row by primary key | 4.72 µs | 0.69 µs | 1.69 µs | 6.8x | 2.8x |
+| Delete every other row, per row | 1.76 µs | 0.84 µs | 1.14 µs | 2.1x | 1.6x |
+| Durable commit of one update | 3.3 ms | 3.3 ms | 3.4 ms | 1.0x | 1.0x |
+| Size of the file | 17.2 MB | 8.2 MB | 8.2 MB | 2.1x | 2.1x |
 
-The file was about twice as large as SQLite's.
-
-Reads do not wait for each other. Reads of one row by primary key per second, in millions, on 8 cores:
+Reads by primary key in a transaction each, in millions per second. SQLite has a connection for each thread:
 
 | Tasks | 1 | 2 | 4 | 8 | 16 |
 |---|---|---|---|---|---|
-| a transaction for each | 0.7 | 1.5 | 2.4 | 3.6 | 4.1 |
-| all in one transaction per task | 0.9 | 1.8 | 3.1 | 4.3 | 4.7 |
+| emsql | 0.63 | 1.29 | 2.12 | 3.12 | 3.47 |
+| SQLite, C | 0.59 | 0.65 | 3.24 | 3.95 | 4.20 |
+| SQLite, Go | 0.24 | 0.49 | 0.59 | 0.74 | 0.70 |
+
+With one or two threads, most of the time of SQLite in C goes into locking the file here. emsql locks it only once, when it
+opens it.
+
+To run it yourself, with Python 3, gcc, Go and the header files of SQLite:
+
+```
+bench/run.py           # a few seconds, shows large differences
+bench/run.py --full    # a minute, for numbers to rely on
+```
 
 ## Tests
 

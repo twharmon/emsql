@@ -2,3 +2,5 @@
 /emsql
 *.emsql
 *.emsql-wal
+/bench/.build/
+.bench-*/

@@ -274,10 +274,7 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 		if digits > 17 {
 			return .real(r), nil
 		}
-		out := strconv.parse_f64(strconv.format_f64(r, 'f', digits)) catch {
-			return .real(r), nil
-		}
-		return .real(out), nil
+		return .real(strconv.parse_f64(strconv.format_f64(r, 'f', digits)) catch r), nil
 	case .length:
 		switch args[0] {
 		case .text(s):

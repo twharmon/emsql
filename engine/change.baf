@@ -1,4 +1,5 @@
 import (
+	"bytes"
 	"emsql/dberr"
 	"emsql/sql"
 	"emsql/storage"
@@ -250,7 +251,7 @@ fn (r *Run) find_entry(index *Index, prefix []u8) ([]u8, error) {
 		return nil, nil
 	}
 	key := c.key()
-	if len(key) < len(prefix) || storage.compare_keys(key[:len(prefix)], prefix) != 0 {
+	if len(key) < len(prefix) || bytes.compare(key[:len(prefix)], prefix) != 0 {
 		return nil, nil
 	}
 	return key[len(prefix):], nil
@@ -313,13 +314,13 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 	for _, c := range changes {
 		old_key := t.row_key(c.old)
 		new_key := t.row_key(c.row)
-		is_moved := storage.compare_keys(old_key, new_key) != 0
+		is_moved := bytes.compare(old_key, new_key) != 0
 		for _, index := range t.indexes {
 			if !(try index.covers_row(r, c.old)) {
 				continue
 			}
 			before := entry_key(index, c.old, old_key)
-			if (try index.covers_row(r, c.row)) && storage.compare_keys(before, entry_key(index, c.row, new_key)) == 0 {
+			if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, new_key)) == 0 {
 				continue
 			}
 			_ = try storage.remove(r.tx, index.root, before)
@@ -330,7 +331,7 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 	}
 	for _, c := range changes {
 		new_key := t.row_key(c.row)
-		is_moved := storage.compare_keys(t.row_key(c.old), new_key) != 0
+		is_moved := bytes.compare(t.row_key(c.old), new_key) != 0
 		if is_moved && (try r.find_same(t, nil, c.row)) != nil {
 			return unique_error(t, nil, c.row)
 		}
@@ -505,7 +506,7 @@ fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one b
 		try c.seek(prefix)
 		for c.is_valid {
 			key := c.key()
-			if len(key) < len(prefix) || storage.compare_keys(key[:len(prefix)], prefix) != 0 {
+			if len(key) < len(prefix) || bytes.compare(key[:len(prefix)], prefix) != 0 {
 				break
 			}
 			if index == nil {

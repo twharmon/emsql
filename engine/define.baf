@@ -1,4 +1,5 @@
 import (
+	"bytes"
 	"emsql/dberr"
 	"emsql/sql"
 	"emsql/storage"
@@ -124,7 +125,7 @@ fn (x *Txn) fill_index(index *Index) error {
 		try c.next()
 	}
 	// Sorted entries fill the pages from left to right.
-	slices.sort_func(keys, storage.compare_keys)
+	slices.sort_func(keys, bytes.compare)
 	var before []u8
 	for _, key := range keys {
 		if index.is_unique {
@@ -136,7 +137,7 @@ fn (x *Txn) fill_index(index *Index) error {
 				size += n
 			}
 			if !is_null || index.nulls_not_distinct {
-				if before != nil && storage.compare_keys(before, key[:size]) == 0 {
+				if before != nil && bytes.compare(before, key[:size]) == 0 {
 					b, _ := try storage.get(x.tx, t.root, key[size:])
 					return unique_error(t, index, try t.read(b))
 				}
@@ -617,7 +618,7 @@ fn (x *Txn) check_table(t *Table, report *storage.Report) error {
 	for c.is_valid {
 		row := try t.read(try c.value())
 		key := t.row_key(row)
-		if storage.compare_keys(key, c.key()) != 0 {
+		if bytes.compare(key, c.key()) != 0 {
 			report.add("a row of table " + t.name + " is stored under the wrong key")
 		}
 		for i, v := range row {
@@ -674,7 +675,7 @@ fn (x *Txn) check_unique(index *Index, report *storage.Report) error {
 			size += n
 		}
 		if !is_null || index.nulls_not_distinct {
-			if before != nil && storage.compare_keys(before, key[:size]) == 0 {
+			if before != nil && bytes.compare(before, key[:size]) == 0 {
 				report.add("unique index " + index.name + " has a value twice")
 			}
 			before = key[:size]
