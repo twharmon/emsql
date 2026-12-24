@@ -1,0 +1,165 @@
+import (
+	"strings"
+	"testing"
+)
+
+// A transaction keeps the memory of a statement for the next time, and rows can
+// share the memory of pages while a statement runs. Neither may show in results.
+fn test_results_keep_their_values(t *testing.T) void {
+	db := memory(t, "CREATE TABLE w (id INTEGER PRIMARY KEY, word TEXT NOT NULL, bytes BLOB, n INTEGER); CREATE INDEX by_word ON w (word, n)")
+	const rows = 300
+	text := (i i64) str => strings.repeat("x", i % 7) + Value.integer(i * 7 % rows).string()
+	fill := (tx *Tx) error => {
+		for i := range rows {
+			try tx.exec("INSERT INTO w VALUES ($1, $2, $3, $4)", i, text(i), []u8(text(i)), i % 10)
+		}
+		return nil
+	}
+	ok(t, db.write(fill))
+	all := "SELECT id, word, bytes FROM w WHERE id >= $1 ORDER BY id LIMIT 50"
+	work := (tx *Tx) error => {
+		if tx.txn.tx.is_writable {
+			// Pages that the transaction has changed before are changed in place.
+			try tx.exec("UPDATE w SET n = n + 0, word = word || ''")
+		}
+		kept := []Row{}
+		blobs := [][]u8{}
+		for _, start := range []i64{0, 100, 200} {
+			at := start
+			try for row := range tx.query(all, start) {
+				kept = append(kept, row)
+				// The same statement inside of itself, stopped early.
+				try for inner := range tx.query(all, at) {
+					same(t, inner.values[1].string(), text(at))
+					break
+				}
+				at++
+			}
+			try for word := range query<str>(tx, "SELECT word FROM w WHERE id >= $1 ORDER BY id LIMIT 3", start) {
+				same(t, word, text(start))
+				start++
+			}
+			blobs = append(blobs, try query_one<[]u8>(tx, "SELECT bytes FROM w WHERE id = $1", at))
+		}
+		words := try query_all<str>(tx, "SELECT word FROM w WHERE word >= 'x' ORDER BY word, n")
+		largest := try query_one<str>(tx, "SELECT max(word) FROM w WHERE n < 5")
+		joined := try query_all<str>(tx, "SELECT b.word FROM w a JOIN w b ON b.word = a.word || '' WHERE a.id < 20 ORDER BY a.id")
+		groups := try query_all<str>(tx, "SELECT word FROM w GROUP BY word ORDER BY min(id) LIMIT 40")
+		if tx.txn.tx.is_writable {
+			// Overwrites the pages that all of these came from.
+			try tx.exec("UPDATE w SET word = '#######' || CAST(id AS TEXT), bytes = NULL")
+			try tx.exec("DELETE FROM w WHERE id % 2 = 0")
+		}
+		same(t, len(kept), 150)
+		for i, row := range kept {
+			id := i / 50 * 100 + i % 50
+			same(t, row.values[0].string(), Value.integer(id).string())
+			same(t, row.values[1].string(), text(id))
+			same(t, str(try row.get<[]u8>("bytes")), text(id))
+		}
+		for i, b := range blobs {
+			same(t, str(b), text(i * 100 + 50))
+		}
+		for i, word := range words {
+			t.assert(word[0] == 'x' && (i == 0 || words[i - 1] <= word), "a sorted word changed")
+		}
+		same(t, len(words), rows - (rows + 6) / 7)
+		t.assert(largest[0] == 'x', "the largest word changed")
+		for _, word := range joined {
+			t.assert(word[0] != '#', "a joined word changed")
+		}
+		for i, word := range groups {
+			same(t, word, text(i))
+		}
+		return nil
+	}
+	ok(t, db.read(work))
+	ok(t, db.write(work))
+	problems, err := db.integrity_check()
+	ok(t, err)
+	same(t, len(problems), 0)
+	ok(t, db.close())
+}
+
+// Runs the same statement again inside of itself, and after changes.
+fn test_statements_run_again(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER); INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)")
+	work := (tx *Tx) error => {
+		above := "SELECT id FROM a WHERE v > $1 ORDER BY id"
+		same(t, len(try query_all<i64>(tx, above, 0)), 3)
+		seen := []i64{}
+		try for outer := range query<i64>(tx, above, 0) {
+			try for inner := range query<i64>(tx, above, 10) {
+				try for last := range query<i64>(tx, above, 20) {
+					seen = append(seen, outer * 100 + inner * 10 + last)
+				}
+			}
+		}
+		want := []i64{123, 133, 223, 233, 323, 333}
+		same(t, len(seen), len(want))
+		for i, n := range want {
+			same(t, seen[i], n)
+		}
+		return nil
+	}
+	ok(t, db.read(work))
+	ok(t, db.write(tx => {
+		try work(tx)
+		// The subquery has one result for the whole statement, but not for the next.
+		best := "SELECT id FROM a WHERE v = (SELECT max(v) + $1 FROM a)"
+		same(t, try query_one<i64>(tx, best, 0), 3)
+		same(t, len(try query_all<i64>(tx, best, 1)), 0)
+		try tx.exec("UPDATE a SET v = $1 WHERE id = $2", 99, 1)
+		same(t, try query_one<i64>(tx, best, 0), 1)
+		same(t, len(try query_all<i64>(tx, "SELECT count(*) FROM a GROUP BY v % 2")), 2)
+		try tx.exec("UPDATE a SET v = $1 WHERE id = $2", 40, 1)
+		same(t, len(try query_all<i64>(tx, "SELECT count(*) FROM a GROUP BY v % 2")), 1)
+		return nil
+	}))
+	ok(t, db.close())
+}
+
+fn test_like(t *testing.T) void {
+	db := memory(t, "CREATE TABLE l (s TEXT PRIMARY KEY); INSERT INTO l VALUES (''), ('a'), ('ab'), ('axb'), ('a%b'), ('b'), ('äb'), ('a_'), ('aab')")
+	expect(t, db, [][]str{
+		{"SELECT s FROM l WHERE s LIKE 'a%' ORDER BY s", "a\na%b\na_\naab\nab\naxb"},
+		{"SELECT s FROM l WHERE s LIKE 'a%b' ORDER BY s", "a%b\naab\nab\naxb"},
+		{"SELECT s FROM l WHERE s LIKE '%b' ORDER BY s", "a%b\naab\nab\naxb\nb\näb"},
+		{"SELECT s FROM l WHERE s LIKE '_b' ORDER BY s", "ab\näb"},
+		{"SELECT s FROM l WHERE s LIKE '%x%' ORDER BY s", "axb"},
+		{"SELECT count(*) FROM l WHERE s LIKE '%'", "9"},
+		{"SELECT count(*) FROM l WHERE s LIKE '%%'", "9"},
+		{"SELECT s FROM l WHERE s LIKE 'a!%%' ESCAPE '!'", "a%b"},
+		{"SELECT s FROM l WHERE s LIKE '%!%' ESCAPE '!'", ""},
+		{"SELECT s FROM l WHERE s LIKE '%!_' ESCAPE '!'", "a_"},
+	})
+	ok(t, db.close())
+}
+
+// Conditions that the key range already ensures are not checked again, unless a
+// bound had to be rounded.
+fn test_bounds_are_exact(t *testing.T) void {
+	db := memory(t, "CREATE TABLE e (id INTEGER PRIMARY KEY, r REAL, n INTEGER); CREATE INDEX er ON e (r); CREATE INDEX en ON e (n, r); INSERT INTO e VALUES (1, 1.0, NULL), (2, 2.5, 5), (3, NULL, 5), (4, 9007199254740992.0, 6), (5, -1.0, 6), (6, 9007199254740996.0, -1)")
+	expect(t, db, [][]str{
+		{"SELECT id FROM e WHERE id > 1.5 AND id < 3.5 ORDER BY id", "2\n3"},
+		{"SELECT id FROM e WHERE id >= -1.5 AND id <= 1.5 ORDER BY id", "1"},
+		{"SELECT id FROM e WHERE id > 1 AND id > 3 ORDER BY id", "4\n5\n6"},
+		{"SELECT id FROM e WHERE id > 3 AND id > 1 ORDER BY id", "4\n5\n6"},
+		{"SELECT id FROM e WHERE id = 2 AND id = 3", ""},
+		{"SELECT id FROM e WHERE id = 2.5", ""},
+		{"SELECT id FROM e WHERE r < 9007199254740993 ORDER BY r", "5\n1\n2\n4"},
+		{"SELECT id FROM e WHERE r >= 9007199254740993", "6"},
+		{"SELECT id FROM e WHERE r <= 9007199254740995 AND r > 3", "4"},
+		{"SELECT id FROM e WHERE n <= -1.5", ""},
+		{"SELECT id FROM e WHERE n <= -0.5", "6"},
+		{"SELECT id FROM e WHERE n = 5 AND r > 1 ORDER BY id", "2"},
+		{"SELECT id FROM e WHERE n = 5 ORDER BY id", "2\n3"},
+		{"SELECT id FROM e WHERE n IS NULL", "1"},
+		{"SELECT id FROM e WHERE n IN (6, 5.5, NULL) ORDER BY id", "4\n5"},
+		{"SELECT id FROM e WHERE id IN (1, 2, 9) AND n = 5", "2"},
+		{"SELECT a.id, b.id FROM e a LEFT JOIN e b ON b.id = a.n AND b.r < 0 ORDER BY a.id", "1|NULL\n2|5\n3|5\n4|NULL\n5|NULL\n6|NULL"},
+		{"SELECT a.id, b.id FROM e a LEFT JOIN e b ON b.id > a.id + 2.5 AND b.id <= 4 ORDER BY a.id", "1|4\n2|NULL\n3|NULL\n4|NULL\n5|NULL\n6|NULL"},
+		{"SELECT id FROM e WHERE id > 'a'", "!cannot compare"},
+	})
+	ok(t, db.close())
+}

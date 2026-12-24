@@ -363,6 +363,25 @@ pub fn is_utf8(s str) bool {
 	return true
 }
 
+// Returns v with memory of its own, for values that share the memory of a page.
+pub fn own(v Value) Value {
+	switch v {
+	case .text(s):
+		if len(s) == 0 {
+			return .text("")
+		}
+		out := make([]u8, len(s))
+		copy(out, s)
+		return .text(unsafe.str_from_bytes(out))
+	case .blob(b):
+		out := make([]u8, len(b))
+		copy(out, b)
+		return .blob(out)
+	default:
+		return v
+	}
+}
+
 // Returns a number that sorts like the start of v, which is not NULL: if
 // `compare(a, b) < 0`, the number of a is not above that of b.
 pub fn sort_prefix(v Value) u64 {

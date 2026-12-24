@@ -175,5 +175,5 @@ pub fn (c *Cursor) key() []u8 {
 // Returns the current value, which may share the page's memory.
 pub fn (c *Cursor) value() ([]u8, error) {
 	top := &c.levels[len(c.levels) - 1]
-	return cell_value(c.tx, top.page, top.idx)
+	return try cell_value(c.tx, top.page, top.idx), nil
 }

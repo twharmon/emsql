@@ -1,4 +1,5 @@
 import (
+	"hint"
 	"emsql/dberr"
 	"emsql/sql"
 	"emsql/storage"
@@ -114,6 +115,11 @@ pub type Run struct {
 	// The next number of the identity column of the table that an INSERT fills.
 	sequence     i64
 	has_sequence bool
+
+	// For the next time the transaction runs the same statement.
+	prepared *Prepared
+	core     *CoreRun // the main one of the statement
+	encoded  []u8
 }
 
 type SubResult struct {
@@ -138,6 +144,7 @@ fn slot_node(slot i64, kind types.Type) *Node {
 	return &Node{kind: kind, op: .slot(slot)}
 }
 
+@hint.cold()
 fn mismatch(message str) error {
 	return dberr.new(.type_mismatch, message)
 }
@@ -218,6 +225,7 @@ fn is_constant(n *Node) bool {
 	return result
 }
 
+// Returning `try f(), nil` instead of f() avoids a slow copy, see BAF_PROBLEMS.md.
 fn eval(n *Node, f *Frame) (types.Value, error) {
 	switch n.op {
 	case .slot(i):
@@ -226,6 +234,18 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 		return v, nil
 	case .param(i):
 		return f.run.params[i], nil
+	default:
+		return try compute(n, f), nil
+	}
+}
+
+// The rest of eval. Baf clears the stack frame of a function in each call, which
+// costs more than most cases need, so those that need a large one are apart.
+@hint.no_inline()
+fn compute(n *Node, f *Frame) (types.Value, error) {
+	switch n.op {
+	case .slot, .constant, .param:
+		return try eval(n, f), nil
 	case .outer(o):
 		at := f
 		for range o.depth {
@@ -235,55 +255,11 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 	case .compare(c):
 		a := try eval(c.left, f)
 		b := try eval(c.right, f)
-		return compare_values(c.op, a, b)
+		return try compare_values(c.op, a, b), nil
 	case .all_of(p):
-		a := try eval(p.left, f)
-		switch a {
-		case .boolean(x):
-			if !x {
-				return a, nil
-			}
-			b := try eval(p.right, f)
-			try need_boolean(b)
-			return b, nil
-		case .null:
-			b := try eval(p.right, f)
-			try need_boolean(b)
-			switch b {
-			case .boolean(y):
-				if !y {
-					return b, nil
-				}
-			default:
-			}
-			return .null, nil
-		default:
-			return .null, need_boolean(a)
-		}
+		return try eval_all_of(p, f), nil
 	case .any_of(p):
-		a := try eval(p.left, f)
-		switch a {
-		case .boolean(x):
-			if x {
-				return a, nil
-			}
-			b := try eval(p.right, f)
-			try need_boolean(b)
-			return b, nil
-		case .null:
-			b := try eval(p.right, f)
-			try need_boolean(b)
-			switch b {
-			case .boolean(y):
-				if y {
-					return b, nil
-				}
-			default:
-			}
-			return .null, nil
-		default:
-			return .null, need_boolean(a)
-		}
+		return try eval_any_of(p, f), nil
 	case .invert(x):
 		v := try eval(x, f)
 		switch v {
@@ -298,7 +274,7 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 		case .null:
 			return v, nil
 		case .integer(i):
-			return subtract(0, i)
+			return try subtract(0, i), nil
 		case .real(r):
 			return .real(-r), nil
 		default:
@@ -314,87 +290,161 @@ fn eval(n *Node, f *Frame) (types.Value, error) {
 	case .arith(c):
 		a := try eval(c.left, f)
 		b := try eval(c.right, f)
-		return arithmetic(c.op, a, b)
+		return try arithmetic(c.op, a, b), nil
 	case .concat(p):
-		a := try eval(p.left, f)
-		b := try eval(p.right, f)
-		if a.is_null() || b.is_null() {
-			return .null, nil
-		}
-		return .text(try text_of(a, "||") + try text_of(b, "||")), nil
+		return try eval_concat(p, f), nil
 	case .null_test(t):
 		v := try eval(t.value, f)
 		return .boolean(v.is_null() != t.is_negated), nil
 	case .in_list(l):
-		v := try eval(l.value, f)
-		if v.is_null() && len(l.items) > 0 {
-			return v, nil
-		}
-		has_null := false
-		for _, item := range l.items {
-			w := try eval(item, f)
-			if w.is_null() {
-				has_null = true
-				continue
-			}
-			r := try compare_values(.eq, v, w)
-			if is_true_value(r) {
-				return .boolean(!l.is_negated), nil
-			}
-		}
-		if has_null {
-			return .null, nil
-		}
-		return .boolean(l.is_negated), nil
+		return try eval_in_list(l, f), nil
 	case .in_query(q):
-		return eval_in_query(q, f)
+		return try eval_in_query(q, f), nil
 	case .exists(q):
-		return eval_exists(q, f)
+		return try eval_exists(q, f), nil
 	case .scalar(q):
-		return eval_scalar(q, f)
+		return try eval_scalar(q, f), nil
 	case .like(l):
-		v := try eval(l.value, f)
-		p := try eval(l.pattern, f)
-		escape := types.Value.null
-		if l.escape != nil {
-			escape = try eval(l.escape, f)
-		}
-		if v.is_null() || p.is_null() || l.escape != nil && escape.is_null() {
-			return .null, nil
-		}
-		mark := ""
-		if l.escape != nil {
-			mark = try text_of(escape, "ESCAPE")
-			if len(mark) != 1 {
-				return .null, dberr.new(.syntax, "ESCAPE needs one ASCII character")
-			}
-		}
-		found := matches_like(try text_of(v, "LIKE"), try text_of(p, "LIKE"), mark, l.any_case)
-		return .boolean(found != l.is_negated), nil
+		return try eval_like(l, f), nil
 	case .case_when(c):
-		operand := types.Value.null
-		if c.operand != nil {
-			operand = try eval(c.operand, f)
-		}
-		for _, w := range c.whens {
-			t := try eval(w.test, f)
-			if c.operand != nil {
-				t = try compare_values(.eq, operand, t)
-			}
-			try need_boolean(t)
-			if is_true_value(t) {
-				return eval(w.result, f)
-			}
-		}
-		if c.otherwise == nil {
-			return .null, nil
-		}
-		return eval(c.otherwise, f)
+		return try eval_case(c, f), nil
 	case .cast(x):
-		return cast_value(try eval(x, f), n.kind)
+		return try cast_value(try eval(x, f), n.kind), nil
 	case .call(c):
-		return eval_call(c, f)
+		return try eval_call(c, f), nil
 	}
+}
+
+@hint.no_inline()
+fn eval_all_of(p *Pair, f *Frame) (types.Value, error) {
+	a := try eval(p.left, f)
+	switch a {
+	case .boolean(x):
+		if !x {
+			return a, nil
+		}
+		b := try eval(p.right, f)
+		try need_boolean(b)
+		return b, nil
+	case .null:
+		b := try eval(p.right, f)
+		try need_boolean(b)
+		switch b {
+		case .boolean(y):
+			if !y {
+				return b, nil
+			}
+		default:
+		}
+		return .null, nil
+	default:
+		return .null, need_boolean(a)
+	}
+}
+
+@hint.no_inline()
+fn eval_any_of(p *Pair, f *Frame) (types.Value, error) {
+	a := try eval(p.left, f)
+	switch a {
+	case .boolean(x):
+		if x {
+			return a, nil
+		}
+		b := try eval(p.right, f)
+		try need_boolean(b)
+		return b, nil
+	case .null:
+		b := try eval(p.right, f)
+		try need_boolean(b)
+		switch b {
+		case .boolean(y):
+			if y {
+				return b, nil
+			}
+		default:
+		}
+		return .null, nil
+	default:
+		return .null, need_boolean(a)
+	}
+}
+
+@hint.no_inline()
+fn eval_concat(p *Pair, f *Frame) (types.Value, error) {
+	a := try eval(p.left, f)
+	b := try eval(p.right, f)
+	if a.is_null() || b.is_null() {
+		return .null, nil
+	}
+	return .text(try text_of(a, "||") + try text_of(b, "||")), nil
+}
+
+@hint.no_inline()
+fn eval_in_list(l *InList, f *Frame) (types.Value, error) {
+	v := try eval(l.value, f)
+	if v.is_null() && len(l.items) > 0 {
+		return v, nil
+	}
+	has_null := false
+	for _, item := range l.items {
+		w := try eval(item, f)
+		if w.is_null() {
+			has_null = true
+			continue
+		}
+		r := try compare_values(.eq, v, w)
+		if is_true_value(r) {
+			return .boolean(!l.is_negated), nil
+		}
+	}
+	if has_null {
+		return .null, nil
+	}
+	return .boolean(l.is_negated), nil
+}
+
+@hint.no_inline()
+fn eval_like(l *Like, f *Frame) (types.Value, error) {
+	v := try eval(l.value, f)
+	p := try eval(l.pattern, f)
+	escape := types.Value.null
+	if l.escape != nil {
+		escape = try eval(l.escape, f)
+	}
+	if v.is_null() || p.is_null() || l.escape != nil && escape.is_null() {
+		return .null, nil
+	}
+	mark := ""
+	if l.escape != nil {
+		mark = try text_of(escape, "ESCAPE")
+		if len(mark) != 1 {
+			return .null, dberr.new(.syntax, "ESCAPE needs one ASCII character")
+		}
+	}
+	found := matches_like(try text_of(v, "LIKE"), try text_of(p, "LIKE"), mark, l.any_case)
+	return .boolean(found != l.is_negated), nil
+}
+
+@hint.no_inline()
+fn eval_case(c *Case, f *Frame) (types.Value, error) {
+	operand := types.Value.null
+	if c.operand != nil {
+		operand = try eval(c.operand, f)
+	}
+	for _, w := range c.whens {
+		t := try eval(w.test, f)
+		if c.operand != nil {
+			t = try compare_values(.eq, operand, t)
+		}
+		try need_boolean(t)
+		if is_true_value(t) {
+			return try eval(w.result, f), nil
+		}
+	}
+	if c.otherwise == nil {
+		return .null, nil
+	}
+	return try eval(c.otherwise, f), nil
 }
 
 // Evaluates a condition. NULL counts as false.
@@ -419,6 +469,7 @@ fn need_boolean(v types.Value) error {
 	}
 }
 
+@hint.cold()
 fn not_comparable(a types.Type, b types.Type) error {
 	hint := ""
 	if a == .timestamp && b == .text || a == .text && b == .timestamp {
@@ -474,6 +525,7 @@ fn decide(op sql.BinaryOp, c i64) bool {
 	}
 }
 
+@hint.cold()
 fn overflow(what str) error {
 	return dberr.new(.out_of_range, "integer overflow in " + what)
 }

@@ -1,6 +1,7 @@
 import (
 	"bytes"
 	"emsql/dberr"
+	"hint"
 	"strconv"
 )
 
@@ -143,13 +144,54 @@ fn remove_cell(page []u8, i i64) void {
 	}
 }
 
+// Needle is a key to search for, with its start as numbers. Most keys differ in
+// their first 9 bytes, which hold all of an integer.
+type Needle struct {
+	key    []u8
+	first  u64 // bytes 0 to 7
+	second u64 // bytes 1 to 8
+}
+
+fn new_needle(key []u8) Needle {
+	n := Needle{key: key}
+	if len(key) >= 9 {
+		n.first = get_u64_be(key, 0)
+		n.second = get_u64_be(key, 1)
+	}
+	return n
+}
+
+// Compares the key that has size bytes in the page with the needle.
+fn (n *Needle) compare(page []u8, at i64, size i64) i64 {
+	if size >= 9 && len(n.key) >= 9 {
+		a := get_u64_be(page, at)
+		b := n.first
+		if a == b {
+			a = get_u64_be(page, at + 1)
+			b = n.second
+		}
+		if a != b {
+			if a < b {
+				return -1
+			}
+			return 1
+		}
+		if size == 9 && len(n.key) == 9 {
+			return 0
+		}
+	}
+	return bytes.compare(page[at:at + size], n.key)
+}
+
 // Returns the position of the first key that is at least key, and whether it is equal.
 fn search_leaf(page []u8, key []u8) (i64, bool) {
+	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
 	for low < high {
 		mid := (low + high) / 2
-		c := bytes.compare(cell_key(page, mid), key)
+		at := cell_at(page, mid)
+		c := needle.compare(page, at + leaf_head, get_u16(page, at))
 		if c == 0 {
 			return mid, true
 		}
@@ -164,11 +206,13 @@ fn search_leaf(page []u8, key []u8) (i64, bool) {
 
 // Returns which child has key.
 fn search_interior(page []u8, key []u8) i64 {
+	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
 	for low < high {
 		mid := (low + high) / 2
-		if bytes.compare(key, cell_key(page, mid)) < 0 {
+		at := cell_at(page, mid)
+		if needle.compare(page, at + interior_head, get_u16(page, at + 4)) > 0 {
 			high = mid
 		} else {
 			low = mid + 1
@@ -217,9 +261,15 @@ fn cell_value(tx *Tx, page []u8, i i64) ([]u8, error) {
 	if local == n {
 		return page[start:start + n], nil
 	}
+	return long_value(tx, page[start:start + local], get_u32(page, start + local), n)
+}
+
+// Reads a value of size n that goes on in overflow pages from next.
+@hint.no_inline()
+fn long_value(tx *Tx, begin []u8, next u32, n i64) ([]u8, error) {
+	local := len(begin)
 	out := make([]u8, n)
-	copy(out, page[start:start + local])
-	next := get_u32(page, start + local)
+	copy(out, begin)
 	for done := local; done < n; {
 		over := try tx.get(next)
 		if over[8] != type_overflow {
@@ -252,6 +302,7 @@ fn free_overflow(tx *Tx, page []u8, i i64) error {
 	return nil
 }
 
+// The cell is valid until the next one is made.
 fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 	page_size := tx.pager.page_size
 	local := local_size(page_size, len(key), len(value))
@@ -259,7 +310,10 @@ fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 	if local < len(value) {
 		size += 4
 	}
-	cell := make([]u8, size)
+	if cap(tx.cell) < size {
+		tx.cell = make([]u8, size, 2 * size)
+	}
+	cell := tx.cell[:size]
 	put_u16(cell, 0, len(key))
 	put_u32(cell, 2, u32(len(value)))
 	copy(cell[leaf_head:], key)
@@ -300,9 +354,10 @@ type Step struct {
 	idx i64
 }
 
-// Finds the leaf for key. The last step is the position there.
+// Finds the leaf for key. The last step is the position there. The path is valid
+// until the next call.
 fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
-	path := make([]Step, 0, 6)
+	path := tx.path[:0]
 	no := root
 	for {
 		if len(path) > max_depth {
@@ -311,7 +366,9 @@ fn descend(tx *Tx, root u32, key []u8) ([]Step, bool, error) {
 		page := try tx.node(no)
 		if page[8] == type_leaf {
 			i, found := search_leaf(page, key)
-			return append(path, Step{no: no, idx: i}), found, nil
+			path = append(path, Step{no: no, idx: i})
+			tx.path = path
+			return path, found, nil
 		}
 		i := search_interior(page, key)
 		path = append(path, Step{no: no, idx: i})

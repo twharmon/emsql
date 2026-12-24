@@ -30,6 +30,9 @@ pub type Tx struct {
 	saved_meta Meta
 	// Copies that are no longer needed, for the next statements.
 	spare      [][]u8
+	// Memory for one change of a tree at a time.
+	path       []Step
+	cell       []u8
 }
 
 type Dirty struct {

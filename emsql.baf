@@ -289,6 +289,7 @@ pub fn (tx *Tx) query(statement str, args ...any) iter.TrySeq<Row> {
 		for {
 			values := try rows.next()
 			if values == nil || !yield(Row{columns: columns, values: values}) {
+				rows.close()
 				return nil
 			}
 		}

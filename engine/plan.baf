@@ -1,6 +1,7 @@
 import (
 	"emsql/sql"
 	"strings"
+	"slices"
 )
 
 // Access says which part of a table to read, and through which tree.
@@ -21,23 +22,28 @@ type Access struct {
 	is_covering bool
 	// At most one row, by primary key.
 	is_point    bool
+	// The conditions that all of this comes from. Rows found with exact bounds meet them.
+	ensures     []*Node
 }
 
 // Level is one source of a join, nested inside those before it.
 type Level struct {
-	source       *Source
-	access       Access
-	is_left      bool
+	source        *Source
+	access        Access
+	is_left       bool
 	// Conditions for a match in a LEFT JOIN. Those that need no row of the source
 	// come first, as they decide whether to read it at all.
-	on_before    []*Node
-	on           []*Node
+	on_before     []*Node
+	on            []*Node
 	// Conditions for the joined row.
-	filters      []*Node
+	filters       []*Node
+	// The conditions of on and filters that the access does not already ensure.
+	other_on      []*Node
+	other_filters []*Node
 	// With a hash join, the source is read once into a map from its keys.
-	hash_outer   []*Node
-	hash_inner   []*Node
-	hash_filters []*Node
+	hash_outer    []*Node
+	hash_inner    []*Node
+	hash_filters  []*Node
 }
 
 // A condition like column = value that a tree can help with.
@@ -46,6 +52,7 @@ type Term struct {
 	op     sql.BinaryOp // eq, lt, le, gt, ge, or is_same for IS NULL
 	value  *Node
 	items  []*Node // for IN
+	node   *Node // the whole condition
 }
 
 type Condition struct {
@@ -128,16 +135,16 @@ fn terms_for(conditions []Condition, sources []*Source, i i64, placed u64) []Ter
 			}
 			left := column(x.left)
 			if left >= 0 && node_mask(x.right, sources) & me == 0 {
-				out = append(out, Term{column: left, op: x.op, value: x.right})
+				out = append(out, Term{column: left, op: x.op, value: x.right, node: c.node})
 				continue
 			}
 			right := column(x.right)
 			if right >= 0 && node_mask(x.left, sources) & me == 0 {
-				out = append(out, Term{column: right, op: flip(x.op), value: x.left})
+				out = append(out, Term{column: right, op: flip(x.op), value: x.left, node: c.node})
 			}
 		case .null_test(x):
 			if !x.is_negated && column(x.value) >= 0 {
-				out = append(out, Term{column: column(x.value), op: .is_same, value: constant(.null)})
+				out = append(out, Term{column: column(x.value), op: .is_same, value: constant(.null), node: c.node})
 			}
 		case .in_list(x):
 			if x.is_negated || column(x.value) < 0 {
@@ -148,7 +155,7 @@ fn terms_for(conditions []Condition, sources []*Source, i i64, placed u64) []Ter
 				is_free = is_free && node_mask(item, sources) & me == 0
 			}
 			if is_free {
-				out = append(out, Term{column: column(x.value), op: .eq, items: x.items})
+				out = append(out, Term{column: column(x.value), op: .eq, items: x.items, node: c.node})
 			}
 		default:
 		}
@@ -253,6 +260,7 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 		}
 		a.equal = append(a.equal, term.value)
 		a.null_ok = append(a.null_ok, term.op == .is_same)
+		a.ensures = append(a.ensures, term.node)
 		rows *= guess_equal
 		fixed++
 	}
@@ -265,6 +273,7 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 		for _, term := range terms {
 			if term.column == path[fixed] && term.items != nil {
 				a.one_of = term.items
+				a.ensures = append(a.ensures, term.node)
 				seeks = f64(len(term.items))
 				rows *= guess_equal * seeks
 				if is_unique && fixed + 1 >= key_size {
@@ -281,11 +290,13 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 				if a.low == nil && (term.op == .gt || term.op == .ge) {
 					a.low = term.value
 					a.low_op = term.op
+					a.ensures = append(a.ensures, term.node)
 					rows *= guess_range
 				}
 				if a.high == nil && (term.op == .lt || term.op == .le) {
 					a.high = term.value
 					a.high_op = term.op
+					a.ensures = append(a.ensures, term.node)
 					rows *= guess_range
 				}
 			}
@@ -428,6 +439,10 @@ fn hash_terms(sources []*Source, i i64, conditions []Condition, placed u64) []Te
 	return out
 }
 
+fn without(nodes []*Node, some []*Node) []*Node {
+	return slices.filter(nodes, n => !slices.contains(some, n))
+}
+
 // Decides the order of the joins and how to read each source.
 fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 	sources := s.sources
@@ -502,6 +517,8 @@ fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 				level.filters = append(level.filters, c.node)
 			}
 		}
+		level.other_on = without(level.on, level.access.ensures)
+		level.other_filters = without(level.filters, level.access.ensures)
 		core.levels = append(core.levels, level)
 	}
 

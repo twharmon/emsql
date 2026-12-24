@@ -404,6 +404,9 @@ fn matches_like(s str, p str, escape str, any_case bool) bool {
 				next = j + 2
 			}
 			if c == '%' && !is_literal {
+				if next == len(p) {
+					return true
+				}
 				star = next
 				mark = i
 				j = next

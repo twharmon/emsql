@@ -1,6 +1,8 @@
 import (
+	"hint"
 	"emsql/dberr"
 	"unsafe"
+	"bytes"
 )
 
 // Keys: each value is a tag and bytes that sort like the value does, and the
@@ -123,6 +125,15 @@ pub fn key_size(b []u8) (i64, error) {
 
 // Decodes the first value of a key and returns its length.
 pub fn decode_key(b []u8) (Value, i64, error) {
+	return decode_key_as(b, false)
+}
+
+// Like `decode_key`, but text and blobs may share the memory of b.
+pub fn decode_key_shared(b []u8) (Value, i64, error) {
+	return decode_key_as(b, true)
+}
+
+fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 	n := try key_size(b)
 	switch b[0] {
 	case tag_null:
@@ -146,6 +157,12 @@ pub fn decode_key(b []u8) (Value, i64, error) {
 	default:
 	}
 	raw := b[1:n - 2]
+	if can_share && bytes.index_byte(raw, 0) < 0 {
+		if b[0] == tag_text {
+			return .text(unsafe.str_from_bytes(raw)), n, nil
+		}
+		return .blob(raw), n, nil
+	}
 	out := make([]u8, 0, len(raw))
 	for i := 0; i < len(raw); i++ {
 		out = append(out, raw[i])
@@ -170,6 +187,11 @@ fn append_uvarint(dst []u8, v u64) []u8 {
 }
 
 pub fn encode_row(values []Value) []u8 {
+	return append_row(nil, values)
+}
+
+// Appends an encoded row to dst.
+pub fn append_row(dst []u8, values []Value) []u8 {
 	size := 2
 	for _, v := range values {
 		size += 9
@@ -181,7 +203,12 @@ pub fn encode_row(values []Value) []u8 {
 		default:
 		}
 	}
-	out := append_uvarint(make([]u8, 0, size), u64(len(values)))
+	out := dst
+	if cap(out) - len(out) < size {
+		out = make([]u8, len(dst), len(dst) + size)
+		copy(out, dst)
+	}
+	out = append_uvarint(out, u64(len(values)))
 	for _, v := range values {
 		switch v {
 		case .null:
@@ -209,6 +236,7 @@ pub fn encode_row(values []Value) []u8 {
 	return out
 }
 
+@hint.cold()
 fn bad_row() error {
 	return dberr.new(.corrupt, "a row is damaged")
 }
@@ -230,6 +258,17 @@ fn read_uvarint(b []u8, at i64) (u64, i64) {
 // Decodes the columns that are marked in wanted into out, and returns how many
 // columns the row has. A nil wanted means all.
 pub fn decode_row(b []u8, wanted []bool, out []Value) (i64, error) {
+	n := try decode_row_shared(b, wanted, out)
+	for i := range len(out) {
+		if i < n && (wanted == nil || wanted[i]) {
+			out[i] = own(out[i])
+		}
+	}
+	return n, nil
+}
+
+// Like `decode_row`, but text and blobs share the memory of b.
+pub fn decode_row_shared(b []u8, wanted []bool, out []Value) (i64, error) {
 	raw, at := read_uvarint(b, 0)
 	if at < 0 {
 		return 0, bad_row()
@@ -290,11 +329,9 @@ pub fn decode_row(b []u8, wanted []bool, out []Value) (i64, error) {
 			at = after + i64(u)
 			if want {
 				if tag == tag_text {
-					out[i] = .text(str(b[after:at]))
+					out[i] = .text(unsafe.str_from_bytes(b[after:at]))
 				} else {
-					data := make([]u8, at - after)
-					copy(data, b[after:at])
-					out[i] = .blob(data)
+					out[i] = .blob(b[after:at])
 				}
 			}
 		default:

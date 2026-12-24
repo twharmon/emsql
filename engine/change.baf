@@ -5,6 +5,7 @@ import (
 	"emsql/storage"
 	"emsql/types"
 	"strconv"
+	"slices"
 )
 
 // ---- Plans ----
@@ -287,10 +288,15 @@ fn entry_key(index *Index, row []types.Value, key []u8) []u8 {
 	return append(index.prefix(row), ...key)
 }
 
+fn (r *Run) put_row(t *Table, key []u8, row []types.Value) error {
+	r.encoded = types.append_row(r.encoded[:0], row)
+	return storage.put(r.tx, t.root, key, r.encoded)
+}
+
 // Stores a new row that has no conflicts.
 fn (r *Run) store_row(t *Table, row []types.Value) error {
 	key := t.row_key(row)
-	try storage.put(r.tx, t.root, key, types.encode_row(row))
+	try r.put_row(t, key, row)
 	for _, index := range t.indexes {
 		if try index.covers_row(r, row) {
 			try storage.put(r.tx, index.root, entry_key(index, row, key), nil)
@@ -362,7 +368,7 @@ fn (r *Run) update_rows(t *Table, changes []RowChange) error {
 			}
 			try storage.put(r.tx, index.root, entry, nil)
 		}
-		try storage.put(r.tx, t.root, new_key, types.encode_row(c.row))
+		try r.put_row(t, new_key, c.row)
 		r.note_child(t, c.row, c.old)
 		r.note_parent(t, c.old, c.row)
 	}
@@ -674,6 +680,7 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 		source = append(source, []types.Value{})
 	} else {
 		x := try open_select(p.query, r, nil)
+		x.is_whole = true
 		for {
 			row := try x.next()
 			if row == nil {
@@ -774,7 +781,7 @@ fn (r *Run) find_conflict(p *InsertPlan, row []types.Value) ([]u8, *Index, error
 fn new_row(t *Table, set []SetColumn, old []types.Value, f *Frame) ([]types.Value, error) {
 	row := append([]types.Value{}, ...old)
 	for _, s := range set {
-		row[s.column] = try convert_for(try eval(s.value, f), t, s.column)
+		row[s.column] = types.own(try convert_for(try eval(s.value, f), t, s.column))
 	}
 	return row, nil
 }
@@ -803,11 +810,11 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 		return nil
 	}
 	// All rows are found, and their new values computed, before any changes.
-	x := open_core(p.core, r, nil)
+	x := r.open_whole(p.core)
 	rows := [][]types.Value{}
 	changes := []RowChange{}
 	for try x.advance() {
-		old := append([]types.Value{}, ...x.frame.regs[:len(t.columns)])
+		old := slices.map(x.frame.regs[:len(t.columns)], types.own)
 		if p.is_delete {
 			rows = append(rows, old)
 			try r.add_returning(p.returning, old, out)

@@ -277,8 +277,8 @@ type Scanner<T> struct {
 	places  []i64 // for each field its result column, or -1
 }
 
-fn new_scanner<T>(rows *engine.Rows) (*Scanner<T>, error) {
-	s := &Scanner<T>{columns: column_names(rows)}
+fn new_scanner<T>(rows *engine.Rows) (Scanner<T>, error) {
+	s := Scanner<T>{columns: rows.names}
 	comptime if is_struct<T>() && !is_same<T, time.Time>() {
 		comptime for f := range fields_of<T>() {
 			name := f.name
@@ -289,14 +289,14 @@ fn new_scanner<T>(rows *engine.Rows) (*Scanner<T>, error) {
 			if name != "-" {
 				at = find_column(s.columns, name)
 				if at < 0 {
-					return nil, dberr.new(.schema, "the result has no column " + name + ", which the struct wants")
+					return s, dberr.new(.schema, "the result has no column " + name + ", which the struct wants")
 				}
 			}
 			s.places = append(s.places, at)
 		}
 	} else {
 		if len(s.columns) != 1 {
-			return nil, dberr.new(.schema, "the result has " + strconv.itoa(len(s.columns)) + " columns; read them into a struct")
+			return s, dberr.new(.schema, "the result has " + strconv.itoa(len(s.columns)) + " columns; read them into a struct")
 		}
 	}
 	return s, nil
@@ -326,14 +326,17 @@ pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 	return yield => {
 		rows := try tx.start(statement, args)
 		s := try new_scanner<T>(rows)
+		rows.reuse_rows()
 		for {
 			row := try rows.next()
 			if row == nil {
+				rows.close()
 				return nil
 			}
 			var out T
 			try s.scan(&out, row)
 			if !yield(out) {
+				rows.close()
 				return nil
 			}
 		}
@@ -346,11 +349,13 @@ pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 	var out T
 	rows := try tx.start(statement, args)
 	s := try new_scanner<T>(rows)
+	rows.reuse_rows()
 	row := try rows.next()
 	if row == nil {
 		return out, dberr.new(.no_rows, "the query returned no rows")
 	}
 	try s.scan(&out, row)
+	rows.close()
 	return out, nil
 }
 

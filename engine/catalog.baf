@@ -420,7 +420,15 @@ fn (i *Index) covers_row(run *Run, row []types.Value) (bool, error) {
 
 // Decodes a stored row, with defaults for columns it does not have yet.
 fn (t *Table) decode(b []u8, wanted []bool, out []types.Value) error {
-	have := try types.decode_row(b, wanted, out)
+	return t.fill_missing(try types.decode_row(b, wanted, out), out)
+}
+
+// Like `decode`, but text and blobs share the memory of b.
+fn (t *Table) decode_shared(b []u8, wanted []bool, out []types.Value) error {
+	return t.fill_missing(try types.decode_row_shared(b, wanted, out), out)
+}
+
+fn (t *Table) fill_missing(have i64, out []types.Value) error {
 	for i := have; i < len(t.columns); i++ {
 		out[i] = t.columns[i].missing
 	}

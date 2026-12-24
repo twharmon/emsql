@@ -6,6 +6,7 @@ import (
 	"emsql/types"
 	"slices"
 	"task"
+	"unsafe"
 )
 
 // ---- Reading one source ----
@@ -37,6 +38,8 @@ type LevelState struct {
 	buckets   map[str]i64
 	links     []i64
 	scanned   i64
+	// Whether the ranges have only rows that meet the conditions they come from.
+	is_exact  bool
 }
 
 fn append_bound(prefix []u8, v types.Value) []u8 {
@@ -80,8 +83,8 @@ fn convert_bound(v types.Value, kind types.Type) (types.Value, bool, error) {
 	return v, true, nil
 }
 
-// Works out which keys to read. The conditions are checked again on each row,
-// so a range may be too large, but never too small.
+// Works out which keys to read. A range may be too large, but never too small. If
+// one is, the conditions are checked again on each row.
 fn (s *LevelState) open_ranges() error {
 	a := &s.level.access
 	t := s.level.source.table
@@ -94,7 +97,11 @@ fn (s *LevelState) open_ranges() error {
 	s.at = 0
 	s.in_range = false
 	s.has_point = false
-	prefix := make([]u8, 0, 24)
+	s.is_exact = true
+	prefix := s.point[:0]
+	if !a.is_point {
+		prefix = make([]u8, 0, 24)
+	}
 	for i, n := range a.equal {
 		v := try eval(n, f)
 		if v.is_null() {
@@ -154,6 +161,7 @@ fn (s *LevelState) open_ranges() error {
 			}
 			converted, is_exact := try convert_bound(v, kind)
 			r.start = append_bound(prefix, converted)
+			s.is_exact = s.is_exact && is_exact
 			if is_exact && a.low_op == .gt {
 				r.start = after(r.start)
 			}
@@ -165,6 +173,7 @@ fn (s *LevelState) open_ranges() error {
 			}
 			converted, is_exact := try convert_bound(v, kind)
 			r.end = append_bound(prefix, converted)
+			s.is_exact = s.is_exact && is_exact
 			if !is_exact || a.high_op == .le {
 				r.end = after(r.end)
 			}
@@ -290,7 +299,9 @@ fn (s *LevelState) build_hash() error {
 			continue
 		}
 		row := make([]types.Value, len(regs))
-		copy(row, regs)
+		for i, v := range regs {
+			row[i] = types.own(v)
+		}
 		at := len(kept)
 		kept = append(kept, row)
 		s.links = append(s.links, -1)
@@ -324,7 +335,7 @@ fn (s *LevelState) next_stored() (bool, error) {
 		if !found {
 			return false, nil
 		}
-		try t.decode(b, src.needed, regs)
+		try t.decode_shared(b, src.needed, regs)
 		return true, nil
 	}
 	if s.cursor == nil {
@@ -376,17 +387,17 @@ fn (s *LevelState) next_stored() (bool, error) {
 			try task.check_canceled()
 		}
 		if a.index == nil {
-			try t.decode(try c.value(), src.needed, regs)
+			try t.decode_shared(try c.value(), src.needed, regs)
 			return true, nil
 		}
 		if a.is_covering {
 			for _, column := range a.index.columns {
-				v, n := try types.decode_key(key)
+				v, n := try types.decode_key_shared(key)
 				regs[column] = v
 				key = key[n:]
 			}
 			for _, column := range t.primary_key {
-				v, n := try types.decode_key(key)
+				v, n := try types.decode_key_shared(key)
 				regs[column] = v
 				key = key[n:]
 			}
@@ -399,7 +410,7 @@ fn (s *LevelState) next_stored() (bool, error) {
 		if !found {
 			return false, dberr.new(.corrupt, "index " + a.index.name + " refers to a row that does not exist")
 		}
-		try t.decode(b, src.needed, regs)
+		try t.decode_shared(b, src.needed, regs)
 		return true, nil
 	}
 }
@@ -441,10 +452,16 @@ fn all_true(nodes []*Node, f *Frame) (bool, error) {
 fn (s *LevelState) next() (bool, error) {
 	l := s.level
 	f := s.x.frame
+	on := l.on
+	filters := l.filters
+	if s.is_exact {
+		on = l.other_on
+		filters = l.other_filters
+	}
 	for !s.is_done {
 		if try s.next_candidate() {
 			if l.is_left {
-				if !(try all_true(l.on, f)) {
+				if !(try all_true(on, f)) {
 					continue
 				}
 				s.matched = true
@@ -459,7 +476,7 @@ fn (s *LevelState) next() (bool, error) {
 				f.regs[l.source.base + i] = .null
 			}
 		}
-		if try all_true(l.filters, f) {
+		if try all_true(filters, f) {
 			return true, nil
 		}
 	}
@@ -469,21 +486,24 @@ fn (s *LevelState) next() (bool, error) {
 // ---- One SELECT without UNION ----
 
 type CoreRun struct {
-	plan        *CorePlan
-	run         *Run
-	frame       *Frame
-	levels      []*LevelState
-	depth       i64
-	is_open     bool
-	is_done     bool
+	plan          *CorePlan
+	run           *Run
+	frame         *Frame
+	own_frame     Frame
+	levels        []LevelState
+	depth         i64
+	is_open       bool
+	is_done       bool
 	// Groups that were not returned yet.
-	groups      []*Group
-	at          i64
-	seen        map[str]bool // for DISTINCT
-	next_values i64
+	groups        []*Group
+	at            i64
+	seen          map[str]bool // for DISTINCT
+	next_values   i64
 	// With reuses_row, every row is this one, and is lost with the next.
-	reuses_row  bool
-	row         []types.Value
+	reuses_row    bool
+	row           []types.Value
+	// With shares_memory, text and blobs in rows can be part of a page.
+	shares_memory bool
 }
 
 type Group struct {
@@ -504,12 +524,35 @@ type AggregateState struct {
 }
 
 fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
-	x := &CoreRun{plan: plan, run: run, frame: &Frame{regs: make([]types.Value, plan.slots), outer: outer, run: run}}
-	x.levels = make([]*LevelState, len(plan.levels))
+	x := &CoreRun{plan: plan, run: run}
+	x.own_frame = Frame{regs: make([]types.Value, plan.slots), outer: outer, run: run}
+	x.frame = &x.own_frame
+	x.levels = make([]LevelState, len(plan.levels))
 	for i, l := range plan.levels {
-		x.levels[i] = &LevelState{level: l, x: x}
+		x.levels[i].level = l
+		x.levels[i].x = x
 	}
 	return x
+}
+
+// Opens the main part of a statement, with the memory from the last time.
+fn (r *Run) open_whole(plan *CorePlan) *CoreRun {
+	if r.core == nil || r.core.plan != plan {
+		r.core = open_core(plan, r, nil)
+	}
+	return r.core
+}
+
+// Goes back to before the first row. Keeps only memory that no result shares.
+fn (x *CoreRun) reset() void {
+	for i := range len(x.frame.regs) {
+		x.frame.regs[i] = .null
+	}
+	for i := range len(x.levels) {
+		s := &x.levels[i]
+		*s = LevelState{level: s.level, x: x, cursor: s.cursor, ranges: s.ranges[:0], point: s.point}
+	}
+	*x = CoreRun{plan: x.plan, run: x.run, own_frame: x.own_frame, frame: x.frame, levels: x.levels}
 }
 
 // Moves to the next row of the join.
@@ -582,7 +625,10 @@ fn (x *CoreRun) next() ([]types.Value, error) {
 }
 
 fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
-	row := x.row
+	var row []types.Value
+	if x.reuses_row {
+		row = x.row
+	}
 	if row == nil {
 		row = make([]types.Value, len(nodes))
 		if x.reuses_row {
@@ -590,7 +636,11 @@ fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
 		}
 	}
 	for i, n := range nodes {
-		row[i] = try eval(n, x.frame)
+		v := try eval(n, x.frame)
+		if !x.shares_memory {
+			v = types.own(v)
+		}
+		row[i] = v
 	}
 	return row, nil
 }
@@ -637,6 +687,7 @@ fn (x *CoreRun) build_groups() error {
 		return nil
 	}
 	key := []u8{}
+	values := make([]types.Value, len(g.keys))
 	for {
 		if !(try x.advance()) {
 			break
@@ -644,14 +695,13 @@ fn (x *CoreRun) build_groups() error {
 		var group *Group
 		if p.is_grouped {
 			key = key[:0]
-			values := make([]types.Value, len(g.keys))
 			for i, k := range g.keys {
 				values[i] = try eval(k.node, x.frame)
 				key = types.append_group_key(key, values[i])
 			}
-			group = by_key[str(key)] or nil
+			group = by_key[unsafe.str_from_bytes(key)] or nil
 			if group == nil {
-				group = &Group{keys: values, states: make([]AggregateState, len(g.calls))}
+				group = &Group{keys: slices.map(values, types.own), states: make([]AggregateState, len(g.calls))}
 				by_key[str(key)] = group
 				x.groups = append(x.groups, group)
 			}
@@ -720,7 +770,7 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 			return not_comparable(s.best.type_of(), v.type_of())
 		}
 		if s.count == 1 || (types.compare(v, s.best) > 0) == (c.func == .max) && types.compare(v, s.best) != 0 {
-			s.best = v
+			s.best = types.own(v)
 		}
 	case .group_concat:
 		if s.count > 1 {
@@ -785,6 +835,8 @@ type SelectRun struct {
 	left        i64 // rows until the limit, or -1
 	sorter      *Sorter
 	next_sorted i64
+	reuses_rows bool // see CoreRun
+	is_whole    bool // the statement is nothing but this
 }
 
 fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
@@ -806,13 +858,21 @@ fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
 }
 
 fn open_select(plan *SelectPlan, run *Run, outer *Frame) (*SelectRun, error) {
-	x := &SelectRun{plan: plan, run: run, outer: outer}
+	x := &SelectRun{}
+	try x.open(plan, run, outer)
+	return x, nil
+}
+
+fn (x *SelectRun) open(plan *SelectPlan, run *Run, outer *Frame) error {
+	x.plan = plan
+	x.run = run
+	x.outer = outer
 	x.left = try limit_value(plan.limit, run, outer, "LIMIT")
 	x.skip = try limit_value(plan.offset, run, outer, "OFFSET")
 	if x.skip < 0 {
 		x.skip = 0
 	}
-	return x, nil
+	return nil
 }
 
 fn (x *SelectRun) order() []SortKey {
@@ -864,8 +924,13 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 	for x.at < len(x.plan.cores) {
 		if x.core == nil {
-			x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
-			x.core.reuses_row = x.sorter != nil
+			if x.is_whole && len(x.plan.cores) == 1 {
+				x.core = x.run.open_whole(x.plan.cores[0])
+			} else {
+				x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
+			}
+			x.core.reuses_row = x.reuses_rows || x.sorter != nil
+			x.core.shares_memory = x.sorter != nil
 		}
 		row := try x.core.next()
 		if row == nil {
@@ -960,6 +1025,9 @@ fn (s *Sorter) add() void {
 	if s.worst.row != nil && s.compare(entry, s.worst) >= 0 {
 		// Of equal rows, the first come first.
 		return
+	}
+	for i, v := range s.next.values {
+		s.next.values[i] = types.own(v)
 	}
 	s.rows = append(s.rows, entry)
 	if s.keep >= 0 && len(s.rows) >= 2 * s.keep + 32 {

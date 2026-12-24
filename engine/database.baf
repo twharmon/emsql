@@ -1,4 +1,5 @@
 import (
+	"slices"
 	"atomic"
 	"emsql/dberr"
 	"emsql/sql"
@@ -28,6 +29,7 @@ pub type Prepared struct {
 	pub returns_rows bool
 	plan             Plan
 	caches           i64
+	names            []str // of the columns
 }
 
 // Returns the names of the parameters in order, or nil if they are numbered.
@@ -100,7 +102,11 @@ pub type Txn struct {
 	is_schema_changed bool
 	is_deferred       bool
 	deferred          []KeyCheck
+	// Of statements that ran before. Those that run again need little new memory.
+	idle              []*Run
 }
+
+const max_idle i64 = 8
 
 pub fn (db *Database) begin(is_write bool) (*Txn, error) {
 	var tx *storage.Tx
@@ -156,6 +162,44 @@ fn (x *Txn) new_run(params []types.Value) *Run {
 	return &Run{db: x.db, tx: x.tx, schema: x.schema, params: params, now: time.now().unix_nano()}
 }
 
+// Returns a Run for a statement, if possible the one from the last time.
+fn (x *Txn) take_run(p *Prepared, params []types.Value) *Run {
+	for i, r := range x.idle {
+		if r.prepared == p {
+			x.idle[i] = x.idle[len(x.idle) - 1]
+			x.idle = x.idle[:len(x.idle) - 1]
+			r.params = params
+			r.schema = x.schema
+			r.now = time.now().unix_nano()
+			return r
+		}
+	}
+	r := x.new_run(params)
+	r.prepared = p
+	if p.caches > 0 {
+		r.cache = make([]*SubResult, p.caches)
+	}
+	return r
+}
+
+// Keeps the Run of a statement that is done, without its results.
+fn (x *Txn) give_back(r *Run) void {
+	for i := range len(r.cache) {
+		r.cache[i] = nil
+	}
+	if r.core != nil {
+		r.core.reset()
+	}
+	if cap(r.encoded) > 1 << 16 {
+		r.encoded = nil
+	}
+	*r = Run{db: r.db, tx: r.tx, prepared: r.prepared, core: r.core, encoded: r.encoded, cache: r.cache}
+	if len(x.idle) == max_idle {
+		x.idle = slices.delete(x.idle, 0, 1)
+	}
+	x.idle = append(x.idle, r)
+}
+
 // Returns the plan for a statement, from the cache if possible.
 pub fn (x *Txn) prepare(source str) (*Prepared, error) {
 	db := x.db
@@ -188,6 +232,9 @@ pub fn (x *Txn) plan(parsed *sql.Parsed) (*Prepared, error) {
 	p := &Prepared{parsed: parsed, version: x.schema.version, is_write: true}
 	try p.bind(b, parsed.statement)
 	p.caches = b.caches
+	for _, c := range p.columns {
+		p.names = append(p.names, c.name)
+	}
 	return p, nil
 }
 
@@ -253,15 +300,33 @@ pub type Rows struct {
 	pub columns  []OutputColumn
 	// How many rows an INSERT, UPDATE or DELETE changed.
 	pub affected i64
-	query        *SelectRun
+	pub names    []str
+	txn          *Txn
+	run          *Run // nil once it was given back
+	query        SelectRun
+	is_open      bool // whether rows come from query, or else from buffer
 	buffer       [][]types.Value
 	at           i64
 }
 
+// Says that no more rows are wanted. This is not required.
+pub fn (r *Rows) close() void {
+	r.is_open = false
+	if r.run != nil {
+		r.txn.give_back(r.run)
+		r.run = nil
+	}
+}
+
+// Makes each row lose its values with the next one, which saves memory.
+pub fn (r *Rows) reuse_rows() void {
+	r.query.reuses_rows = true
+}
+
 // Returns the next row, or nil after the last.
 pub fn (r *Rows) next() ([]types.Value, error) {
-	if r.query != nil {
-		return r.query.next()
+	if r.is_open {
+		return try r.query.next(), nil
 	}
 	if r.at >= len(r.buffer) {
 		return nil, nil
@@ -288,9 +353,8 @@ pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 	if p.is_write && !x.tx.is_writable {
 		return nil, dberr.new(.read_only, "a read transaction cannot change the database; use a write transaction")
 	}
-	run := x.new_run(params)
-	run.cache = make([]*SubResult, p.caches)
-	out := &Rows{columns: p.columns}
+	run := x.take_run(p, params)
+	out := &Rows{columns: p.columns, names: p.names, txn: x}
 	switch p.plan {
 	case .explain(lines):
 		for _, line := range lines {
@@ -298,14 +362,17 @@ pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 		}
 		return out, nil
 	case .select(plan):
-		q := try open_select(plan, run, nil)
+		try out.query.open(plan, run, nil)
+		out.query.is_whole = true
 		if !x.tx.is_writable {
-			out.query = q
+			out.is_open = true
+			out.run = run
 			return out, nil
 		}
 		for {
-			row := try q.next()
+			row := try out.query.next()
 			if row == nil {
+				x.give_back(run)
 				return out, nil
 			}
 			out.buffer = append(out.buffer, row)
@@ -326,6 +393,7 @@ pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 		*x = saved
 		return nil, err
 	}
+	x.give_back(run)
 	return out, nil
 }
 
