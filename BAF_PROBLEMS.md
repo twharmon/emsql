@@ -51,4 +51,3 @@ These work as SPEC.md describes.
   or loop. A default needs `n, err := ...` and an `if`.
 - **A closure that uses `try`, or only returns `nil`, needs its return type written out.**
 - **`[][2]str{{"a", "b"}}` is an error**, while `[][]str{{"a", "b"}}` works.
-- **`_ = f()` is an error if `f` returns two values.** It has to be `_, _ = f()`.
