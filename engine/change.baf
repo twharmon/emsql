@@ -348,7 +348,7 @@ fn entry_key(index *Index, row []types.Value, key []u8) []u8 {
 }
 
 fn (r *Run) put_row(t *Table, key []u8, row []types.Value) error {
-	r.encoded = types.append_row(r.encoded[:0], row)
+	r.encoded = types.append_row(r.encoded[:0], row, t.is_key)
 	return storage.put(r.tx, t.root, key, r.encoded)
 }
 
@@ -358,7 +358,7 @@ fn (r *Run) put_row(t *Table, key []u8, row []types.Value) error {
 fn (r *Run) store_row(t *Table, row []types.Value, only_new bool) (bool, error) {
 	key := r.row_key(t, row)
 	if only_new {
-		r.encoded = types.append_row(r.encoded[:0], row)
+		r.encoded = types.append_row(r.encoded[:0], row, t.is_key)
 		if !(try storage.add(r.tx, t.root, key, r.encoded)) {
 			return false, nil
 		}
@@ -601,7 +601,7 @@ fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one b
 		c := storage.new_cursor(r.tx, t.root)
 		try c.first()
 		for c.is_valid {
-			row := try t.read(try c.value())
+			row := try t.read(c.key(), try c.value())
 			if !has_null(row, fk.columns) {
 				_, found := keys[row_text(pick(row, fk.columns))]
 				if found {
@@ -636,7 +636,7 @@ fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one b
 				break
 			}
 			if index == nil {
-				out = append(out, try t.read(try c.value()))
+				out = append(out, try t.read(c.key(), try c.value()))
 			} else {
 				for range len(index.columns) {
 					key = key[try types.key_size(key):]
@@ -645,7 +645,7 @@ fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one b
 				if !found {
 					return nil, dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
 				}
-				out = append(out, try t.read(b))
+				out = append(out, try t.read(key, b))
 			}
 			if only_one {
 				return out, nil
@@ -763,7 +763,7 @@ fn (r *Run) next_identity(t *Table) (i64, error) {
 		r.sequence = 1
 		if found {
 			row := make([]types.Value, 1)
-			_ = try types.decode_row(b, nil, row)
+			_ = try types.decode_row(b, nil, nil, row)
 			r.sequence = integer_of(row[0])
 		}
 		r.has_sequence = true
@@ -870,7 +870,7 @@ fn (r *Run) insert_row(p *InsertPlan, values []types.Value, x *CoreRun, out *Row
 			return nil
 		}
 		b, _ := try storage.get(r.tx, t.root, conflict)
-		old := try t.read(b)
+		old := try t.read(conflict, b)
 		f := &Frame{run: r, regs: append(append([]types.Value{}, ...old), ...row)}
 		if p.where != nil && !(try is_true(p.where, f)) {
 			return nil

@@ -90,10 +90,18 @@ As in SQLite, NULL sorts before everything else.
 ## The files
 
 The format is emsql's own. SQLite cannot open the files, and emsql cannot open those of SQLite; move data with SQL scripts.
+The same goes for files from before format 2 (December 2026): write a script with `.dump` in the shell of the older
+version, and run it with this one.
+
+Integers take as many bytes as they need, and the primary key of a row is stored once. A full page moves rows to a
+neighbor that has room before it is split. Space from deleted rows is used again, but only `VACUUM` makes the file smaller.
 
 A commit is on the disk when `write` returns. It goes to a log, `app.emsql-wal`, and from there to `app.emsql` at a
 checkpoint, which happens every 1000 pages and on closing. Every page and every entry of the log has a CRC-32C, which is
 checked when it is read. The next `open` recovers after a crash.
+
+After a large transaction the log is as large as its changes. The next time it starts over, it is cut to twice the size at
+which a checkpoint happens.
 
 So a database that is open for writing is two files. Closing it removes the log and leaves one. After a crash the log stays
 and may hold commits that `app.emsql` does not have yet, so keep the two together until the next `open`. To copy a database
@@ -136,32 +144,45 @@ Baf 0.0.22, medians of four rounds:
 
 |                                    |   emsql | SQLite, C | Go, mattn | Go, modernc | emsql / SQLite, C | emsql / Go, mattn | emsql / Go, modernc |
 | ---------------------------------- | ------: | --------: | --------: | ----------: | ----------------: | ----------------: | ------------------: |
-| Insert a row with an index         | 0.82 µs |   0.74 µs |   1.30 µs |     1.81 µs |              1.1x |              0.6x |                0.5x |
-| Read a row by primary key          | 0.40 µs |   0.28 µs |   1.43 µs |     1.72 µs |              1.4x |              0.3x |                0.2x |
-| Read a row through an index        | 0.56 µs |   0.42 µs |   1.59 µs |     1.99 µs |              1.3x |              0.4x |                0.3x |
-| Read a range of 100, per row       | 0.05 µs |   0.03 µs |   0.22 µs |     0.12 µs |              1.5x |              0.2x |                0.4x |
-| Scan with LIKE and sum, per row    | 0.04 µs |   0.04 µs |   0.04 µs |     0.08 µs |              1.0x |              1.1x |                0.5x |
-| Join by primary key, per row       | 0.16 µs |   0.13 µs |   0.14 µs |     0.29 µs |              1.2x |              1.1x |                0.6x |
-| GROUP BY into 1000 groups, per row | 0.06 µs |   0.17 µs |   0.16 µs |     0.26 µs |              0.4x |              0.4x |                0.2x |
-| ORDER BY with LIMIT 1, per row     | 0.04 µs |   0.04 µs |   0.04 µs |     0.09 µs |              1.0x |              1.1x |                0.4x |
-| ORDER BY of all rows, per row      | 0.24 µs |   0.49 µs |   0.50 µs |     0.87 µs |              0.5x |              0.5x |                0.3x |
-| Update a row by primary key        | 0.81 µs |   0.65 µs |   1.11 µs |     1.54 µs |              1.2x |              0.7x |                0.5x |
-| Delete every other row, per row    | 1.09 µs |   0.82 µs |   0.83 µs |     1.08 µs |              1.3x |              1.3x |                1.0x |
-| Durable commit of one update       |  3.3 ms |    3.2 ms |    3.2 ms |      3.2 ms |              1.0x |              1.0x |                1.0x |
-| Size of the file                   | 17.2 MB |    8.2 MB |    8.2 MB |      8.2 MB |              2.1x |              2.1x |                2.1x |
-| Weighted average of the times      | 0.40 µs |   0.37 µs |   0.93 µs |     1.18 µs |              1.1x |              0.4x |                0.3x |
+| Insert a row with an index         | 0.87 µs |   0.73 µs |   1.32 µs |     1.80 µs |              1.2x |              0.7x |                0.5x |
+| Read a row by primary key          | 0.38 µs |   0.28 µs |   1.43 µs |     1.71 µs |              1.4x |              0.3x |                0.2x |
+| Read a row through an index        | 0.52 µs |   0.42 µs |   1.58 µs |     1.98 µs |              1.2x |              0.3x |                0.3x |
+| Read a range of 100, per row       | 0.05 µs |   0.03 µs |   0.21 µs |     0.13 µs |              1.6x |              0.3x |                0.4x |
+| Scan with LIKE and sum, per row    | 0.04 µs |   0.04 µs |   0.04 µs |     0.08 µs |              1.1x |              1.1x |                0.5x |
+| Join by primary key, per row       | 0.16 µs |   0.13 µs |   0.15 µs |     0.29 µs |              1.3x |              1.1x |                0.6x |
+| GROUP BY into 1000 groups, per row | 0.06 µs |   0.17 µs |   0.17 µs |     0.27 µs |              0.4x |              0.4x |                0.2x |
+| ORDER BY with LIMIT 1, per row     | 0.04 µs |   0.04 µs |   0.04 µs |     0.08 µs |              1.0x |              1.1x |                0.5x |
+| ORDER BY of all rows, per row      | 0.23 µs |   0.50 µs |   0.51 µs |     0.87 µs |              0.5x |              0.4x |                0.3x |
+| Update a row by primary key        | 0.84 µs |   0.66 µs |   1.10 µs |     1.54 µs |              1.3x |              0.8x |                0.5x |
+| Delete every other row, per row    | 0.82 µs |   0.80 µs |   0.82 µs |     1.07 µs |              1.0x |              1.0x |                0.8x |
+| Durable commit of one update       |  3.2 ms |    3.2 ms |    3.2 ms |      3.3 ms |              1.0x |              1.0x |                1.0x |
+| Size of the file                   |  8.6 MB |    8.2 MB |    8.2 MB |      8.2 MB |              1.0x |              1.0x |                1.0x |
+| Weighted average of the times      | 0.40 µs |   0.37 µs |   0.93 µs |     1.19 µs |              1.1x |              0.4x |                0.3x |
 
 The average is a geometric mean, so slow operations do not count for more than fast ones. Reading has 70 % of the weight
 and writing 30 %; the weights are in `bench/run.py`.
+
+The most memory that the process had during each part, in MB:
+
+|                                     | emsql | SQLite, C | Go, mattn | Go, modernc |
+| ----------------------------------- | ----: | --------: | --------: | ----------: |
+| Insert all rows in one transaction  |    22 |        14 |        22 |          32 |
+| Read by key, by index, ranges, scan |    28 |        14 |        23 |          33 |
+| Join, GROUP BY, ORDER BY            |    88 |        22 |        32 |          47 |
+| Update all rows in one transaction  |    89 |        14 |        28 |          37 |
+| Read with up to 16 tasks            |    91 |       111 |       125 |         217 |
+
+The large numbers of emsql come from one query, which sorts all rows: the rows stay in memory until they are sorted, and
+the garbage collector gives memory back late. Every task shares one cache, while SQLite has one for each connection.
 
 Reads by primary key in a transaction each, in millions per second. SQLite has a connection for each thread:
 
 | Tasks       |    1 |    2 |    4 |    8 |   16 |
 | ----------- | ---: | ---: | ---: | ---: | ---: |
-| emsql       | 1.55 | 3.00 | 5.03 | 7.27 | 8.36 |
-| SQLite, C   | 0.64 | 0.62 | 3.28 | 4.26 | 4.15 |
-| Go, mattn   | 0.32 | 0.45 | 0.76 | 0.80 | 0.84 |
-| Go, modernc | 0.26 | 0.51 | 0.60 | 0.77 | 0.73 |
+| emsql       | 1.53 | 3.07 | 4.97 | 7.09 | 8.09 |
+| SQLite, C   | 0.65 | 0.66 | 3.39 | 3.76 | 4.13 |
+| Go, mattn   | 0.32 | 0.44 | 0.76 | 0.80 | 0.86 |
+| Go, modernc | 0.26 | 0.52 | 0.61 | 0.76 | 0.73 |
 
 With one or two threads, most of the time of SQLite in C goes into locking the file here. emsql locks it only once, when it
 opens it.

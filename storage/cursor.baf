@@ -184,6 +184,19 @@ pub fn (c *Cursor) key() []u8 {
 	return cell_key(top.page, top.idx)
 }
 
+// Returns the current key and value, which may share the page's memory.
+pub fn (c *Cursor) entry() ([]u8, []u8, error) {
+	top := &c.levels[len(c.levels) - 1]
+	page := top.page
+	size, start := read_size(page, cell_at(page, top.idx))
+	key := page[start:start + size]
+	n, value := read_size(page, start + size)
+	if size + n <= always_local {
+		return key, page[value:value + n], nil
+	}
+	return key, try cell_value(c.tx, page, top.idx), nil
+}
+
 // Returns the current value, which may share the page's memory.
 pub fn (c *Cursor) value() ([]u8, error) {
 	top := &c.levels[len(c.levels) - 1]

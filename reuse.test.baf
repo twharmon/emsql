@@ -503,3 +503,59 @@ fn rows_of(tx *Tx, sql str) ([]str, error) {
 	}
 	return out, nil
 }
+
+// Rows leave out what is in their key, which has to come back wherever they are read.
+fn test_values_from_keys(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (extra TEXT, n INTEGER, name TEXT, code TEXT, PRIMARY KEY (code, n)); CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE c (key TEXT PRIMARY KEY, id INTEGER); CREATE INDEX an ON a (name)")
+	ok(t, db.write(tx => {
+		for i := range 60 {
+			try tx.exec("INSERT INTO a VALUES ('x', $1, $2, $3)", i - 30, "name " + strconv.itoa(i % 7), "code " + strconv.itoa(i % 3))
+			try tx.exec("INSERT INTO b VALUES ($1, $2)", i, "key " + strconv.itoa(i * 7 % 60))
+			try tx.exec("INSERT INTO c VALUES ($1, $2)", "key " + strconv.itoa(i), i)
+		}
+		return nil
+	}))
+	check := (tx *Tx) error => {
+		// Each lookup in c uses the same memory for its key.
+		for _, sql := range []str{
+			"SELECT b.id, c.key, c.id FROM b JOIN c ON c.key = b.name ORDER BY b.id",
+			"SELECT b.id, c.key, c.id FROM b LEFT JOIN c ON c.key = b.name ORDER BY b.id",
+			"SELECT b.id, c.key, c.id FROM b LEFT JOIN c ON c.key = b.name ORDER BY c.id * 43 % 60",
+			"SELECT q.id, q.key, q.other FROM (SELECT b.id, c.key, c.id AS other FROM b JOIN c ON c.key = b.name) q ORDER BY q.other * 43 % 60",
+			"SELECT b.id, max(c.key), max(c.id) FROM b JOIN c ON c.key = b.name GROUP BY b.id ORDER BY b.id",
+		} {
+			rows := try rows_of(tx, sql)
+			t.equal(len(rows), 60, "rows")
+			for i, row := range rows {
+				n := strconv.itoa(i * 7 % 60)
+				same(t, row, strconv.itoa(i) + ",key " + n + "," + n + ",")
+			}
+		}
+		n := 0
+		try for row := range tx.query("SELECT name, n, code FROM a WHERE name >= 'name 0' ORDER BY n") {
+			same(t, row.values[0].string(), "name " + strconv.itoa(n % 7))
+			same(t, row.values[1].string(), strconv.itoa(n - 30))
+			same(t, row.values[2].string(), "code " + strconv.itoa(n % 3))
+			n++
+		}
+		t.equal(n, 60, "rows")
+		return nil
+	}
+	ok(t, db.read(check))
+	ok(t, db.write(tx => {
+		try tx.exec("ALTER TABLE a DROP COLUMN extra")
+		try tx.exec("ALTER TABLE a ADD COLUMN later INTEGER DEFAULT 5")
+		return nil
+	}))
+	ok(t, db.read(check))
+	ok(t, db.write(tx => {
+		try tx.exec("UPDATE a SET later = n, name = name WHERE n > 0")
+		return nil
+	}))
+	ok(t, db.write(check))
+	ok(t, db.read(tx => {
+		same(t, strings.join(try rows_of(tx, "SELECT count(*), sum(later) FROM a"), ";"), "60," + strconv.itoa(29 * 30 / 2 + 31 * 5) + ",")
+		return nil
+	}))
+	ok(t, db.close())
+}

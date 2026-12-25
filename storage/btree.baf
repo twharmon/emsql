@@ -2,6 +2,7 @@ import (
 	"bytes"
 	"emsql/dberr"
 	"hint"
+	"slices"
 	"strconv"
 )
 
@@ -11,16 +12,21 @@ import (
 // After the page header comes a u16 position for each cell, in key order. Cells
 // fill the page from its end.
 //
-//	leaf cell      u16 key length, u32 value length, key, value
-//	interior cell  u32 child, u16 key length, key
+//	leaf cell      key length, key, value length, value
+//	interior cell  u32 child, key length, key
+//
+// A length below 128 is one byte. Longer ones have 7 bits in each byte, the
+// lowest first, and the highest bit is set in all bytes but the last.
 //
 // The child of an interior cell has the keys below the cell's key, and the
 // rightmost child those from the last key on. A value that would make its cell
 // larger than a quarter of the page continues in overflow pages. Their first
 // number follows the part in the cell.
-const leaf_head i64 = 6
-const interior_head i64 = 6
+const max_leaf_head i64 = 7 // the most that both lengths can take
 const max_depth i64 = 40
+// A key and value of this size together never need overflow pages, even in the
+// smallest pages.
+const always_local i64 = 1000
 
 fn max_cell(page_size i64) i64 {
 	return (page_size - page_header) / 4 - 2
@@ -28,7 +34,7 @@ fn max_cell(page_size i64) i64 {
 
 // Returns the length of the longest key a tree can hold.
 pub fn max_key(page_size i64) i64 {
-	return max_cell(page_size) - leaf_head - 4
+	return max_cell(page_size) - max_leaf_head - 4
 }
 
 fn cell_count(page []u8) i64 {
@@ -39,17 +45,87 @@ fn cell_at(page []u8, i i64) i64 {
 	return get_u16(page, page_header + i * 2)
 }
 
-fn cell_key(page []u8, i i64) []u8 {
-	at := cell_at(page, i)
-	if page[8] == type_leaf {
-		return page[at + leaf_head:at + leaf_head + get_u16(page, at)]
+// Returns the length at a position and the position after it.
+fn read_size(b []u8, at i64) (i64, i64) {
+	c := i64(b[at])
+	if hint.likely(c < 128) {
+		return c, at + 1
 	}
-	return page[at + interior_head:at + interior_head + get_u16(page, at + 4)]
+	return read_long_size(b, at)
+}
+
+@hint.no_inline()
+fn read_long_size(b []u8, at i64) (i64, i64) {
+	n := 0
+	for shift := u64(0); at < len(b) && shift < 35; shift += 7 {
+		c := i64(b[at])
+		at++
+		n = n | i64(u64(c & 127) << shift)
+		if c < 128 {
+			break
+		}
+	}
+	return n, at
+}
+
+// Writes a length and returns the position after it.
+fn write_size(b []u8, at i64, n i64) i64 {
+	for n >= 128 {
+		b[at] = u8(n & 127 | 128)
+		at++
+		n = n >> 7
+	}
+	b[at] = u8(n)
+	return at + 1
+}
+
+// Returns how many bytes a length takes.
+fn size_of_size(n i64) i64 {
+	size := 1
+	for n >= 128 {
+		size++
+		n = n >> 7
+	}
+	return size
+}
+
+// Returns the length and the position of a cell's key.
+fn key_at(page []u8, at i64) (i64, i64) {
+	if page[8] == type_leaf {
+		return read_size(page, at)
+	}
+	return read_size(page, at + 4)
+}
+
+fn cell_key(page []u8, i i64) []u8 {
+	size, start := key_at(page, cell_at(page, i))
+	return page[start:start + size]
+}
+
+// Value says where the value of a leaf cell is.
+type Value struct {
+	size  i64
+	local i64 // how much of it is in the cell
+	start i64
+}
+
+fn value_at(page []u8, at i64) Value {
+	key_len, key := read_size(page, at)
+	n, start := read_size(page, key + key_len)
+	return Value{size: n, local: local_size(len(page), key_len, n), start: start}
+}
+
+// Returns the position after the cell.
+fn (v Value) end() i64 {
+	if v.local < v.size {
+		return v.start + v.local + 4
+	}
+	return v.start + v.local
 }
 
 // Returns how much of a value of size n stays in the cell.
 fn local_size(page_size i64, key_len i64, n i64) i64 {
-	limit := max_cell(page_size) - leaf_head - key_len
+	limit := max_cell(page_size) - max_leaf_head - key_len
 	if n <= limit {
 		return n
 	}
@@ -58,15 +134,10 @@ fn local_size(page_size i64, key_len i64, n i64) i64 {
 
 fn cell_size(page []u8, at i64) i64 {
 	if page[8] == type_interior {
-		return interior_head + get_u16(page, at + 4)
+		size, start := read_size(page, at + 4)
+		return start + size - at
 	}
-	key_len := get_u16(page, at)
-	n := i64(get_u32(page, at + 2))
-	local := local_size(len(page), key_len, n)
-	if local < n {
-		local += 4
-	}
-	return leaf_head + key_len + local
+	return value_at(page, at).end() - at
 }
 
 fn free_space(page []u8) i64 {
@@ -154,40 +225,68 @@ fn remove_cell(page []u8, i i64) void {
 }
 
 // Needle is a key to search for, with its start as numbers. Most keys differ in
-// their first 9 bytes, which hold all of an integer.
+// their first 8 bytes, and those of one or two integers are rarely longer than 16.
 type Needle struct {
 	key    []u8
 	first  u64 // bytes 0 to 7
-	second u64 // bytes 1 to 8
+	second u64 // bytes 8 to 15
 }
 
 fn new_needle(key []u8) Needle {
-	n := Needle{key: key}
-	if len(key) >= 9 {
-		n.first = get_u64_be(key, 0)
-		n.second = get_u64_be(key, 1)
+	return Needle{key: key, first: number_at(key, 0, len(key)), second: number_at(key, 8, len(key) - 8)}
+}
+
+// Returns the 8 bytes at a position as a number that sorts like them. Only size
+// bytes belong to the key, and zeros take the place of what it lacks.
+fn number_at(b []u8, at i64, size i64) u64 {
+	if hint.unlikely(at + 8 > len(b)) {
+		return number_at_end(b, at, size)
 	}
-	return n
+	v := get_u64_be(b, at)
+	if size >= 8 {
+		return v
+	}
+	if size <= 0 {
+		return 0
+	}
+	return v & (0xffffffffffffffff << u64(64 - size * 8))
+}
+
+@hint.no_inline()
+fn number_at_end(b []u8, at i64, size i64) u64 {
+	var v u64
+	for i := range 8 {
+		v = v << 8
+		if i < size {
+			v = v | u64(b[at + i])
+		}
+	}
+	return v
 }
 
 // Compares the key that has size bytes in the page with the needle.
 fn (n *Needle) compare(page []u8, at i64, size i64) i64 {
-	if size >= 9 && len(n.key) >= 9 {
-		a := get_u64_be(page, at)
-		b := n.first
-		if a == b {
-			a = get_u64_be(page, at + 1)
-			b = n.second
+	a := number_at(page, at, size)
+	b := n.first
+	if a == b && (size > 8 || len(n.key) > 8) {
+		a = number_at(page, at + 8, size - 8)
+		b = n.second
+	}
+	if a != b {
+		if a < b {
+			return -1
 		}
-		if a != b {
-			if a < b {
-				return -1
-			}
-			return 1
-		}
-		if size == 9 && len(n.key) == 9 {
+		return 1
+	}
+	if size <= 16 && len(n.key) <= 16 {
+		// One is the start of the other, or they are the same.
+		if size == len(n.key) {
 			return 0
 		}
+		if size < len(n.key) {
+			return -1
+		}
+		return 1
 	}
 	return bytes.compare(page[at:at + size], n.key)
 }
@@ -219,21 +318,6 @@ fn drop_cell(page []u8, i i64) void {
 	put_u16(page, 10, n - 1)
 }
 
-// Returns bytes 1 to 8 of the key at a position in the page, with zeros for those it lacks.
-fn key_number(page []u8, at i64, size i64) u64 {
-	if hint.unlikely(at + 9 > len(page)) {
-		return 0
-	}
-	v := get_u64_be(page, at + 1)
-	if hint.unlikely(size < 9) {
-		if size < 2 {
-			return 0
-		}
-		return v & (0xffffffffffffffff << u64(72 - size * 8))
-	}
-	return v
-}
-
 // Guesses the position of a key from its distance to the first and the last one.
 // The numbers in a page are often close to evenly spaced, as those of an identity
 // column are, so the guess is right or nearly so. A guess that is far off costs
@@ -259,18 +343,17 @@ fn search_leaf(page []u8, key []u8) (i64, bool) {
 	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
-	if high > 4 && len(key) >= 9 {
-		at := cell_at(page, 0)
-		end := cell_at(page, high - 1)
-		size := get_u16(page, at)
-		end_size := get_u16(page, end)
-		if size > 0 && end_size > 0 && page[at + leaf_head] == key[0] && page[end + leaf_head] == key[0] {
-			first := key_number(page, at + leaf_head, size)
-			last := key_number(page, end + leaf_head, end_size)
-			mid := guess(first, last, needle.second, high)
+	if high > 4 && len(key) >= 2 {
+		size, at := read_size(page, cell_at(page, 0))
+		end_size, end := read_size(page, cell_at(page, high - 1))
+		// The first byte is the type and size of the value, which are mostly the same.
+		if size > 0 && end_size > 0 && page[at] == key[0] && page[end] == key[0] {
+			first := number_at(page, at + 1, size - 1)
+			last := number_at(page, end + 1, end_size - 1)
+			mid := guess(first, last, number_at(key, 1, len(key) - 1), high)
 			for step := 1; step <= 8; step *= 8 {
-				at = cell_at(page, mid)
-				c := needle.compare(page, at + leaf_head, get_u16(page, at))
+				size, at = read_size(page, cell_at(page, mid))
+				c := needle.compare(page, at, size)
 				if c == 0 {
 					return mid, true
 				}
@@ -289,8 +372,8 @@ fn search_leaf(page []u8, key []u8) (i64, bool) {
 	}
 	for low < high {
 		mid := (low + high) / 2
-		at := cell_at(page, mid)
-		c := needle.compare(page, at + leaf_head, get_u16(page, at))
+		size, at := read_size(page, cell_at(page, mid))
+		c := needle.compare(page, at, size)
 		if c == 0 {
 			return mid, true
 		}
@@ -308,18 +391,17 @@ fn search_interior(page []u8, key []u8) i64 {
 	needle := new_needle(key)
 	low := 0
 	high := cell_count(page)
-	if high > 4 && len(key) >= 9 {
-		at := cell_at(page, 0)
-		end := cell_at(page, high - 1)
-		size := get_u16(page, at + 4)
-		end_size := get_u16(page, end + 4)
-		if size > 0 && end_size > 0 && page[at + interior_head] == key[0] && page[end + interior_head] == key[0] {
-			first := key_number(page, at + interior_head, size)
-			last := key_number(page, end + interior_head, end_size)
-			mid := guess(first, last, needle.second, high)
+	if high > 4 && len(key) >= 2 {
+		size, at := read_size(page, cell_at(page, 0) + 4)
+		end_size, end := read_size(page, cell_at(page, high - 1) + 4)
+		// The first byte is the type and size of the value, which are mostly the same.
+		if size > 0 && end_size > 0 && page[at] == key[0] && page[end] == key[0] {
+			first := number_at(page, at + 1, size - 1)
+			last := number_at(page, end + 1, end_size - 1)
+			mid := guess(first, last, number_at(key, 1, len(key) - 1), high)
 			for step := 1; step <= 8; step *= 8 {
-				at = cell_at(page, mid)
-				if needle.compare(page, at + interior_head, get_u16(page, at + 4)) > 0 {
+				size, at = read_size(page, cell_at(page, mid) + 4)
+				if needle.compare(page, at, size) > 0 {
 					high = mid
 					mid -= step
 				} else {
@@ -334,8 +416,8 @@ fn search_interior(page []u8, key []u8) i64 {
 	}
 	for low < high {
 		mid := (low + high) / 2
-		at := cell_at(page, mid)
-		if needle.compare(page, at + interior_head, get_u16(page, at + 4)) > 0 {
+		size, at := read_size(page, cell_at(page, mid) + 4)
+		if needle.compare(page, at, size) > 0 {
 			high = mid
 		} else {
 			low = mid + 1
@@ -411,15 +493,12 @@ fn (tx *Tx) tree_page(no u32) ([]u8, error) {
 
 // Returns the value of a leaf cell. It shares the page's memory if it has no overflow.
 fn cell_value(tx *Tx, page []u8, i i64) ([]u8, error) {
-	at := cell_at(page, i)
-	key_len := get_u16(page, at)
-	n := i64(get_u32(page, at + 2))
-	local := local_size(len(page), key_len, n)
-	start := at + leaf_head + key_len
-	if local == n {
-		return page[start:start + n], nil
+	v := value_at(page, cell_at(page, i))
+	end := v.start + v.local
+	if v.local == v.size {
+		return page[v.start:end], nil
 	}
-	return long_value(tx, page[start:start + local], get_u32(page, start + local), n)
+	return long_value(tx, page[v.start:end], get_u32(page, end), v.size)
 }
 
 // Reads a value of size n that goes on in overflow pages from next.
@@ -440,21 +519,17 @@ fn long_value(tx *Tx, begin []u8, next u32, n i64) ([]u8, error) {
 }
 
 fn has_overflow(page []u8, i i64) bool {
-	at := cell_at(page, i)
-	n := i64(get_u32(page, at + 2))
-	return local_size(len(page), get_u16(page, at), n) < n
+	v := value_at(page, cell_at(page, i))
+	return v.local < v.size
 }
 
 fn free_overflow(tx *Tx, page []u8, i i64) error {
-	at := cell_at(page, i)
-	key_len := get_u16(page, at)
-	n := i64(get_u32(page, at + 2))
-	local := local_size(len(page), key_len, n)
-	if local == n {
+	v := value_at(page, cell_at(page, i))
+	if v.local == v.size {
 		return nil
 	}
-	next := get_u32(page, at + leaf_head + key_len + local)
-	for left := n - local; left > 0; left -= len(page) - page_header {
+	next := get_u32(page, v.start + v.local)
+	for left := v.size - v.local; left > 0; left -= len(page) - page_header {
 		over := try tx.get(next)
 		if over[8] != type_overflow {
 			return corrupt(page_name(next) + " is not an overflow page")
@@ -470,7 +545,7 @@ fn free_overflow(tx *Tx, page []u8, i i64) error {
 fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 	page_size := tx.pager.page_size
 	local := local_size(page_size, len(key), len(value))
-	size := leaf_head + len(key) + local
+	size := size_of_size(len(key)) + len(key) + size_of_size(len(value)) + local
 	if local < len(value) {
 		size += 4
 	}
@@ -478,10 +553,10 @@ fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 		tx.changes.cell = make([]u8, size, 2 * size)
 	}
 	cell := tx.changes.cell[:size]
-	put_u16(cell, 0, len(key))
-	put_u32(cell, 2, u32(len(value)))
-	copy(cell[leaf_head:], key)
-	copy(cell[leaf_head + len(key):], value[:local])
+	at := write_size(cell, 0, len(key))
+	copy(cell[at:], key)
+	at = write_size(cell, at + len(key), len(value))
+	copy(cell[at:], value[:local])
 	if local == len(value) {
 		return cell, nil
 	}
@@ -505,10 +580,9 @@ fn make_leaf_cell(tx *Tx, key []u8, value []u8) ([]u8, error) {
 }
 
 fn make_interior_cell(child u32, key []u8) []u8 {
-	cell := make([]u8, interior_head + len(key))
+	cell := make([]u8, 4 + size_of_size(len(key)) + len(key))
 	put_u32(cell, 0, child)
-	put_u16(cell, 4, len(key))
-	copy(cell[interior_head:], key)
+	copy(cell[write_size(cell, 4, len(key)):], key)
 	return cell
 }
 
@@ -617,13 +691,13 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 		if !has_overflow(try tx.get(leaf.no), leaf.idx) && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
 			now := try tx.get(leaf.no)
 			at := cell_at(now, leaf.idx)
-			spare := cell_size(now, at) - leaf_head - len(key) - len(value)
+			spare := cell_size(now, at) - size_of_size(len(key)) - len(key) - size_of_size(len(value)) - len(value)
 			if spare >= 0 {
 				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
 				if page != nil {
 					// The key is there already.
-					put_u32(page, at + 2, u32(len(value)))
-					copy(page[at + leaf_head + len(key):], value)
+					start := write_size(page, at + size_of_size(len(key)) + len(key), len(value))
+					copy(page[start:], value)
 					put_u16(page, 14, get_u16(page, 14) + spare)
 					return true, nil
 				}
@@ -682,12 +756,112 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 			above := try tx.get(path[i].no)
 			is_last = path[i].idx == cell_count(above)
 		}
+		if !is_last && page[8] == type_leaf && (try tx.share_cells(path[level - 1], step, cell)) {
+			return nil
+		}
 		right_no, right := try tx.alloc(page[8])
 		separator := tx.split_page(page, right, step.idx, cell, is_last)
 		level--
 		parent := try tx.get_mut(path[level].no)
 		set_child(parent, path[level].idx, right_no)
 		cell = make_interior_cell(step.no, separator)
+	}
+}
+
+// Puts a new cell in a full leaf by moving some of its cells to a neighbor under
+// the same parent, which has to have room for enough of them to make it worth it.
+// This keeps pages fuller than splitting them each time.
+fn (tx *Tx) share_cells(above Step, step Step, cell []u8) (bool, error) {
+	parent := try tx.get(above.no)
+	usable := tx.pager.page_size - page_header
+	left_idx := -1
+	most := usable / 8 + len(cell) + 2
+	for _, i := range []i64{above.idx - 1, above.idx} {
+		if i < 0 || i >= cell_count(parent) {
+			continue
+		}
+		other := i
+		if i == above.idx {
+			other = i + 1
+		}
+		if free := free_space(try tx.node(child_at(parent, other))); free > most {
+			most = free
+			left_idx = i
+		}
+	}
+	if left_idx < 0 {
+		return false, nil
+	}
+	left_no := child_at(parent, left_idx)
+	right_no := child_at(parent, left_idx + 1)
+	left := try tx.node(left_no)
+	right := try tx.node(right_no)
+	count := cell_count(left)
+	cells := make([][]u8, 0, count + cell_count(right) + 1)
+	idx := step.idx
+	if step.no == right_no {
+		idx += count
+	}
+	both := append(append(tx.changes.both[:0], ...left), ...right)
+	tx.changes.both = both
+	total := append_cells(&cells, both[:len(left)]) + append_cells(&cells, both[len(left):]) + len(cell) + 2
+	cells = slices.insert(cells, idx, cell)
+	cut := middle_of(cells, total)
+	first := 0
+	for _, c := range cells[:cut] {
+		first += len(c) + 2
+	}
+	if first > usable || total - first > usable {
+		// Large cells do not divide evenly.
+		return false, nil
+	}
+	separator := make_interior_cell(left_no, shortest_separator(leaf_cell_key(cells[cut - 1]), leaf_cell_key(cells[cut])))
+	if len(separator) > free_space(parent) + cell_size(parent, cell_at(parent, left_idx)) {
+		return false, nil
+	}
+	left = try tx.get_mut(left_no)
+	right = try tx.get_mut(right_no)
+	parent = try tx.get_mut(above.no)
+	tx.fill_page(left, cells[:cut])
+	tx.fill_page(right, cells[cut:])
+	remove_cell(parent, left_idx)
+	tx.insert_cell(parent, left_idx, separator) or {
+		panic("storage: a parent page is too full")
+	}
+	return true, nil
+}
+
+// Appends the cells of a page to out and returns how many bytes they need in a page.
+fn append_cells(out *[][]u8, page []u8) i64 {
+	total := 0
+	for i := range cell_count(page) {
+		at := cell_at(page, i)
+		size := cell_size(page, at)
+		*out = append(*out, page[at:at + size])
+		total += size + 2
+	}
+	return total
+}
+
+// Returns where to divide cells that need total bytes in two halves.
+fn middle_of(cells [][]u8, total i64) i64 {
+	cut := 0
+	for used := 0; cut < len(cells) - 1 && used + (len(cells[cut]) + 2) / 2 < total / 2; cut++ {
+		used += len(cells[cut]) + 2
+	}
+	if cut == 0 {
+		return 1
+	}
+	return cut
+}
+
+// Replaces the cells of a page.
+fn (tx *Tx) fill_page(page []u8, cells [][]u8) void {
+	init_page(page, page[8])
+	for i, cell := range cells {
+		tx.insert_cell(page, i, cell) or {
+			panic("storage: a divided page is too full")
+		}
 	}
 }
 
@@ -699,61 +873,32 @@ fn (tx *Tx) split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool
 	copy(old, page)
 	n := cell_count(old)
 	cells := make([][]u8, 0, n + 1)
-	total := 0
-	for i := 0; i <= n; i++ {
-		if i == idx {
-			cells = append(cells, cell)
-			total += len(cell) + 2
-		}
-		if i < n {
-			at := cell_at(old, i)
-			size := cell_size(old, at)
-			cells = append(cells, old[at:at + size])
-			total += size + 2
-		}
-	}
+	total := append_cells(&cells, old) + len(cell) + 2
+	cells = slices.insert(cells, idx, cell)
 	is_leaf := old[8] == type_leaf
 	cut := n
 	if !is_append {
-		cut = 0
-		for used := 0; cut < n && used + (len(cells[cut]) + 2) / 2 < total / 2; cut++ {
-			used += len(cells[cut]) + 2
-		}
-		if cut == 0 {
-			cut = 1
-		}
+		cut = middle_of(cells, total)
 	}
 	last_child := get_u32(old, 16)
-	init_page(page, old[8])
-	for i := range cut {
-		tx.insert_cell(page, i, cells[i]) or {
-			panic("storage: a split page is too full")
-		}
-	}
+	tx.fill_page(page, cells[:cut])
 	if is_leaf {
-		for i := cut; i <= n; i++ {
-			tx.insert_cell(right, i - cut, cells[i]) or {
-				panic("storage: a split page is too full")
-			}
-		}
+		tx.fill_page(right, cells[cut:])
 		return shortest_separator(leaf_cell_key(cells[cut - 1]), leaf_cell_key(cells[cut]))
 	}
 	// The cell at the cut moves up. Its child becomes the rightmost of the left page.
 	put_u32(page, 16, get_u32(cells[cut], 0))
+	tx.fill_page(right, cells[cut + 1:])
 	put_u32(right, 16, last_child)
-	for i := cut + 1; i <= n; i++ {
-		tx.insert_cell(right, i - cut - 1, cells[i]) or {
-			panic("storage: a split page is too full")
-		}
-	}
-	up := cells[cut]
-	out := make([]u8, len(up) - interior_head)
-	copy(out, up[interior_head:])
+	size, start := read_size(cells[cut], 4)
+	out := make([]u8, size)
+	copy(out, cells[cut][start:])
 	return out
 }
 
 fn leaf_cell_key(cell []u8) []u8 {
-	return cell[leaf_head:leaf_head + get_u16(cell, 0)]
+	size, start := read_size(cell, 0)
+	return cell[start:start + size]
 }
 
 // Returns the shortest key that is above low and at most high.
@@ -817,7 +962,8 @@ fn merge_with_sibling(tx *Tx, above Step, no u32) (bool, error) {
 		used := 2 * usable - free_space(left_page) - free_space(right_page)
 		is_interior := page[8] == type_interior
 		if is_interior {
-			used += interior_head + len(cell_key(parent, left)) + 2
+			key := cell_key(parent, left)
+			used += 4 + size_of_size(len(key)) + len(key) + 2
 		}
 		if used > usable {
 			continue

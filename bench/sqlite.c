@@ -19,6 +19,21 @@ static void report(const char *name, long count, long start) {
 	printf("%s\t%ld\n", name, (now() - start) / count);
 }
 
+// Prints the most memory that was in use since the last call, and starts over.
+static void report_memory(const char *name) {
+	char line[200];
+	long kb = 0;
+	FILE *f = fopen("/proc/self/status", "r");
+	while (f && fgets(line, sizeof line, f)) sscanf(line, "VmHWM: %ld", &kb);
+	if (f) fclose(f);
+	printf("memory %s\t%ld\n", name, kb * 1024);
+	f = fopen("/proc/self/clear_refs", "w");
+	if (f) {
+		fputs("5", f);
+		fclose(f);
+	}
+}
+
 static long spread(long i) { return i * 7919 % rows; }
 
 static void check(sqlite3 *db, int is_ok) {
@@ -109,6 +124,7 @@ int main(int argc, char **argv) {
 	}
 	run(db, "COMMIT");
 	report("insert", rows, start);
+	report_memory("insert");
 	sqlite3_finalize(s);
 
 	s = prepare(db, "SELECT name FROM t WHERE id = ?");
@@ -144,6 +160,7 @@ int main(int argc, char **argv) {
 	start = now();
 	number(db, "SELECT sum(k) FROM t WHERE name LIKE 'n%'", 5);
 	report("scan", 5 * rows, start);
+	report_memory("read");
 	start = now();
 	number(db, "SELECT count(*) FROM t a JOIN t b ON b.id = a.k WHERE a.id % 2 = 0", 3);
 	report("join", 3 * rows / 2, start);
@@ -158,6 +175,7 @@ int main(int argc, char **argv) {
 	start = now();
 	number(db, all, 3);
 	report("sort all", 3 * rows, start);
+	report_memory("query");
 
 	s = prepare(db, "UPDATE t SET name = ? WHERE id = ?");
 	start = now();
@@ -178,6 +196,7 @@ int main(int argc, char **argv) {
 		change(db, s);
 	}
 	report("commit", rows / 1000, start);
+	report_memory("update");
 	sqlite3_finalize(s);
 
 	for (long tasks = 1; tasks <= 16; tasks *= 2) {
@@ -191,6 +210,7 @@ int main(int argc, char **argv) {
 		for (long w = 0; w < tasks; w++) pthread_join(threads[w], NULL);
 		pthread_barrier_destroy(&ready);
 	}
+	report_memory("parallel");
 
 	start = now();
 	run(db, "BEGIN; DELETE FROM t WHERE id % 2 = 0; COMMIT");

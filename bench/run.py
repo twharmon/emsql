@@ -48,6 +48,13 @@ NAMES = {
     'delete': 'Delete every other row, per row',
     'commit': 'Durable commit of one update',
 }
+MEMORY = {
+    'insert': 'Insert all rows in one transaction',
+    'read': 'Read by key, by index, ranges, scan',
+    'query': 'Join, GROUP BY, ORDER BY',
+    'update': 'Update all rows in one transaction',
+    'parallel': 'Read with up to 16 tasks',
+}
 # What each test counts for in the weighted average, in percent: 70 for reading, 30 for writing.
 WEIGHTS = {
     'read by key': 20, 'read by index': 12, 'parallel 8': 10, 'range': 8, 'scan': 5, 'join': 5, 'group': 4, 'sort': 3, 'sort all': 3,
@@ -119,6 +126,8 @@ def main():
     table(['', *r, *(f'emsql / {name}' for name in others)], lines)
     weights = ', '.join(f"{k.replace('parallel 8', 'parallel reads with 8 tasks')} {w}" for k, w in WEIGHTS.items())
     print(f'\nThe average is a geometric mean, weighted in percent: {weights}.')
+    print('\nThe most memory that the process had during each part, in MB:\n')
+    table(['', *r], [[label, *(f"{v['memory ' + key] / 1e6:.0f}" for v in r.values())] for key, label in MEMORY.items()])
     tasks = [k.split()[1] for k in r['emsql'] if k.startswith('parallel')]
     print('\nReads by primary key in a transaction each, in millions per second:\n')
     table(['Tasks', *tasks], [[name, *(f"{values['parallel ' + t] / 1e6:.2f}" for t in tasks)] for name, values in r.items()])

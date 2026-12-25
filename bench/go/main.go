@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,6 +27,19 @@ func check(err error) {
 
 func report(name string, count int, start time.Time) {
 	fmt.Printf("%s\t%d\n", name, time.Since(start).Nanoseconds()/int64(count))
+}
+
+// Prints the most memory that was in use since the last call, and starts over.
+func reportMemory(name string) {
+	status, err := os.ReadFile("/proc/self/status")
+	check(err)
+	for line := range strings.Lines(string(status)) {
+		var kb int
+		if n, _ := fmt.Sscanf(line, "VmHWM: %d", &kb); n == 1 {
+			fmt.Printf("memory %s\t%d\n", name, kb*1024)
+		}
+	}
+	check(os.WriteFile("/proc/self/clear_refs", []byte("5"), 0))
 }
 
 func spread(i int) int { return i * 7919 % rows }
@@ -76,6 +90,7 @@ func main() {
 	}
 	run(c, "COMMIT")
 	report("insert", rows, start)
+	reportMemory("insert")
 	s.Close()
 
 	s = prepare(c, "SELECT name FROM t WHERE id = ?")
@@ -123,6 +138,7 @@ func main() {
 	start = time.Now()
 	number(c, "SELECT sum(k) FROM t WHERE name LIKE 'n%'", 5)
 	report("scan", 5*rows, start)
+	reportMemory("read")
 	start = time.Now()
 	number(c, "SELECT count(*) FROM t a JOIN t b ON b.id = a.k WHERE a.id % 2 = 0", 3)
 	report("join", 3*rows/2, start)
@@ -135,6 +151,7 @@ func main() {
 	start = time.Now()
 	number(c, fmt.Sprintf("SELECT id FROM t ORDER BY name, k LIMIT 1 OFFSET %d", rows-1), 3)
 	report("sort all", 3*rows, start)
+	reportMemory("query")
 
 	s = prepare(c, "UPDATE t SET name = ? WHERE id = ?")
 	start = time.Now()
@@ -154,6 +171,7 @@ func main() {
 		check(err)
 	}
 	report("commit", rows/1000, start)
+	reportMemory("update")
 	s.Close()
 
 	for _, tasks := range []int{1, 2, 4, 8, 16} {
@@ -184,6 +202,7 @@ func main() {
 		done.Wait()
 		fmt.Printf("parallel %d\t%d\n", tasks, int64(tasks*(rows/2))*1e9/time.Since(start).Nanoseconds())
 	}
+	reportMemory("parallel")
 
 	start = time.Now()
 	run(c, "BEGIN; DELETE FROM t WHERE id % 2 = 0; COMMIT")

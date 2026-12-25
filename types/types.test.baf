@@ -1,5 +1,6 @@
 import (
 	"bytes"
+	"strings"
 	"testing"
 )
 
@@ -42,7 +43,7 @@ fn test_keys_sort_like_values_and_decode(t *testing.T) void {
 			return
 		}
 		t.assert(compare(v, a) == 0, "decodes " + a.sql())
-		t.equal(len(ka) - n, 9, "size of " + a.sql())
+		t.equal(len(ka) - n, 2, "size of " + a.sql())
 		for j, b := range all {
 			kb := append_key(append_key(nil, b), .integer(7))
 			want := order(i, j)
@@ -62,11 +63,63 @@ fn test_keys_sort_like_values_and_decode(t *testing.T) void {
 	t.assert(bytes.compare(append_key(nil, .real(-0.0)), append_key(nil, .real(0.0))) == 0, "zeros are one key")
 }
 
+fn test_integer_keys(t *testing.T) void {
+	numbers := []i64{min_integer, min_integer + 1, -1, 0, 1, 9223372036854775806, 9223372036854775807}
+	for bits := u64(1); bits < 63; bits++ {
+		p := i64(u64(1) << bits)
+		numbers = append(numbers, p - 1, p, p + 1, -p - 1, -p, -p + 1)
+	}
+	for _, a := range numbers {
+		ka := append_key(nil, .integer(a))
+		v, n := decode_key(ka) catch err {
+			t.error(err.error())
+			return
+		}
+		t.assert(compare(v, .integer(a)) == 0 && n == len(ka), "decodes " + v.sql())
+		whole, is_whole := key_integer(ka)
+		t.assert(is_whole && whole == a, "decodes a whole key")
+		_, is_whole = key_integer(append_key(append([]u8{}, ...ka), .null))
+		t.assert(!is_whole, "a key of two values")
+		for _, b := range numbers {
+			t.assert(bytes.compare(ka, append_key(nil, .integer(b))) == order(a, b), "keys of " + v.sql())
+		}
+		for cut := range len(ka) {
+			_, _, err := decode_key(ka[:cut])
+			t.assert(err != nil, "a key that is cut off")
+		}
+	}
+	for n, size := range map[i64]i64{0: 1, 1: 2, 255: 2, 256: 3, 65535: 3, 65536: 4, -1: 2, -256: 2, -257: 3, min_integer: 9} {
+		t.equal(len(append_key(nil, .integer(n))), size, "size of a key")
+	}
+}
+
+fn test_rows_leave_out_their_key(t *testing.T) void {
+	row := []Value{.integer(5), .text("a"), .null, .real(2.5)}
+	is_key := []bool{true, false, false, true}
+	b := append_row(nil, row, is_key)
+	out := []Value{.text("from the key"), .null, .integer(1), .text("from the key")}
+	n := decode_row(b, is_key, nil, out) catch err {
+		t.error(err.error())
+		return
+	}
+	t.equal(n, 4, "columns")
+	t.equal(out[0].string(), "from the key", "value")
+	t.equal(out[1].string(), "a", "value")
+	t.assert(out[2].is_null(), "value")
+	t.equal(out[3].string(), "from the key", "value")
+}
+
 fn test_rows_round_trip(t *testing.T) void {
 	all := append(samples(), Value.real(-0.5), Value.real(1e300))
+	for _, n := range []i64{111, 112, 127, 128, -2, 65536} {
+		all = append(all, Value.integer(n))
+	}
+	for _, n := range []i64{126, 127, 128, 129, 20000} {
+		all = append(all, Value.text(strings.repeat("x", n)), Value.blob(make([]u8, n)))
+	}
 	b := encode_row(all)
 	out := make([]Value, len(all) + 1)
-	n := decode_row(b, nil, out) catch err {
+	n := decode_row(b, nil, nil, out) catch err {
 		t.error(err.error())
 		return
 	}
@@ -76,7 +129,7 @@ fn test_rows_round_trip(t *testing.T) void {
 	}
 	for cut := range len(b) {
 		// Damaged rows are errors, not panics.
-		_, _ = decode_row(b[:cut], nil, out)
+		_, _ = decode_row(b[:cut], nil, nil, out)
 	}
 }
 

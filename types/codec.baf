@@ -8,14 +8,19 @@ import (
 // Keys: each value is a tag and bytes that sort like the value does, and the
 // end of a value can be told from its bytes. So a key of several columns sorts
 // column by column, and can be decoded again.
-const tag_null u8 = 1
-const tag_false u8 = 2
-const tag_true u8 = 3
-const tag_integer u8 = 4
-const tag_real u8 = 5
-const tag_timestamp u8 = 6
-const tag_text u8 = 7
-const tag_blob u8 = 8
+//
+// The tag of an integer says how many bytes follow: key_zero + n for a positive
+// number of n bytes, and key_zero - n for a negative one.
+const key_null u8 = 1
+const key_false u8 = 2
+const key_true u8 = 3
+const key_lowest u8 = 4
+const key_zero u8 = 12
+const key_highest u8 = 20
+const key_real u8 = 21
+const key_timestamp u8 = 22
+const key_text u8 = 23
+const key_blob u8 = 24
 // Larger than any tag.
 pub const key_end u8 = 0xff
 
@@ -28,6 +33,45 @@ fn append_u64_be(dst []u8, v u64) []u8 {
 fn u64_be(b []u8) u64 {
 	_ = b[7]
 	return u64(b[0]) << 56 | u64(b[1]) << 48 | u64(b[2]) << 40 | u64(b[3]) << 32 | u64(b[4]) << 24 | u64(b[5]) << 16 | u64(b[6]) << 8 | u64(b[7])
+}
+
+fn append_integer(dst []u8, n i64) []u8 {
+	if n == 0 {
+		return append(dst, key_zero)
+	}
+	bits := u64(n)
+	size := u64(1)
+	if n > 0 {
+		for size < 8 && bits >> (size * 8) != 0 {
+			size++
+		}
+		dst = append(dst, key_zero + u8(size))
+	} else {
+		// The bytes that are left out are all 255.
+		for size < 8 && (bits ^ 0xffffffffffffffff) >> (size * 8) != 0 {
+			size++
+		}
+		dst = append(dst, key_zero - u8(size))
+	}
+	for size > 0 {
+		size--
+		dst = append(dst, u8(bits >> (size * 8)))
+	}
+	return dst
+}
+
+// Returns the integer at the start of a key that is long enough.
+fn integer_at(b []u8) i64 {
+	size := i64(b[0]) - i64(key_zero)
+	bits := u64(0)
+	if size < 0 {
+		size = -size
+		bits = 0xffffffffffffffff
+	}
+	for i := 1; i <= size; i++ {
+		bits = bits << 8 | u64(b[i])
+	}
+	return i64(bits)
 }
 
 // A zero byte becomes 00 ff, and 00 01 ends the value.
@@ -48,16 +92,16 @@ fn append_escaped(dst []u8, b []u8) []u8 {
 pub fn append_key(dst []u8, v Value) []u8 {
 	switch v {
 	case .null:
-		return append(dst, tag_null)
+		return append(dst, key_null)
 	case .boolean(b):
 		if b {
-			return append(dst, tag_true)
+			return append(dst, key_true)
 		}
-		return append(dst, tag_false)
+		return append(dst, key_false)
 	case .integer(n):
-		return append_u64_be(append(dst, tag_integer), u64(n) ^ sign_bit)
+		return append_integer(dst, n)
 	case .timestamp(n):
-		return append_u64_be(append(dst, tag_timestamp), u64(n) ^ sign_bit)
+		return append_u64_be(append(dst, key_timestamp), u64(n) ^ sign_bit)
 	case .real(f):
 		if f == 0.0 {
 			f = 0.0
@@ -71,11 +115,11 @@ pub fn append_key(dst []u8, v Value) []u8 {
 		} else {
 			bits = bits ^ sign_bit
 		}
-		return append_u64_be(append(dst, tag_real), bits)
+		return append_u64_be(append(dst, key_real), bits)
 	case .text(s):
-		return append_escaped(append(dst, tag_text), []u8(s))
+		return append_escaped(append(dst, key_text), []u8(s))
 	case .blob(b):
-		return append_escaped(append(dst, tag_blob), b)
+		return append_escaped(append(dst, key_blob), b)
 	}
 }
 
@@ -101,15 +145,25 @@ pub fn key_size(b []u8) (i64, error) {
 	if len(b) == 0 {
 		return 0, bad_key()
 	}
+	if b[0] >= key_lowest && b[0] <= key_highest {
+		size := i64(b[0]) - i64(key_zero)
+		if size < 0 {
+			size = -size
+		}
+		if len(b) <= size {
+			return 0, bad_key()
+		}
+		return size + 1, nil
+	}
 	switch b[0] {
-	case tag_null, tag_false, tag_true:
+	case key_null, key_false, key_true:
 		return 1, nil
-	case tag_integer, tag_real, tag_timestamp:
+	case key_real, key_timestamp:
 		if len(b) < 9 {
 			return 0, bad_key()
 		}
 		return 9, nil
-	case tag_text, tag_blob:
+	case key_text, key_blob:
 		for i := 1; i + 1 < len(b); i++ {
 			if b[i] == 0 {
 				if b[i + 1] == 1 {
@@ -121,6 +175,18 @@ pub fn key_size(b []u8) (i64, error) {
 	default:
 	}
 	return 0, bad_key()
+}
+
+// Returns the integer that is all of a key, and whether it is one.
+pub fn key_integer(b []u8) (i64, bool) {
+	if len(b) == 0 || b[0] < key_lowest || b[0] > key_highest {
+		return 0, false
+	}
+	size := i64(b[0]) - i64(key_zero)
+	if size != len(b) - 1 && -size != len(b) - 1 {
+		return 0, false
+	}
+	return integer_at(b), true
 }
 
 // Decodes the first value of a key and returns its length.
@@ -135,18 +201,19 @@ pub fn decode_key_shared(b []u8) (Value, i64, error) {
 
 fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 	n := try key_size(b)
+	if b[0] >= key_lowest && b[0] <= key_highest {
+		return .integer(integer_at(b)), n, nil
+	}
 	switch b[0] {
-	case tag_null:
+	case key_null:
 		return .null, n, nil
-	case tag_false:
+	case key_false:
 		return .boolean(false), n, nil
-	case tag_true:
+	case key_true:
 		return .boolean(true), n, nil
-	case tag_integer:
-		return .integer(i64(u64_be(b[1:]) ^ sign_bit)), n, nil
-	case tag_timestamp:
+	case key_timestamp:
 		return .timestamp(i64(u64_be(b[1:]) ^ sign_bit)), n, nil
-	case tag_real:
+	case key_real:
 		bits := u64_be(b[1:])
 		if bits & sign_bit != 0 {
 			bits = bits ^ sign_bit
@@ -158,7 +225,7 @@ fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 	}
 	raw := b[1:n - 2]
 	if can_share && bytes.index_byte(raw, 0) < 0 {
-		if b[0] == tag_text {
+		if b[0] == key_text {
 			return .text(unsafe.str_from_bytes(raw)), n, nil
 		}
 		return .blob(raw), n, nil
@@ -170,14 +237,28 @@ fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 			i++
 		}
 	}
-	if b[0] == tag_text {
+	if b[0] == key_text {
 		return .text(unsafe.str_from_bytes(out)), n, nil
 	}
 	return .blob(out), n, nil
 }
 
 // Rows: the number of columns, then a tag and the content of each. Rows may
-// have fewer columns than their table, which got more later.
+// have fewer columns than their table, which got more later. The columns of the
+// primary key count, but nothing else is stored for them, because the key of the
+// row has their values. Only the sign of a zero gets lost in a key.
+const tag_null u8 = 1
+const tag_false u8 = 2
+const tag_true u8 = 3
+const tag_integer u8 = 4
+const tag_real u8 = 5
+const tag_timestamp u8 = 6
+const tag_text u8 = 7
+const tag_blob u8 = 8
+// From here on, the tag has a small integer in it.
+const tag_small u8 = 16
+// From here on, the tag has the length of a short text in it.
+const tag_short u8 = 128
 fn append_uvarint(dst []u8, v u64) []u8 {
 	for v >= 128 {
 		dst = append(dst, u8(v) | 128)
@@ -187,11 +268,12 @@ fn append_uvarint(dst []u8, v u64) []u8 {
 }
 
 pub fn encode_row(values []Value) []u8 {
-	return append_row(nil, values)
+	return append_row(nil, values, nil)
 }
 
-// Appends an encoded row to dst.
-pub fn append_row(dst []u8, values []Value) []u8 {
+// Appends an encoded row to dst, without the values that is_key marks. It is nil
+// if there is no key to find them in.
+pub fn append_row(dst []u8, values []Value, is_key []bool) []u8 {
 	size := 2
 	for _, v := range values {
 		size += 9
@@ -209,7 +291,10 @@ pub fn append_row(dst []u8, values []Value) []u8 {
 		copy(out, dst)
 	}
 	out = append_uvarint(out, u64(len(values)))
-	for _, v := range values {
+	for i, v := range values {
+		if is_key != nil && is_key[i] {
+			continue
+		}
 		switch v {
 		case .null:
 			out = append(out, tag_null)
@@ -220,13 +305,21 @@ pub fn append_row(dst []u8, values []Value) []u8 {
 				out = append(out, tag_false)
 			}
 		case .integer(n):
+			if n >= 0 && n < i64(tag_short - tag_small) {
+				out = append(out, tag_small + u8(n))
+				continue
+			}
 			out = append_uvarint(append(out, tag_integer), u64(n << 1) ^ u64(n >> 63))
 		case .real(f):
 			out = append_u64_be(append(out, tag_real), unsafe.bit_cast<u64, f64>(f))
 		case .timestamp(n):
 			out = append_u64_be(append(out, tag_timestamp), u64(n))
 		case .text(s):
-			out = append_uvarint(append(out, tag_text), u64(len(s)))
+			if len(s) < 128 {
+				out = append(out, tag_short + u8(len(s)))
+			} else {
+				out = append_uvarint(append(out, tag_text), u64(len(s)))
+			}
 			out = append(out, ...s)
 		case .blob(b):
 			out = append_uvarint(append(out, tag_blob), u64(len(b)))
@@ -256,9 +349,10 @@ fn read_uvarint(b []u8, at i64) (u64, i64) {
 }
 
 // Decodes the columns that are marked in wanted into out, and returns how many
-// columns the row has. A nil wanted means all.
-pub fn decode_row(b []u8, wanted []bool, out []Value) (i64, error) {
-	n := try decode_row_shared(b, wanted, out)
+// columns the row has. A nil wanted means all. The columns that is_key marks stay
+// as they are in out.
+pub fn decode_row(b []u8, is_key []bool, wanted []bool, out []Value) (i64, error) {
+	n := try decode_row_shared(b, is_key, wanted, out)
 	for i := range len(out) {
 		if i < n && (wanted == nil || wanted[i]) {
 			out[i] = own(out[i])
@@ -268,7 +362,7 @@ pub fn decode_row(b []u8, wanted []bool, out []Value) (i64, error) {
 }
 
 // Like `decode_row`, but text and blobs share the memory of b.
-pub fn decode_row_shared(b []u8, wanted []bool, out []Value) (i64, error) {
+pub fn decode_row_shared(b []u8, is_key []bool, wanted []bool, out []Value) (i64, error) {
 	raw, at := read_uvarint(b, 0)
 	if at < 0 {
 		return 0, bad_row()
@@ -284,12 +378,32 @@ pub fn decode_row_shared(b []u8, wanted []bool, out []Value) (i64, error) {
 		}
 	}
 	for i := range last {
+		if is_key != nil && is_key[i] {
+			continue
+		}
 		if at >= len(b) {
 			return 0, bad_row()
 		}
 		want := wanted == nil || wanted[i]
 		tag := b[at]
 		at++
+		if tag >= tag_short {
+			start := at
+			at += i64(tag - tag_short)
+			if at > len(b) {
+				return 0, bad_row()
+			}
+			if want {
+				out[i] = .text(unsafe.str_from_bytes(b[start:at]))
+			}
+			continue
+		}
+		if tag >= tag_small {
+			if want {
+				out[i] = .integer(i64(tag - tag_small))
+			}
+			continue
+		}
 		switch tag {
 		case tag_null:
 			if want {

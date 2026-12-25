@@ -100,7 +100,7 @@ fn (r *Report) check_node(no u32, name str, low []u8, high []u8, depth i64) i64 
 	var before []u8 = low
 	for i := range n {
 		at := cell_at(page, i)
-		if at < top || at + leaf_head > len(page) || at + cell_size(page, at) > len(page) {
+		if at < top || !is_inside(page, at) {
 			r.add(page_name(no) + " of " + name + " has a cell outside its cell area")
 			return -1
 		}
@@ -144,16 +144,31 @@ fn (r *Report) check_node(no u32, name str, low []u8, high []u8, depth i64) i64 
 	return result
 }
 
+// Whether a cell ends within the page.
+fn is_inside(page []u8, at i64) bool {
+	if page[8] == type_interior {
+		at += 4
+	}
+	if at >= len(page) {
+		return false
+	}
+	size, start := read_size(page, at)
+	if page[8] == type_interior {
+		return start + size <= len(page)
+	}
+	if start + size >= len(page) {
+		return false
+	}
+	return value_at(page, at).end() <= len(page)
+}
+
 fn (r *Report) check_overflow(page []u8, i i64, name str) void {
-	at := cell_at(page, i)
-	key_len := get_u16(page, at)
-	n := i64(get_u32(page, at + 2))
-	local := local_size(len(page), key_len, n)
-	if local == n {
+	v := value_at(page, cell_at(page, i))
+	if v.local == v.size {
 		return
 	}
-	next := get_u32(page, at + leaf_head + key_len + local)
-	for left := n - local; left > 0; left -= len(page) - page_header {
+	next := get_u32(page, v.start + v.local)
+	for left := v.size - v.local; left > 0; left -= len(page) - page_header {
 		over, ok := r.visit(next, name)
 		if !ok {
 			return

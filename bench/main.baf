@@ -5,12 +5,23 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"task"
 	"time"
 )
 
 fn report(name str, count i64, start i64) void {
 	fmt.printf("%s\t%d\n", name, (time.monotonic_now() - start) / count)
+}
+
+// Prints the most memory that was in use since the last call, and starts over.
+fn report_memory(name str) error {
+	for _, line := range strings.split(str(try os.read_file("/proc/self/status")), "\n") {
+		if strings.has_prefix(line, "VmHWM:") {
+			fmt.printf("memory %s\t%d\n", name, 1024 * (try strconv.parse_i64(strings.trim_space(line[6:len(line) - 2]), 10)))
+		}
+	}
+	return os.write_file("/proc/self/clear_refs", []u8("5"), 0)
 }
 
 // A row number that jumps around the table.
@@ -46,6 +57,7 @@ fn main() error {
 		return nil
 	})
 	report("insert", rows, start)
+	try report_memory("insert")
 
 	start = time.monotonic_now()
 	try db.read(tx => {
@@ -85,6 +97,7 @@ fn main() error {
 		try number(db, "SELECT sum(k) FROM t WHERE name LIKE 'n%'")
 	}
 	report("scan", 5 * rows, start)
+	try report_memory("read")
 
 	start = time.monotonic_now()
 	for range 3 {
@@ -109,6 +122,7 @@ fn main() error {
 		try number(db, "SELECT id FROM t ORDER BY name, k LIMIT 1 OFFSET " + strconv.itoa(rows - 1))
 	}
 	report("sort all", 3 * rows, start)
+	try report_memory("query")
 
 	start = time.monotonic_now()
 	try db.write(tx => {
@@ -124,6 +138,7 @@ fn main() error {
 		try db.exec("UPDATE t SET k = k + 1 WHERE id = $1", spread(i, rows))
 	}
 	report("commit", rows / 1000, start)
+	try report_memory("update")
 
 	for _, tasks := range []i64{1, 2, 4, 8, 16} {
 		start = time.monotonic_now()
@@ -141,6 +156,7 @@ fn main() error {
 		// Reads per second, all tasks together.
 		fmt.printf("parallel %d\t%d\n", tasks, tasks * (rows / 2) * 1000000000 / (time.monotonic_now() - start))
 	}
+	try report_memory("parallel")
 
 	start = time.monotonic_now()
 	try db.write(tx => {

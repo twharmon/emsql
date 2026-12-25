@@ -312,6 +312,82 @@ fn test_lookups_before_changes(t *testing.T) void {
 	}
 }
 
+fn test_pages_stay_full(t *testing.T) void {
+	db := storage.open("db", options(storage.new_mem_vfs())) catch err {
+		t.error(err.error())
+		return
+	}
+	roots := []u32{}
+	fill := (name str, least i64, key_of fn(i64) []u8) error => {
+		tx := try db.begin_write()
+		root := try storage.create_tree(tx)
+		roots = append(roots, root)
+		before := i64(tx.meta.page_count)
+		size := 0
+		for i := range 20000 {
+			key := key_of(i)
+			size += len(key) + 20 + 4
+			try storage.put(tx, root, key, []u8("twenty bytes of data"))
+		}
+		try check(tx, roots)
+		percent := size * 100 / ((i64(tx.meta.page_count) - before) * 4096)
+		t.assert(percent >= least, name + " fill " + strconv.itoa(percent) + " %")
+		try tx.commit()
+		return nil
+	}
+	r := &Rng{state: 3}
+	fill("ascending keys", 97, i => []u8{1, u8(i >> 16), u8(i >> 8), u8(i)}) catch err {
+		t.error(err.error())
+	}
+	fill("random keys", 75, i => []u8{1, u8(r.next(256)), u8(r.next(256)), u8(r.next(256)), u8(i >> 8), u8(i)}) catch err {
+		t.error(err.error())
+	}
+	fill("50 ascending groups", 70, i => []u8{1, u8(i * 7 % 50), u8(i >> 16), u8(i >> 8), u8(i)}) catch err {
+		t.error(err.error())
+	}
+	db.close() catch err {
+		t.error(err.error())
+	}
+}
+
+// A large transaction makes a large log, which gets short again when it starts over.
+fn test_the_log_gets_short_again(t *testing.T) void {
+	vfs := storage.new_mem_vfs()
+	opts := options(vfs)
+	opts.checkpoint_pages = 10
+	run := () error => {
+		db := try storage.open("db", opts)
+		size := () (i64, error) => {
+			f := try vfs.open("db-wal", .read_write)
+			return f.size()
+		}
+		tx := try db.begin_write()
+		root := try storage.create_tree(tx)
+		for i := range 20000 {
+			try storage.put(tx, root, make_key(i), []u8("some value"))
+		}
+		try tx.commit()
+		large := try size()
+		t.assert(large > 100 * 4120, "the log of a large transaction")
+		for i := range 3 {
+			tx = try db.begin_write()
+			try storage.put(tx, root, make_key(i), []u8("another"))
+			try tx.commit()
+		}
+		small := try size()
+		t.assert(small <= 21 * 4120, "the log after it, with " + strconv.itoa(small) + " bytes")
+		tx = try db.begin_read()
+		value, _ := try storage.get(tx, root, make_key(2))
+		t.equal(str(value), "another", "value")
+		try check(tx, []u32{root})
+		tx.rollback()
+		return db.close()
+	}
+	run() catch err {
+		t.error(err.error())
+	}
+}
+
 fn test_search_among_uneven_keys(t *testing.T) void {
 	for kind := range 8 {
 		uneven_keys(kind) catch err {

@@ -28,7 +28,7 @@ const type_overflow u8 = 4
 const type_free u8 = 5
 
 const magic str = "emsqldb1"
-const format_version u32 = 1
+const format_version u32 = 2
 
 const at_magic i64 = 24
 const at_version i64 = 32

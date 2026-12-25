@@ -207,7 +207,7 @@ fn (p *Pager) start(mode OpenMode, is_new bool) error {
 		return corrupt(p.path + " is not an emsql database")
 	}
 	if get_u32(page, at_version) != format_version {
-		return dberr.new(.unsupported, p.path + " was made by another version of emsql")
+		return dberr.new(.unsupported, p.path + " was made by another version of emsql; let that version write it as an SQL script, and run the script with this one")
 	}
 	if get_u64(page, at_db_id) != p.db_id {
 		return corrupt("the log of " + p.path + " belongs to another database")

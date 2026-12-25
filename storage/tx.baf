@@ -53,6 +53,7 @@ type Changes struct {
 	path_found bool
 	cell       []u8
 	scratch    []u8 // a page
+	both       []u8 // two pages
 }
 
 type Upper struct {

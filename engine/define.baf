@@ -118,7 +118,7 @@ fn (x *Txn) fill_index(index *Index) error {
 	c := storage.new_cursor(x.tx, t.root)
 	try c.first()
 	for c.is_valid {
-		row := try t.read(try c.value())
+		row := try t.read(c.key(), try c.value())
 		if try index.covers_row(run, row) {
 			keys = append(keys, entry_key(index, row, c.key()))
 		}
@@ -139,7 +139,7 @@ fn (x *Txn) fill_index(index *Index) error {
 			if !is_null || index.nulls_not_distinct {
 				if before != nil && bytes.compare(before, key[:size]) == 0 {
 					b, _ := try storage.get(x.tx, t.root, key[size:])
-					return unique_error(t, index, try t.read(b))
+					return unique_error(t, index, try t.read(key[size:], b))
 				}
 				before = key[:size]
 			}
@@ -209,7 +209,7 @@ fn (x *Txn) drop_table(d *sql.Drop) error {
 		c := storage.new_cursor(x.tx, fk.child.root)
 		try c.first()
 		for c.is_valid {
-			if !has_null(try fk.child.read(try c.value()), fk.columns) {
+			if !has_null(try fk.child.read(c.key(), try c.value()), fk.columns) {
 				return &dberr.Error{code: .foreign_key, message: "rows of table " + fk.child.name + " refer to table " + t.name, table: fk.child.name, constraint: fk.name}
 			}
 			try c.next()
@@ -450,21 +450,22 @@ fn (x *Txn) drop_column(t *Table, def *sql.CreateTable, name str) error {
 	}
 	def.checks = kept
 	def.columns = slices.delete(def.columns, at, at + 1)
-	root := try x.rewrite(t, row => {
+	root := try x.rewrite(t, slices.delete(slices.clone(t.is_key), at, at + 1), row => {
 		return append(append([]types.Value{}, ...row[:at]), ...row[at + 1:]), nil
 	})
 	try x.save_table(t, def, root)
 	return x.changed_schema()
 }
 
-// Writes all rows to a new tree, changed by f, and returns its root.
-fn (x *Txn) rewrite(t *Table, f fn([]types.Value) ([]types.Value, error)) (u32, error) {
+// Writes all rows to a new tree, changed by f, and returns its root. The new rows
+// have the columns in is_key in their key.
+fn (x *Txn) rewrite(t *Table, is_key []bool, f fn([]types.Value) ([]types.Value, error)) (u32, error) {
 	root := try storage.create_tree(x.tx)
 	c := storage.new_cursor(x.tx, t.root)
 	try c.first()
 	for c.is_valid {
-		row := try f(try t.read(try c.value()))
-		try storage.put(x.tx, root, c.key(), types.encode_row(row))
+		row := try f(try t.read(c.key(), try c.value()))
+		try storage.put(x.tx, root, c.key(), types.append_row(nil, row, is_key))
 		try c.next()
 	}
 	try storage.drop_tree(x.tx, t.root)
@@ -499,7 +500,7 @@ fn (x *Txn) add_column(t *Table, def *sql.CreateTable, addition *sql.CreateTable
 	info := fresh.columns[at]
 	if info.default_to != nil && !is_constant(info.default_to) {
 		v := try convert_for(try eval(info.default_to, &Frame{run: run}), fresh, at)
-		fresh.root = try x.rewrite(t, row => {
+		fresh.root = try x.rewrite(t, fresh.is_key, row => {
 			return append(append([]types.Value{}, ...row), v), nil
 		})
 	}
@@ -508,7 +509,7 @@ fn (x *Txn) add_column(t *Table, def *sql.CreateTable, addition *sql.CreateTable
 		c := storage.new_cursor(x.tx, fresh.root)
 		try c.first()
 		for c.is_valid {
-			try run.check_row(fresh, try fresh.read(try c.value()))
+			try run.check_row(fresh, try fresh.read(c.key(), try c.value()))
 			try c.next()
 		}
 	}
@@ -524,7 +525,7 @@ fn (x *Txn) add_column(t *Table, def *sql.CreateTable, addition *sql.CreateTable
 		try c.first()
 		check := x.new_run(nil)
 		if c.is_valid {
-			check.note_child(now, try now.read(try c.value()), nil)
+			check.note_child(now, try now.read(c.key(), try c.value()), nil)
 		}
 		return check.settle(x)
 	}
@@ -616,7 +617,7 @@ fn (x *Txn) check_table(t *Table, report *storage.Report) error {
 	c := storage.new_cursor(x.tx, t.root)
 	try c.first()
 	for c.is_valid {
-		row := try t.read(try c.value())
+		row := try t.read(c.key(), try c.value())
 		key := t.row_key(row)
 		if bytes.compare(key, c.key()) != 0 {
 			report.add("a row of table " + t.name + " is stored under the wrong key")
