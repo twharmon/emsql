@@ -620,6 +620,59 @@ fn test_every_crash_point_recovers(t *testing.T) void {
 	}
 }
 
+// A small commit and a large one, after which the log starts over and gets shorter.
+// Returns whether the power was lost before the end.
+fn restart_once(seed u64, fail_at i64) (bool, error) {
+	fs := simfs.create(seed)
+	opts := options(fs)
+	opts.checkpoint_pages = 4
+	db := try storage.open("l", opts)
+	root := try new_tree(db)
+	fs.fail_at = fs.ops + fail_at
+	sizes := []i64{1, 1500, 1, 1, 1500, 1500, 1}
+	acked := 0
+	for i, n := range sizes {
+		put_all(db, root, "v" + strconv.itoa(i + 1), n) catch {
+			break
+		}
+		acked = i + 1
+	}
+	opts.vfs = fs.crash()
+	db = try storage.open("l", opts)
+	rd := try db.begin_read()
+	defer rd.rollback()
+	if err := check(rd, []u32{root}); err != nil {
+		return false, err
+	}
+	// The first key has the number of the last commit.
+	v, found := try storage.get(rd, root, []u8("key0"))
+	last := 0
+	if found {
+		last = try strconv.parse_i64(str(v[1:]), 10)
+	}
+	if last != acked && last != acked + 1 {
+		return false, errors.new("commit " + strconv.itoa(acked) + " was acknowledged, but the last is " + strconv.itoa(last))
+	}
+	return acked < len(sizes), nil
+}
+
+fn test_crashes_while_the_log_starts_over(t *testing.T) void {
+	for seed := range 8 {
+		steps := 0
+		for fail_at := 1; fail_at < 200; fail_at++ {
+			is_lost := restart_once(u64(seed * 1000 + fail_at), fail_at) catch err {
+				t.error("power lost at step " + strconv.itoa(fail_at) + ": " + err.error())
+				return
+			}
+			if !is_lost {
+				break
+			}
+			steps = fail_at
+		}
+		t.assert(steps > 20 && steps < 199, "the workload has " + strconv.itoa(steps) + " steps")
+	}
+}
+
 fn put_all(db *storage.Pager, root u32, tag str, n i64) error {
 	tx := try db.begin_write()
 	for i := range n {

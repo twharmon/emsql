@@ -147,23 +147,10 @@ fn (p *Pager) restart_wal() void {
 	p.has_header = false
 	p.salt = rand.next_u64()
 	p.chain = 0
-
-	// A large transaction should not take its space on the disk twice until the
-	// database is closed. What is usual stays, so that the log can be written over.
-	most := p.frame_offset(1) + 2 * p.opts.checkpoint_pages * (p.page_size + frame_header)
-	size := p.wal.size() catch {
-		return
-	}
-	if size > most {
-		// If this fails, the log only stays large.
-		p.wal.truncate(most) catch {}
-	}
 }
 
 fn (p *Pager) write_wal_header() error {
-	is_first := (p.wal.size() catch err {
-		return err
-	}) == 0
+	size := try p.wal.size()
 	b := make([]u8, wal_header)
 	copy(b, wal_magic)
 	put_u32(b, 8, u32(p.page_size))
@@ -174,11 +161,21 @@ fn (p *Pager) write_wal_header() error {
 	try p.wal.write_at(b, 0)
 	if p.opts.sync != .off {
 		try p.wal.datasync()
-		if is_first {
+		if size == 0 {
 			try p.vfs.sync_parent(p.wal_path())
 		}
 	}
 	p.has_header = true
+
+	// A large transaction should not take its space on the disk twice until the
+	// database is closed. What is usual stays, so that the log can be written over.
+	// Before the new header is durable, this could cut a commit from a log that
+	// still counts, and recovery would undo it.
+	most := p.frame_offset(1) + 2 * p.opts.checkpoint_pages * (p.page_size + frame_header)
+	if size > most {
+		// If this fails, the log only stays large.
+		p.wal.truncate(most) catch {}
+	}
 	return nil
 }
 
