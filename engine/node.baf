@@ -174,7 +174,7 @@ pub type Run struct {
 
 type SubResult struct {
 	value    types.Value
-	set      map[str]bool // for IN
+	set      KeyTable // for IN
 	has_null bool
 }
 
@@ -823,9 +823,11 @@ fn eval_exists(q *SubQuery, f *Frame) (types.Value, error) {
 fn eval_in_query(q *SubQuery, f *Frame) (types.Value, error) {
 	v := try eval(q.value, f)
 	r := q.cached(f)
+	key := make([]u8, 0, 32)
 	if r == nil {
-		r = &SubResult{set: make(map[str]bool)}
+		r = &SubResult{}
 		x := try open_select(q.plan, f.run, f)
+		x.lends_rows = true
 		kind := v.type_of()
 		for {
 			row := try x.next()
@@ -839,17 +841,19 @@ fn eval_in_query(q *SubQuery, f *Frame) (types.Value, error) {
 			if !types.are_comparable(kind, row[0].type_of()) {
 				return .null, not_comparable(kind, row[0].type_of())
 			}
-			r.set[str(types.append_group_key(nil, row[0]))] = true
+			key = types.append_group_key(key[:0], row[0])
+			_, _ = r.set.add(key)
 		}
 		r = q.keep(f, r)
 	}
 	if v.is_null() {
-		if len(r.set) == 0 && !r.has_null {
+		if r.set.size() == 0 && !r.has_null {
 			return .boolean(q.is_negated), nil
 		}
 		return .null, nil
 	}
-	if r.set[str(types.append_group_key(nil, v))] or false {
+	key = types.append_group_key(key[:0], v)
+	if r.set.find(key) >= 0 {
 		return .boolean(!q.is_negated), nil
 	}
 	if r.has_null {

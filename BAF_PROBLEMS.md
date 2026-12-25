@@ -73,3 +73,21 @@ Adding up a tree without names takes 2.3 ns per node, and 1.7 ns with the last p
 
 **In emsql:** the larger cases of the evaluator are functions with `@hint.no_inline()`. Without the marks, scans and sorts are
 about 5 % slower, though reads by key are a little faster. Those that make errors have `@hint.cold()`.
+
+## 4. Buffers of 4 KiB and more take up to half as much memory again
+
+A program that keeps 64 MiB of buffers of one size, and asks `gc.footprint()` after `gc.collect()`:
+
+| `make([]u8, n)` | Committed for 64 MiB |
+|---|---|
+| 3936 bytes | 67 MiB |
+| 4096 bytes | 86 MiB |
+| 8192 bytes | 96 MiB |
+| 16384 bytes | 80 MiB |
+| 65536 bytes | 68 MiB |
+
+A span has 16 KiB with its header, so only three buffers of 4096 bytes fit, and the rest is lost. Larger buffers seem to
+get their header in front, which costs one more page of the kernel each. Powers of 2 are the usual sizes of buffers.
+
+**In emsql:** pages have 4096 bytes unless `Options` says otherwise, so a quarter of the memory for them is lost. Pages of
+8192 bytes would lose a third.

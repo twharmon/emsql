@@ -1,0 +1,76 @@
+import (
+	"emsql/types"
+	"strings"
+	"testing"
+)
+
+// Compares a table with a map, with keys of all lengths, many of them there already.
+fn test_key_table(t *testing.T) void {
+	table := KeyTable{}
+	model := make(map[str]i64)
+	t.equal(table.find([]u8("a")), -1, "in an empty table")
+	state := u64(9)
+	next := (n u64) u64 => {
+		state = state * 6364136223846793005 + 1442695040888963407
+		return (state >> 33) % n
+	}
+	for range 30000 {
+		size := i64(next(24))
+		if next(100) == 0 {
+			size = i64(next(1000))
+		}
+		key := make([]u8, size)
+		for i := range size {
+			// Few different bytes, so that keys repeat and start alike.
+			key[i] = u8(next(3))
+		}
+		want, is_there := model[str(key)]
+		if table.find(key) != (model[str(key)] or -1) {
+			t.error("find is wrong")
+			return
+		}
+		n, is_new := table.add(key)
+		if is_new == is_there || is_there && n != want || is_new && n != len(model) {
+			t.error("add is wrong")
+			return
+		}
+		model[str(key)] = n
+	}
+	t.equal(table.size(), len(model), "size")
+	for key, n := range model {
+		t.assert(table.find([]u8(key)) == n, "finds each key again")
+	}
+}
+
+fn test_packed_rows(t *testing.T) void {
+	p := Packed{}
+	rows := [][]types.Value{}
+	places := []u64{}
+	for i := range 3000 {
+		// One row is larger than a block.
+		text := strings.repeat("x", i * 37 % 300)
+		if i == 1500 {
+			text = strings.repeat("y", 300000)
+		}
+		row := []types.Value{.integer(i * i * (1 - i % 2 * 2)), .text(text), .null, .boolean(i % 3 == 0), .real(f64(i) / 8.0), .blob([]u8(text)), .timestamp(-i)}
+		rows = append(rows, row)
+		places = append(places, p.add(row))
+		t.assert(i == 0 || places[i] > places[i - 1], "later rows have larger places")
+	}
+	out := make([]types.Value, 7)
+	for i, row := range rows {
+		p.read(places[i], out)
+		for j, v := range row {
+			if types.compare(v, out[j]) != 0 || v.type_of() != out[j].type_of() {
+				t.error("row " + v.sql())
+				return
+			}
+		}
+		at := 0
+		for range len(row) {
+			at = types.skip_value(p.at(places[i]), at)
+		}
+		_, end := types.value_at(p.at(places[i]), 0)
+		t.assert(at >= end, "skips values")
+	}
+}

@@ -1,0 +1,204 @@
+import (
+	"crypto/rand"
+	"emsql/types"
+	"hint"
+	"math"
+	"unsafe"
+)
+
+// Queries that have to remember many rows or keys keep them here as bytes. That
+// takes a fraction of the memory of values and strings, and gives the garbage
+// collector nothing to look at.
+
+// Packed holds rows of values in blocks of bytes. The place of a row is the number
+// of its block, and in the lower half where it starts there, so later rows have
+// larger places.
+type Packed struct {
+	blocks [][]u8
+}
+
+const min_block i64 = 128
+const max_block i64 = 131072
+
+// Returns the last block, which has room for size bytes. What is appended to it
+// has to be stored with `close`.
+fn (p *Packed) open(size i64) []u8 {
+	n := len(p.blocks)
+	room := min_block
+	if n > 0 {
+		last := p.blocks[n - 1]
+		if cap(last) - len(last) >= size {
+			return last
+		}
+		room = 2 * cap(last)
+		if room > max_block {
+			room = max_block
+		}
+	}
+	if room < size {
+		room = size
+	}
+	p.blocks = append(p.blocks, make([]u8, 0, room))
+	return p.blocks[n]
+}
+
+// Stores the last block after something was appended, and returns the place of that.
+fn (p *Packed) close(block []u8) u64 {
+	n := len(p.blocks) - 1
+	place := u64(n) << 32 | u64(len(p.blocks[n]))
+	p.blocks[n] = block
+	return place
+}
+
+// Returns the bytes from a place on.
+fn (p *Packed) at(place u64) []u8 {
+	return p.blocks[place >> 32][i64(place & 0xffffffff):]
+}
+
+fn (p *Packed) add(row []types.Value) u64 {
+	size := 0
+	for _, v := range row {
+		size += types.value_size(v)
+	}
+	block := p.open(size)
+	for _, v := range row {
+		block = types.append_value(block, v)
+	}
+	return p.close(block)
+}
+
+// Writes a row to out. Text and blobs share the memory of the block.
+fn (p *Packed) read(place u64, out []types.Value) void {
+	b := p.at(place)
+	at := 0
+	for i := range len(out) {
+		out[i], at = types.value_at(b, at)
+	}
+}
+
+// KeyTable gives each different key a number, counting from 0. A key can be any bytes.
+type KeyTable struct {
+	seed   u64
+	// Half of the hash of a key and its number plus one, or 0. A key is in the first
+	// free slot from the one that the hash says. The length is a power of 2.
+	slots  []u64
+	places []u64
+	keys   Packed // the length of each and its bytes
+}
+
+fn (t *KeyTable) size() i64 {
+	return len(t.places)
+}
+
+fn load_word(b []u8, at i64) u64 {
+	_ = b[at + 7]
+	return unsafe.slice_ptr(b).add(at).cast<u64>().load_unaligned()
+}
+
+fn mix(a u64, b u64) u64 {
+	return a * b ^ math.mul_high(a, b)
+}
+
+// Hashes like wyhash. The seed keeps others from choosing keys that collide.
+fn hash_key(b []u8, seed u64) u64 {
+	n := len(b)
+	h := seed
+	at := 0
+	for n - at > 16 {
+		h = mix(load_word(b, at) ^ 0x2d358dccaa6c78a5, load_word(b, at + 8) ^ h)
+		at += 16
+	}
+	var first u64
+	var last u64
+	if n >= 16 {
+		first = load_word(b, n - 16)
+		last = load_word(b, n - 8)
+	} else if n >= 8 {
+		first = load_word(b, 0)
+		last = load_word(b, n - 8)
+	} else if n >= 4 {
+		p := unsafe.slice_ptr(b)
+		first = u64(p.cast<u32>().load_unaligned())
+		last = u64(p.add(n - 4).cast<u32>().load_unaligned())
+	} else if n > 0 {
+		first = u64(b[0]) << 16 | u64(b[n >> 1]) << 8 | u64(b[n - 1])
+	}
+	return mix(mix(first ^ 0x8bb84b93962eacc9, last ^ h), seed ^ 0x4b33a62ed433d4a3 ^ u64(n))
+}
+
+// Returns the number of a key, or -1.
+fn (t *KeyTable) find(key []u8) i64 {
+	if len(t.places) == 0 {
+		return -1
+	}
+	i, _ := t.look(key, hash_key(key, t.seed) >> 32)
+	return i
+}
+
+// Returns the number of a key or -1, and the slot where the search ended.
+fn (t *KeyTable) look(key []u8, hash u64) (i64, i64) {
+	mask := len(t.slots) - 1
+	for i := i64(hash) & mask; true; i = (i + 1) & mask {
+		slot := t.slots[i]
+		if slot == 0 {
+			return -1, i
+		}
+		if slot >> 32 == hash {
+			n := i64(slot & 0xffffffff) - 1
+			if t.is_key(n, key) {
+				return n, i
+			}
+		}
+	}
+	return -1, 0
+}
+
+fn (t *KeyTable) is_key(n i64, key []u8) bool {
+	b := t.keys.at(t.places[n])
+	size := i64(b[0])
+	at := 1
+	if size >= 128 {
+		size, at = types.read_size(b, 0)
+	}
+	return size == len(key) && unsafe.str_from_bytes(b[at:at + size]) == unsafe.str_from_bytes(key)
+}
+
+// Adds a key if it is not there. Returns its number, and whether it is new.
+fn (t *KeyTable) add(key []u8) (i64, bool) {
+	if len(t.slots) == 0 {
+		t.seed = rand.next_u64()
+		t.slots = make([]u64, 8)
+	}
+	hash := hash_key(key, t.seed) >> 32
+	found, slot := t.look(key, hash)
+	if found >= 0 {
+		return found, false
+	}
+	n := len(t.places)
+	if hint.unlikely(n >= 0xfffffffe) {
+		panic("engine: a query has too many different keys")
+	}
+	block := t.keys.open(len(key) + 10)
+	t.places = append(t.places, t.keys.close(append(types.append_size(block, len(key)), ...key)))
+	t.slots[slot] = hash << 32 | u64(n + 1)
+	if (n + 1) * 4 > len(t.slots) * 3 {
+		t.grow()
+	}
+	return n, true
+}
+
+fn (t *KeyTable) grow() void {
+	old := t.slots
+	t.slots = make([]u64, 2 * len(old))
+	mask := len(t.slots) - 1
+	for _, slot := range old {
+		if slot == 0 {
+			continue
+		}
+		i := i64(slot >> 32) & mask
+		for t.slots[i] != 0 {
+			i = (i + 1) & mask
+		}
+		t.slots[i] = slot
+	}
+}

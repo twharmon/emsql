@@ -17,6 +17,21 @@ type Range struct {
 	end   []u8 // nil to the last key
 }
 
+// KeptRows are rows that are read once and used many times. Most statements have
+// none, so what they need is not a part of LevelState.
+type KeptRows struct {
+	columns []i64 // what is kept of each row
+	rows    Packed
+	places  []u64
+	next    []types.Value // memory for one row
+	// Hash join: rows with the same key form a ring. For each key there is its last
+	// row, and for each row the next one with the same key.
+	keys    KeyTable
+	lasts   []u32
+	links   []u32
+	key     []u8 // memory for one key
+}
+
 // LevelState reads the source of a level for the current rows of the levels before it.
 type LevelState struct {
 	is_empty  bool // no row can match, because of on_before
@@ -34,13 +49,9 @@ type LevelState struct {
 	finger    storage.Finger // where the last row of the table was
 	matched   bool // whether a LEFT JOIN found a row
 	is_done   bool
-	// Rows of a subquery, the catalog or a hash join.
-	rows      [][]types.Value
-	is_loaded bool
+	kept      *KeptRows // of a subquery, the catalog or a hash join
 	next_row  i64
-	// Hash join: rows with the same key form a list.
-	buckets   map[str]i64
-	links     []i64
+	last_row  i64 // of those with the same key
 	scanned   i64
 	// Whether the ranges have only rows that meet the conditions they come from.
 	is_exact  bool
@@ -211,12 +222,12 @@ fn (s *LevelState) open() error {
 	}
 	src := s.level.source
 	if len(s.level.hash_outer) > 0 {
-		if !s.is_loaded {
+		if s.kept == nil {
 			try s.build_hash()
-			s.is_loaded = true
 		}
+		k := s.kept
 		s.next_row = -1
-		key := []u8{}
+		key := k.key[:0]
 		for i, n := range s.level.hash_outer {
 			v := try eval(n, s.x.frame)
 			if v.is_null() {
@@ -228,7 +239,11 @@ fn (s *LevelState) open() error {
 			}
 			key = types.append_group_key(key, v)
 		}
-		s.next_row = s.buckets[str(key)] or -1
+		k.key = key
+		if i := k.keys.find(key); i >= 0 {
+			s.last_row = i64(k.lasts[i])
+			s.next_row = i64(k.links[s.last_row])
+		}
 		return nil
 	}
 	if src.table == nil || src.table.is_system {
@@ -239,89 +254,127 @@ fn (s *LevelState) open() error {
 	return s.open_ranges()
 }
 
-fn (s *LevelState) load_rows() error {
-	if s.is_loaded {
-		return nil
+fn all_columns(n i64) []i64 {
+	out := make([]i64, n)
+	for i := range n {
+		out[i] = i
 	}
-	s.is_loaded = true
+	return out
+}
+
+fn columns_in(needed []bool) []i64 {
+	out := []i64{}
+	for i, is_needed := range needed {
+		if is_needed {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+fn keep_rows(columns []i64) *KeptRows {
+	return &KeptRows{columns: columns, next: make([]types.Value, len(columns))}
+}
+
+// Keeps a row, of which only the columns count.
+fn (k *KeptRows) add(row []types.Value) void {
+	for i, c := range k.columns {
+		k.next[i] = row[c]
+	}
+	k.places = append(k.places, k.rows.add(k.next))
+}
+
+// Puts a row that was kept in the registers.
+fn (s *LevelState) read_row(i i64) void {
+	b := s.kept.rows.at(s.kept.places[i])
+	at := 0
+	base := s.level.source.base
+	for _, c := range s.kept.columns {
+		s.x.frame.regs[base + c], at = types.value_at(b, at)
+	}
+}
+
+// Calls f with each row of a subquery or the catalog. The row is lost afterwards.
+fn (s *LevelState) each_row(f fn([]types.Value) error) error {
 	src := s.level.source
 	if src.table != nil {
-		s.rows = s.x.run.schema.rows()
+		for _, row := range s.x.run.schema.rows() {
+			try f(row)
+		}
 		return nil
 	}
 	inner := try open_select(src.plan, s.x.run, s.x.frame.outer)
+	inner.lends_rows = true
 	for {
 		row := try inner.next()
 		if row == nil {
 			return nil
 		}
-		s.rows = append(s.rows, row)
+		try f(row)
 	}
+}
+
+fn (s *LevelState) load_rows() error {
+	if s.kept != nil {
+		return nil
+	}
+	s.kept = keep_rows(all_columns(len(s.level.source.columns)))
+	return s.each_row(row => {
+		s.kept.add(row)
+		return nil
+	})
 }
 
 fn (s *LevelState) build_hash() error {
 	src := s.level.source
 	regs := s.x.frame.regs[src.base:src.base + len(src.columns)]
-	s.buckets = make(map[str]i64)
 	is_stored := src.table != nil && !src.table.is_system
-	kept := [][]types.Value{}
-	tails := []i64{} // for the first row of a list, its last row
+	columns := all_columns(len(src.columns))
 	if is_stored {
-		try s.open_ranges()
-	} else {
-		try s.load_rows()
-		s.next_row = 0
+		columns = columns_in(src.needed)
 	}
-	for {
-		if is_stored {
-			if !(try s.next_stored()) {
-				break
-			}
-		} else {
-			if s.next_row >= len(s.rows) {
-				break
-			}
-			copy(regs, s.rows[s.next_row])
-			s.next_row++
-		}
-		is_wanted := true
+	k := keep_rows(columns)
+	s.kept = k
+	add := () error => {
 		for _, c := range s.level.hash_filters {
 			if !(try is_true(c, s.x.frame)) {
-				is_wanted = false
-				break
+				return nil
 			}
 		}
-		key := []u8{}
+		key := k.key[:0]
 		for _, n := range s.level.hash_inner {
-			if !is_wanted {
-				break
-			}
 			v := try eval(n, s.x.frame)
-			is_wanted = !v.is_null()
+			if v.is_null() {
+				return nil
+			}
 			key = types.append_group_key(key, v)
 		}
-		if !is_wanted {
-			continue
-		}
-		row := make([]types.Value, len(regs))
-		for i, v := range regs {
-			row[i] = types.own(v)
-		}
-		at := len(kept)
-		kept = append(kept, row)
-		s.links = append(s.links, -1)
-		// Lists keep the order in which rows were read.
-		tails = append(tails, at)
-		first, found := s.buckets[str(key)]
-		if found {
-			s.links[tails[first]] = at
-			tails[first] = at
+		k.key = key
+		at := u32(len(k.places))
+		k.add(regs)
+		// Rings keep the order in which rows were read.
+		i, is_new := k.keys.add(key)
+		if is_new {
+			k.lasts = append(k.lasts, at)
+			k.links = append(k.links, at)
 		} else {
-			s.buckets[str(key)] = at
+			k.links = append(k.links, k.links[k.lasts[i]])
+			k.links[k.lasts[i]] = at
+			k.lasts[i] = at
 		}
+		return nil
 	}
-	s.rows = kept
-	return nil
+	if is_stored {
+		try s.open_ranges()
+		for try s.next_stored() {
+			try add()
+		}
+		return nil
+	}
+	return s.each_row(row => {
+		copy(regs, row)
+		return add()
+	})
 }
 
 // Moves to the next row of the table and decodes it into the frame.
@@ -457,15 +510,19 @@ fn (s *LevelState) next_candidate() (bool, error) {
 		if s.next_row < 0 {
 			return false, nil
 		}
-		copy(s.x.frame.regs[src.base:], s.rows[s.next_row])
-		s.next_row = s.links[s.next_row]
+		s.read_row(s.next_row)
+		if s.next_row == s.last_row {
+			s.next_row = -1
+		} else {
+			s.next_row = i64(s.kept.links[s.next_row])
+		}
 		return true, nil
 	}
 	if src.table == nil || src.table.is_system {
-		if s.next_row >= len(s.rows) {
+		if s.next_row >= len(s.kept.places) {
 			return false, nil
 		}
-		copy(s.x.frame.regs[src.base:], s.rows[s.next_row])
+		s.read_row(s.next_row)
 		s.next_row++
 		return true, nil
 	}
@@ -529,9 +586,10 @@ type CoreRun struct {
 	is_done       bool
 	reads_table   bool // whether all there is to do is to read a part of one table
 	// Groups that were not returned yet.
-	groups        []*Group
+	groups        *Groups
+	group_keys    []types.Value // memory for the keys of one group
 	at            i64
-	seen          map[str]bool // for DISTINCT
+	seen          *RowSet // for DISTINCT
 	next_values   i64
 	sorter        *Sorter // which can drop rows early, or nil
 	// With reuses_row, every row is this one, and is lost with the next.
@@ -541,9 +599,37 @@ type CoreRun struct {
 	shares_memory bool
 }
 
-type Group struct {
-	keys   []types.Value
-	states []AggregateState
+// Groups has the states of the aggregate functions of each group.
+type Groups struct {
+	calls  i64
+	size   i64
+	blocks [][]AggregateState // of groups_per_block groups
+	keys   Packed
+	places []u64
+}
+
+const groups_per_block i64 = 16
+const block_shift i64 = 4
+
+fn (g *Groups) states(i i64) []AggregateState {
+	at := (i & (groups_per_block - 1)) * g.calls
+	return g.blocks[i >> block_shift][at:at + g.calls]
+}
+
+// Adds a group with the values of its keys.
+fn (g *Groups) add(keys []types.Value) void {
+	if g.size == len(g.blocks) * groups_per_block {
+		g.blocks = append(g.blocks, make([]AggregateState, groups_per_block * g.calls))
+	}
+	g.places = append(g.places, g.keys.add(keys))
+	g.size++
+}
+
+// AggregateMemory is what only few aggregate functions need.
+type AggregateMemory struct {
+	text []u8 // of group_concat
+	seen KeyTable // for DISTINCT
+	key  []u8 // memory for one key
 }
 
 type AggregateState struct {
@@ -551,11 +637,10 @@ type AggregateState struct {
 	whole    i64 // sum of integers
 	real     f64
 	lost     f64 // what rounding took from real
+	best     types.Value
+	more     *AggregateMemory
 	has_real bool
 	is_lossy bool // whole overflowed
-	best     types.Value
-	text     []u8
-	seen     map[str]bool
 }
 
 fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
@@ -686,14 +771,12 @@ fn (x *CoreRun) next() ([]types.Value, error) {
 		}
 		row := try x.output(p.items)
 		if p.is_distinct {
-			key := row_text(row)
 			if x.seen == nil {
-				x.seen = make(map[str]bool)
+				x.seen = &RowSet{}
 			}
-			if x.seen[key] or false {
+			if !x.seen.add(row) {
 				continue
 			}
-			x.seen[key] = true
 		}
 		return row, nil
 	}
@@ -720,12 +803,29 @@ fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
 	return row, nil
 }
 
-fn row_text(row []types.Value) str {
-	key := make([]u8, 0, len(row) * 10)
+// Appends bytes that are the same for all rows that are equal.
+fn append_row_key(key []u8, row []types.Value) []u8 {
 	for _, v := range row {
 		key = types.append_group_key(key, v)
 	}
-	return str(key)
+	return key
+}
+
+// RowSet finds rows that were there before.
+type RowSet struct {
+	keys KeyTable
+	key  []u8 // memory for one key
+}
+
+// Returns whether the row is new.
+fn (r *RowSet) add(row []types.Value) bool {
+	r.key = append_row_key(r.key[:0], row)
+	_, is_new := r.keys.add(r.key)
+	return is_new
+}
+
+fn row_text(row []types.Value) str {
+	return str(append_row_key(make([]u8, 0, len(row) * 10), row))
 }
 
 fn (x *CoreRun) next_group() (bool, error) {
@@ -733,16 +833,17 @@ fn (x *CoreRun) next_group() (bool, error) {
 	if x.groups == nil {
 		try x.build_groups()
 	}
-	if x.at >= len(x.groups) {
+	if x.at >= x.groups.size {
 		return false, nil
 	}
-	group := x.groups[x.at]
+	states := x.groups.states(x.at)
+	x.groups.keys.read(x.groups.places[x.at], x.group_keys)
 	x.at++
 	for i, k := range g.keys {
-		x.frame.regs[k.slot] = group.keys[i]
+		x.frame.regs[k.slot] = x.group_keys[i]
 	}
 	for i, c := range g.calls {
-		x.frame.regs[c.slot] = try group.states[i].result(c)
+		x.frame.regs[c.slot] = try states[i].result(c)
 	}
 	return true, nil
 }
@@ -750,43 +851,44 @@ fn (x *CoreRun) next_group() (bool, error) {
 fn (x *CoreRun) build_groups() error {
 	p := x.plan
 	g := p.grouping
-	x.groups = []*Group{}
-	by_key := make(map[str]*Group)
+	x.groups = &Groups{calls: len(g.calls)}
+	by_key := KeyTable{}
+	var states []AggregateState
 	if !p.is_grouped {
-		x.groups = append(x.groups, &Group{states: make([]AggregateState, len(g.calls))})
+		states = make([]AggregateState, len(g.calls))
+		x.groups.blocks = [][]AggregateState{states}
+		x.groups.places = []u64{x.groups.keys.add(nil)}
+		x.groups.size = 1
 	}
 	if p.count_only {
 		if try all_true(p.filters, x.frame) {
-			x.groups[0].states[0].count = try storage.count(x.run.tx, p.levels[0].source.table.root)
+			states[0].count = try storage.count(x.run.tx, p.levels[0].source.table.root)
 		}
 		return nil
 	}
 	key := []u8{}
 	values := make([]types.Value, len(g.keys))
+	x.group_keys = values
 	for {
 		if !(try x.advance()) {
 			break
 		}
-		var group *Group
 		if p.is_grouped {
 			key = key[:0]
 			for i, k := range g.keys {
 				values[i] = try eval(k.node, x.frame)
 				key = types.append_group_key(key, values[i])
 			}
-			group = by_key[unsafe.str_from_bytes(key)] or nil
-			if group == nil {
-				group = &Group{keys: slices.map(values, types.own), states: make([]AggregateState, len(g.calls))}
-				by_key[str(key)] = group
-				x.groups = append(x.groups, group)
+			at, is_new := by_key.add(key)
+			if is_new {
+				x.groups.add(values)
 			}
-		} else {
-			group = x.groups[0]
+			states = x.groups.states(at)
 		}
 		for i, c := range g.calls {
-			try group.states[i].add(c, x.frame)
+			try states[i].add(c, x.frame)
 		}
-		if p.first_only && group.states[0].count > 0 {
+		if p.first_only && states[0].count > 0 {
 			break
 		}
 	}
@@ -803,14 +905,11 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 		return nil
 	}
 	if c.is_distinct {
-		key := str(types.append_group_key(nil, v))
-		if s.seen == nil {
-			s.seen = make(map[str]bool)
-		}
-		if s.seen[key] or false {
+		m := s.memory()
+		m.key = types.append_group_key(m.key[:0], v)
+		if _, is_new := m.seen.add(m.key); !is_new {
 			return nil
 		}
-		s.seen[key] = true
 	}
 	s.count++
 	switch c.func {
@@ -853,12 +952,20 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 			if c.separator != nil {
 				separator = try text_of(try eval(c.separator, f), "group_concat")
 			}
-			s.text = append(s.text, ...separator)
+			s.more.text = append(s.more.text, ...separator)
 		}
-		s.text = append(s.text, ...(try text_of(v, "group_concat")))
+		m := s.memory()
+		m.text = append(m.text, ...(try text_of(v, "group_concat")))
 	default:
 	}
 	return nil
+}
+
+fn (s *AggregateState) memory() *AggregateMemory {
+	if s.more == nil {
+		s.more = &AggregateMemory{}
+	}
+	return s.more
 }
 
 // Adds with Neumaier's method, so that small numbers are not lost next to large ones.
@@ -890,7 +997,7 @@ fn (s *AggregateState) result(c *AggregateCall) (types.Value, error) {
 	case .avg:
 		return finite((s.real + (s.lost + f64(s.whole))) / f64(s.count))
 	case .group_concat:
-		return .text(str(s.text)), nil
+		return .text(str(s.more.text)), nil
 	default:
 		return s.best, nil
 	}
@@ -905,15 +1012,18 @@ type SelectRun struct {
 	outer       *Frame
 	core        *CoreRun
 	at          i64 // the core being read
-	seen        map[str]bool // for UNION without ALL
+	seen        *RowSet // for UNION without ALL
 	skip        i64
 	left        i64 // rows until the limit, or -1
 	sorter      *Sorter
 	next_sorted i64
+	sorted_row  []types.Value
 	order       []SortKey // or nil if the rows come in order
 	distinct_to i64 // the last core whose rows are compared with those before, or -1
 	target      []types.Value // where the sorter wants the next row, or nil
 	reuses_rows bool // see CoreRun
+	// Whoever asks for a row copies all of it before the next one.
+	lends_rows  bool
 	is_whole    bool // the statement is nothing but this
 	is_values   bool // the rows are from VALUES, so none share the memory of a page
 }
@@ -979,9 +1089,20 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 				try x.sort(x.order)
 			}
 			s := x.sorter
+			x.next_sorted += x.skip
+			x.skip = 0
 			if x.next_sorted < len(s.rows) {
-				row = s.rows[x.next_sorted].row.values[:s.width]
-				s.rows[x.next_sorted].row = nil
+				if x.sorted_row == nil || !x.reuses_rows && !x.lends_rows {
+					x.sorted_row = make([]types.Value, s.width)
+				}
+				row = x.sorted_row
+				s.unpack(s.rows[x.next_sorted], row)
+				if !x.lends_rows {
+					for i, v := range row {
+						// Or else one value would keep a whole block.
+						row[i] = types.own(v)
+					}
+				}
 				x.next_sorted++
 			}
 		} else {
@@ -1009,8 +1130,8 @@ fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 			} else {
 				x.core = open_core(x.plan.cores[x.at], x.run, x.outer)
 			}
-			x.core.reuses_row = x.reuses_rows || x.sorter != nil
-			x.core.shares_memory = x.sorter != nil || x.is_values
+			x.core.reuses_row = x.reuses_rows || x.lends_rows || x.sorter != nil
+			x.core.shares_memory = x.lends_rows || x.sorter != nil || x.is_values
 			if x.sorter != nil && x.sorter.keys != nil {
 				x.core.sorter = x.sorter
 			}
@@ -1029,14 +1150,12 @@ fn (x *SelectRun) next_unsorted() ([]types.Value, error) {
 			continue
 		}
 		if x.at <= x.distinct_to {
-			key := row_text(row)
 			if x.seen == nil {
-				x.seen = make(map[str]bool)
+				x.seen = &RowSet{}
 			}
-			if x.seen[key] or false {
+			if !x.seen.add(row) {
 				continue
 			}
-			x.seen[key] = true
 		}
 		return row, nil
 	}
@@ -1054,47 +1173,59 @@ fn (x *SelectRun) last_distinct() i64 {
 	return -1
 }
 
-// Sorter collects rows and sorts them. With a limit, it holds only a little more
-// than the first keep rows, and drops others without allocating anything.
+// Sorter collects rows and sorts them. The rows are packed into blocks of bytes,
+// which takes a fraction of the memory of values, and gives the garbage collector
+// nothing to look at. With a limit, it holds only a little more than the first
+// keep rows.
 type Sorter struct {
-	order []SortKey
-	at    []i64 // where the value of each key is
-	width i64 // columns of a row, without the sort keys that follow them
-	size  i64 // with them
-	keep  i64 // or -1
-	rows  []SortEntry
-	next  *SortedRow // for the next row
-	free  []*SortedRow // for the rows after that
+	order  []SortKey
+	at     []i64 // where the value of each key is
+	width  i64 // columns of a row, without the sort keys that follow them
+	keep   i64 // or -1
+	next   []types.Value // the next row, with the sort keys that are not columns
+	// The values in the order they are packed: the sort keys come first.
+	packed []i64
+	key_at []i64 // where each key is in packed
+	data   Packed
+	rows   []SortEntry
 	// The expressions of the keys, if a row can be dropped before the rest of it is
 	// computed, or else nil.
-	keys  []*Node
-	worst SortEntry // the last row that is worth keeping, once there are enough
-}
-
-type SortedRow struct {
-	values []types.Value
+	keys   []*Node
+	// The last row that is worth keeping, once there are enough.
+	worst  []types.Value
+	limit  u64 // its prefix
 }
 
 type SortEntry struct {
 	// The start of a sort key as a number, the first one until all rows are there.
 	// If it differs, it decides.
 	prefix u64
-	row    *SortedRow
+	place  u64 // see Packed
 }
 
-const rows_per_block i64 = 64
-
 fn new_sorter(order []SortKey, width i64, keep i64) *Sorter {
-	s := &Sorter{order: order, width: width, size: width, keep: keep}
+	s := &Sorter{order: order, width: width, keep: keep}
+	size := width
 	for _, k := range order {
-		if k.column >= 0 {
-			s.at = append(s.at, k.column)
-		} else {
-			s.at = append(s.at, s.size)
-			s.size++
+		column := k.column
+		if column < 0 {
+			column = size
+			size++
+		}
+		s.at = append(s.at, column)
+		at := slices.index(s.packed, column)
+		if at < 0 {
+			at = len(s.packed)
+			s.packed = append(s.packed, column)
+		}
+		s.key_at = append(s.key_at, at)
+	}
+	for i := range width {
+		if !has_column(s.packed, i) {
+			s.packed = append(s.packed, i)
 		}
 	}
-	s.take_next()
+	s.next = make([]types.Value, size)
 	return s
 }
 
@@ -1135,11 +1266,11 @@ fn is_plain(n *Node) bool {
 
 // Whether the current row comes after all those that are worth keeping.
 fn (s *Sorter) is_late(f *Frame) (bool, error) {
-	if s.keys == nil || s.worst.row == nil {
+	if s.keys == nil || s.worst == nil {
 		return false, nil
 	}
 	for i, n := range s.keys {
-		c := s.compare_values(try eval(n, f), s.worst.row.values[s.at[i]], i)
+		c := s.compare_values(try eval(n, f), s.worst[s.at[i]], i)
 		if c != 0 {
 			return c > 0, nil
 		}
@@ -1148,45 +1279,88 @@ fn (s *Sorter) is_late(f *Frame) (bool, error) {
 	return true, nil
 }
 
-// Finds memory for the next row.
-fn (s *Sorter) take_next() void {
-	if len(s.free) == 0 {
-		rows := make([]SortedRow, rows_per_block)
-		values := make([]types.Value, s.size * rows_per_block)
-		for i := range rows_per_block {
-			rows[i].values = values[i * s.size:(i + 1) * s.size]
-			s.free = append(s.free, &rows[i])
-		}
-	}
-	s.next = s.free[len(s.free) - 1]
-	s.free = s.free[:len(s.free) - 1]
-}
-
 // Takes the row in next.
 fn (s *Sorter) add() void {
-	entry := SortEntry{prefix: s.prefix(s.next, 0), row: s.next}
-	if s.worst.row != nil && s.compare(entry, s.worst) >= 0 {
-		// Of equal rows, the first come first.
+	prefix := s.prefix(s.next[s.at[0]], 0)
+	if s.worst != nil && !s.is_before_worst(prefix) {
 		return
 	}
-	for i, v := range s.next.values {
-		s.next.values[i] = types.own(v)
+	size := 0
+	for _, i := range s.packed {
+		size += types.value_size(s.next[i])
 	}
-	s.rows = append(s.rows, entry)
+	block := s.data.open(size)
+	for _, i := range s.packed {
+		block = types.append_value(block, s.next[i])
+	}
+	s.rows = append(s.rows, SortEntry{prefix: prefix, place: s.data.close(block)})
 	if s.keep >= 0 && len(s.rows) >= 2 * s.keep + 32 {
-		slices.sort_stable_func(s.rows, (a, b SortEntry) => s.compare(a, b))
-		for _, dropped := range s.rows[s.keep:] {
-			s.free = append(s.free, dropped.row)
-		}
-		s.rows = s.rows[:s.keep]
-		s.worst = s.rows[s.keep - 1]
+		s.drop_rows()
 	}
-	s.take_next()
 }
 
-fn (s *Sorter) prefix(row *SortedRow, key i64) u64 {
+fn (s *Sorter) is_before_worst(prefix u64) bool {
+	if prefix != s.limit {
+		return prefix < s.limit
+	}
+	for i, at := range s.at {
+		c := s.compare_values(s.next[at], s.worst[at], i)
+		if c != 0 {
+			return c < 0
+		}
+	}
+	// Of equal rows, the first come first.
+	return false
+}
+
+// Keeps only the first rows, and packs them again.
+fn (s *Sorter) drop_rows() void {
+	slices.sort_stable_func(s.rows, (a, b SortEntry) => s.compare(a, b))
+	s.rows = s.rows[:s.keep]
+	old := s.data
+	s.data = Packed{}
+	for i, row := range s.rows {
+		b := old.at(row.place)
+		end := 0
+		for range len(s.packed) {
+			end = types.skip_value(b, end)
+		}
+		s.rows[i].place = s.data.close(append(s.data.open(end), ...b[:end]))
+	}
+	s.worst = make([]types.Value, len(s.next))
+	last := s.rows[s.keep - 1]
+	s.unpack(last, s.worst)
+	s.limit = last.prefix
+}
+
+// Writes the values of a row to out, which may lack those at the end. Text and
+// blobs share the memory of the block.
+fn (s *Sorter) unpack(row SortEntry, out []types.Value) void {
+	b := s.data.at(row.place)
+	at := 0
+	for _, i := range s.packed {
+		v, after := types.value_at(b, at)
+		at = after
+		if i < len(out) {
+			out[i] = v
+		}
+	}
+}
+
+// Returns the value of a sort key.
+fn (s *Sorter) key_of(row SortEntry, key i64) types.Value {
+	b := s.data.at(row.place)
+	at := 0
+	for range s.key_at[key] {
+		at = types.skip_value(b, at)
+	}
+	v, _ := types.value_at(b, at)
+	return v
+}
+
+// Returns a number for the value of a sort key that sorts like its start.
+fn (s *Sorter) prefix(v types.Value, key i64) u64 {
 	k := s.order[key]
-	v := row.values[s.at[key]]
 	if v.is_null() {
 		if k.nulls_first {
 			return 0
@@ -1228,7 +1402,7 @@ fn (s *Sorter) sort_by(rows []SortEntry, key i64) void {
 			slices.sort_stable_func(same, (a, b SortEntry) => s.compare_from(a, b, key))
 		} else if key + 1 < len(s.order) {
 			for i := range len(same) {
-				same[i].prefix = s.prefix(same[i].row, key + 1)
+				same[i].prefix = s.prefix(s.key_of(same[i], key + 1), key + 1)
 			}
 			s.sort_by(same, key + 1)
 		}
@@ -1256,7 +1430,7 @@ fn (s *Sorter) compare_from(a SortEntry, b SortEntry, key i64) i64 {
 }
 
 fn (s *Sorter) compare_key(a SortEntry, b SortEntry, key i64) i64 {
-	return s.compare_values(a.row.values[s.at[key]], b.row.values[s.at[key]], key)
+	return s.compare_values(s.key_of(a, key), s.key_of(b, key), key)
 }
 
 fn (s *Sorter) compare_values(x types.Value, y types.Value, key i64) i64 {
@@ -1287,13 +1461,13 @@ fn (x *SelectRun) sort(order []SortKey) error {
 	x.sorter = s
 	s.set_first_keys(x.plan)
 	for {
-		x.target = s.next.values[:s.width]
+		x.target = s.next[:s.width]
 		if (try x.next_unsorted()) == nil {
 			break
 		}
 		for i, k := range order {
 			if k.column < 0 {
-				s.next.values[s.at[i]] = try eval(k.node, x.core.frame)
+				s.next[s.at[i]] = try eval(k.node, x.core.frame)
 			}
 		}
 		s.add()
