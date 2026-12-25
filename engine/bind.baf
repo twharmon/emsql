@@ -681,6 +681,8 @@ fn node_text(n *Node, base i64) str {
 			out = "NOT " + out
 		}
 		return out
+	case .param(i):
+		return "$" + strconv.itoa(i)
 	default:
 		return "?"
 	}
@@ -1031,8 +1033,295 @@ fn (b *Binder) core(c *sql.Core, order []sql.OrderTerm, has_limit bool, outer *S
 		core.order = append(core.order, key)
 	}
 	core.slots = s.slots
+	var pruned bool
+	where, pruned = prune_where(where)
+	if pruned {
+		recompute_needed(s, core, where)
+	}
 	try plan_joins(core, s, where, has_limit)
 	return core, columns, s.is_correlated, nil
+}
+
+fn nodes_equal(a *Node, b *Node) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.kind != b.kind {
+		return false
+	}
+	switch a.op {
+	case .constant(av):
+		switch b.op {
+		case .constant(bv):
+			return av.type_of() == bv.type_of() && types.compare(av, bv) == 0
+		default:
+			return false
+		}
+	case .slot(ai):
+		switch b.op {
+		case .slot(bi):
+			return ai == bi
+		default:
+			return false
+		}
+	case .outer(ao):
+		switch b.op {
+		case .outer(bo):
+			return ao.depth == bo.depth && ao.slot == bo.slot
+		default:
+			return false
+		}
+	case .param(ai):
+		switch b.op {
+		case .param(bi):
+			return ai == bi
+		default:
+			return false
+		}
+	case .null_test(an):
+		switch b.op {
+		case .null_test(bn):
+			return an.is_negated == bn.is_negated && nodes_equal(an.value, bn.value)
+		default:
+			return false
+		}
+	case .invert(ax):
+		switch b.op {
+		case .invert(bx):
+			return nodes_equal(ax, bx)
+		default:
+			return false
+		}
+	case .compare(ac):
+		switch b.op {
+		case .compare(bc):
+			if ac.op == bc.op && nodes_equal(ac.left, bc.left) && nodes_equal(ac.right, bc.right) {
+				return true
+			}
+			return ac.op == flip(bc.op) && nodes_equal(ac.left, bc.right) && nodes_equal(ac.right, bc.left)
+		default:
+			return false
+		}
+	case .same(ac):
+		switch b.op {
+		case .same(bc):
+			if ac.op != bc.op {
+				return false
+			}
+			if nodes_equal(ac.left, bc.left) && nodes_equal(ac.right, bc.right) {
+				return true
+			}
+			return nodes_equal(ac.left, bc.right) && nodes_equal(ac.right, bc.left)
+		default:
+			return false
+		}
+	case .all_of(ap):
+		switch b.op {
+		case .all_of(bp):
+			return nodes_equal(ap.left, bp.left) && nodes_equal(ap.right, bp.right)
+		default:
+			return false
+		}
+	case .any_of(ap):
+		switch b.op {
+		case .any_of(bp):
+			return nodes_equal(ap.left, bp.left) && nodes_equal(ap.right, bp.right)
+		default:
+			return false
+		}
+	case .in_list(al):
+		switch b.op {
+		case .in_list(bl):
+			if al.is_negated != bl.is_negated || len(al.items) != len(bl.items) || !nodes_equal(al.value, bl.value) {
+				return false
+			}
+			for i := range len(al.items) {
+				if !nodes_equal(al.items[i], bl.items[i]) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	case .like(al):
+		switch b.op {
+		case .like(bl):
+			return al.is_negated == bl.is_negated && al.any_case == bl.any_case && nodes_equal(al.value, bl.value) && nodes_equal(al.pattern, bl.pattern) && nodes_equal(al.escape, bl.escape)
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+// Whether evaluating n cannot raise a runtime error or have side effects.
+fn can_prune_expr(n *Node) bool {
+	if n == nil {
+		return true
+	}
+	switch n.op {
+	case .constant, .slot, .outer, .param:
+		return true
+	case .null_test(t):
+		return can_prune_expr(t.value)
+	case .invert(x):
+		return can_prune_expr(x)
+	case .all_of(p):
+		return can_prune_expr(p.left) && can_prune_expr(p.right)
+	case .any_of(p):
+		return can_prune_expr(p.left) && can_prune_expr(p.right)
+	case .compare(c):
+		return can_prune_expr(c.left) && can_prune_expr(c.right)
+	case .same(c):
+		return can_prune_expr(c.left) && can_prune_expr(c.right)
+	case .in_list(l):
+		if !can_prune_expr(l.value) {
+			return false
+		}
+		for _, item := range l.items {
+			if !can_prune_expr(item) {
+				return false
+			}
+		}
+		return true
+	case .like(l):
+		return l.escape == nil && can_prune_expr(l.value) && can_prune_expr(l.pattern)
+	default:
+		return false
+	}
+}
+
+// Whether all conjuncts of target are implied by other non-dropped items in where.
+fn implied_by_where(target *Node, where []*Node, skip i64, dropped []bool) bool {
+	switch target.op {
+	case .all_of(p):
+		return implied_by_where(p.left, where, skip, dropped) && implied_by_where(p.right, where, skip, dropped)
+	default:
+	}
+	for j, other := range where {
+		if j != skip && !dropped[j] && nodes_equal(target, other) {
+			return true
+		}
+	}
+	return false
+}
+
+// Whether any disjunct of n is implied by another non-dropped conjunct in where.
+fn disjunct_implied(n *Node, where []*Node, skip i64, dropped []bool) bool {
+	switch n.op {
+	case .any_of(p):
+		return disjunct_implied(p.left, where, skip, dropped) || disjunct_implied(p.right, where, skip, dropped)
+	default:
+		return implied_by_where(n, where, skip, dropped)
+	}
+}
+
+// Drops pure top-level OR conjuncts when one of their disjuncts is already
+// guaranteed TRUE by another conjunct: (A OR B) AND A -> A.
+fn prune_where(where []*Node) ([]*Node, bool) {
+	if len(where) < 2 {
+		return where, false
+	}
+	var dropped []bool
+	pruned := false
+	for i, w := range where {
+		switch w.op {
+		case .any_of:
+		default:
+			continue
+		}
+		if !can_prune_expr(w) {
+			continue
+		}
+		if dropped == nil {
+			dropped = make([]bool, len(where))
+		}
+		if disjunct_implied(w, where, i, dropped) {
+			dropped[i] = true
+			pruned = true
+		}
+	}
+	if !pruned {
+		return where, false
+	}
+	out := make([]*Node, 0, len(where))
+	for i, w := range where {
+		if !dropped[i] {
+			out = append(out, w)
+		}
+	}
+	return out, true
+}
+
+// Recomputes src.needed for every source in s after WHERE pruning drops column uses.
+fn recompute_needed(s *Scope, core *CorePlan, where []*Node) void {
+	for _, src := range s.sources {
+		for i := range len(src.needed) {
+			src.needed[i] = false
+		}
+	}
+	mark := (n *Node) void => {
+		if n == nil {
+			return
+		}
+		walk(n, x => {
+			switch x.op {
+			case .slot(slot):
+				for _, src := range s.sources {
+					if slot >= src.base && slot < src.base + len(src.columns) {
+						src.needed[slot - src.base] = true
+						break
+					}
+				}
+			case .in_query(q):
+				mark_mask(s.sources, q.mask)
+			case .exists(q):
+				mark_mask(s.sources, q.mask)
+			case .scalar(q):
+				mark_mask(s.sources, q.mask)
+			default:
+			}
+		})
+	}
+	for _, w := range where {
+		mark(w)
+	}
+	for _, src := range s.sources {
+		for _, on := range src.on {
+			mark(on)
+		}
+	}
+	for _, item := range core.items {
+		mark(item)
+	}
+	mark(core.having)
+	for _, key := range core.order {
+		mark(key.node)
+	}
+	if core.grouping != nil {
+		for _, k := range core.grouping.keys {
+			mark(k.node)
+		}
+		for _, call := range core.grouping.calls {
+			mark(call.arg)
+			mark(call.separator)
+		}
+	}
+}
+
+fn mark_mask(sources []*Source, mask u64) void {
+	if mask == 0 {
+		return
+	}
+	for i, src := range sources {
+		if mask & (u64(1) << u64(i)) != 0 {
+			for j := range len(src.needed) {
+				src.needed[j] = true
+			}
+		}
+	}
 }
 
 fn (b *Binder) values(c *sql.Core, order []sql.OrderTerm, s *Scope) (*CorePlan, []OutputColumn, bool, error) {

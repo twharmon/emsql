@@ -390,15 +390,19 @@ fn scan_other<T>(dst *T, v Value, column str) error {
 	}
 }
 
+const inline_scan_fields i64 = 16
+
 // Reads rows into values of type T. One column fills the structs that stand for one value.
 type Scanner<T> struct {
 	columns []str
-	places  []i64 // for each field its result column, or -1
+	places  [inline_scan_fields]i64 // for each field its result column, or -1
+	more    []i64 // overflow for structs with > inline_scan_fields fields
 }
 
 fn new_scanner<T>(rows *engine.Rows) (Scanner<T>, error) {
 	s := Scanner<T>{columns: rows.names}
 	comptime if is_struct<T>() && !is_same<T, time.Time>() && !is_same<T, Decimal>() && !is_same<T, time.Date>() && !is_same<T, uuid.UUID>() && !is_same<T, json.Value>() {
+		i := 0
 		comptime for f := range fields_of<T>() {
 			name := f.name
 			comptime if f.has_attr<Column>() {
@@ -406,12 +410,21 @@ fn new_scanner<T>(rows *engine.Rows) (Scanner<T>, error) {
 			}
 			at := -1
 			if name != "-" {
-				at = find_column(s.columns, name)
+				if i < len(s.columns) && s.columns[i] == name {
+					at = i
+				} else {
+					at = find_column(s.columns, name)
+				}
 				if at < 0 {
 					return s, dberr.new(.schema, "the result has no column " + name + ", which the struct wants")
 				}
 			}
-			s.places = append(s.places, at)
+			if i < inline_scan_fields {
+				s.places[i] = at
+			} else {
+				s.more = append(s.more, at)
+			}
+			i++
 		}
 	} else {
 		if len(s.columns) != 1 {
@@ -425,8 +438,14 @@ fn (s *Scanner<T>) scan(dst *T, row []Value) error {
 	comptime if is_struct<T>() && !is_same<T, time.Time>() && !is_same<T, Decimal>() && !is_same<T, time.Date>() && !is_same<T, uuid.UUID>() && !is_same<T, json.Value>() {
 		i := 0
 		comptime for f := range fields_of<T>() {
-			if s.places[i] >= 0 {
-				try scan_value(f.ptr(dst), &row[s.places[i]], s.columns[s.places[i]])
+			var at i64
+			if i < inline_scan_fields {
+				at = s.places[i]
+			} else {
+				at = s.more[i - inline_scan_fields]
+			}
+			if at >= 0 {
+				try scan_value(f.ptr(dst), &row[at], s.columns[at])
 			}
 			i++
 		}
@@ -485,15 +504,22 @@ pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 		rows.close()
 		return out, err
 	} else {
-		defer rows.close()
-		s := try new_scanner<T>(rows)
+		s := new_scanner<T>(rows) catch err {
+			rows.close()
+			return out, err
+		}
 		rows.reuse_rows()
-		row := try rows.next()
+		row := rows.next() catch err {
+			rows.close()
+			return out, err
+		}
 		if row == nil {
+			rows.close()
 			return out, dberr.new(.no_rows, "the query returned no rows")
 		}
-		try s.scan(&out, row)
-		return out, nil
+		err := s.scan(&out, row)
+		rows.close()
+		return out, err
 	}
 }
 

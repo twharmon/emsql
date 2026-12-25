@@ -29,8 +29,8 @@ fn test_dropped_pages_come_back_once(t *testing.T) void {
 	for _, other := range others {
 		t.assert(atomic.load(&other.data, atomic.acquire) != nil, "the others are still there")
 	}
-	t.assert(!page.in_ring, "the dropped page gave up its place")
+	t.assert(page.ring_slot == 0, "the dropped page gave up its place")
 	sh.admit(page, []u8{1})
-	t.assert(page.in_ring && atomic.load(&page.data, atomic.acquire) != nil, "it can come back")
+	t.assert(page.ring_slot > 0 && atomic.load(&page.data, atomic.acquire) != nil, "it can come back")
 	t.equal(len(sh.ring), sh.limit, "places in the ring")
 }

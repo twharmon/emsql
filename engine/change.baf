@@ -217,7 +217,27 @@ fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Exp
 		p.keys_only = true
 		copy(src.needed, needed)
 	}
-	p.is_single = !is_delete && len(p.core.levels) == 1 && p.core.levels[0].access.is_point && len(returning) == 0 && len(t.foreign_keys) == 0 && len(t.referenced_by) == 0
+	touches_fk := false
+	for _, c := range p.set {
+		for _, fk := range t.foreign_keys {
+			if has_column(fk.columns, c.column) {
+				touches_fk = true
+				break
+			}
+		}
+		if !touches_fk {
+			for _, fk := range t.referenced_by {
+				if has_column(fk.parent_columns, c.column) {
+					touches_fk = true
+					break
+				}
+			}
+		}
+		if touches_fk {
+			break
+		}
+	}
+	p.is_single = !is_delete && len(p.core.levels) == 1 && p.core.levels[0].access.is_point && len(returning) == 0 && !touches_fk
 	for _, c := range p.set {
 		if has_column(t.primary_key, c.column) {
 			p.changes_pk = true
@@ -875,9 +895,9 @@ fn (r *Run) insert_row(p *InsertPlan, values []types.Value, nodes []*Node, out *
 	}
 	row := r.row
 	if nodes != nil {
-		f := Frame{run: r}
+		r.frame = Frame{run: r}
 		for i, n := range nodes {
-			row[p.columns[i]] = try convert_for(try eval(n, &f), t, p.columns[i])
+			row[p.columns[i]] = try convert_for(try eval(n, &r.frame), t, p.columns[i])
 		}
 	} else {
 		for i, c := range p.columns {
@@ -885,7 +905,8 @@ fn (r *Run) insert_row(p *InsertPlan, values []types.Value, nodes []*Node, out *
 		}
 	}
 	for _, c := range p.defaults {
-		row[c] = try convert_for(try eval(t.columns[c].default_to, &Frame{run: r}), t, c)
+		r.frame = Frame{run: r}
+		row[c] = try convert_for(try eval(t.columns[c].default_to, &r.frame), t, c)
 	}
 	if id := t.identity; id >= 0 {
 		next := try r.next_identity(t)
@@ -1005,8 +1026,8 @@ fn (r *Run) direct_update(p *ChangePlan, out *Rows) error {
 	if cap(r.key) < 32 {
 		r.key = make([]u8, 0, 32)
 	}
-	f := Frame{run: r}
-	key, ok := try encode_point(r.key, t, &p.core.levels[0].access, &f)
+	r.frame = Frame{run: r}
+	key, ok := try encode_point(r.key, t, &p.core.levels[0].access, &r.frame)
 	r.key = key
 	if !ok {
 		return nil
@@ -1029,8 +1050,8 @@ fn (r *Run) direct_update(p *ChangePlan, out *Rows) error {
 	if hint.unlikely(n < len(t.columns)) {
 		try t.fill_missing(n, r.row)
 	}
-	f.regs = r.row
-	try set_values(t, p.set, r.row, &f, true)
+	r.frame.regs = r.row
+	try set_values(t, p.set, r.row, &r.frame, true)
 	for _, s := range p.set {
 		if t.columns[s.column].not_null && r.row[s.column].is_null() {
 			return column_error(.not_null, t, s.column, "cannot be NULL")

@@ -176,22 +176,43 @@ pub fn (db *DB) begin_write() (*Tx, error) {
 	return tx, nil
 }
 
+// Returns whether statement might be CHECKPOINT or VACUUM (or starts with a comment).
+fn may_be_admin_stmt(statement str) bool {
+	i := 0
+	for i < len(statement) {
+		c := statement[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			i++
+			continue
+		}
+		return c == 'c' || c == 'C' || c == 'v' || c == 'V' || c == '-' || c == '/'
+	}
+	return false
+}
+
 // Runs one statement in a write transaction of its own.
 pub fn (db *DB) exec(statement str, args ...any) (Result, error) {
 	var result Result
-	parsed := try sql.parse(statement)
-	switch parsed.statement {
-	case .checkpoint:
-		_ = try db.checkpoint()
-		return result, nil
-	case .vacuum:
-		return result, db.vacuum()
-	default:
+	if may_be_admin_stmt(statement) {
+		parsed := try sql.parse(statement)
+		switch parsed.statement {
+		case .checkpoint:
+			_ = try db.checkpoint()
+			return result, nil
+		case .vacuum:
+			return result, db.vacuum()
+		default:
+		}
 	}
-	try db.write(tx => {
-		result = try tx.exec(statement, ...args)
-		return nil
-	})
+	if db.writing.get() {
+		return result, dberr.new(.misuse, "db.write inside db.write would wait for itself; use the transaction you have")
+	}
+	var tx Tx
+	try db.db.begin_into(&tx.txn, true)
+	defer tx.rollback()
+	result = try tx.exec(statement, ...args)
+	try task.check_canceled()
+	try tx.commit()
 	return result, nil
 }
 

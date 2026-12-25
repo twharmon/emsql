@@ -69,6 +69,9 @@ fn (g *Gate) release() void {
 	next := g.queue[0]
 	g.queue[0] = nil
 	g.queue = g.queue[1:]
+	if len(g.queue) == 0 {
+		g.queue = g.queue[:0]
+	}
 	next.granted = true
 	g.mu.unlock()
 	_, _ = next.turn.try_send(true)

@@ -144,6 +144,8 @@ pub fn (p *Pager) begin_read() (*Tx, error) {
 	return tx, nil
 }
 
+var empty_changes Changes
+
 // Like begin_read, initializing an existing Tx in place.
 pub fn (p *Pager) begin_read_into(tx *Tx) error {
 	*tx = Tx{pager: p, started: time.monotonic_now()}
@@ -154,6 +156,7 @@ pub fn (p *Pager) begin_read_into(tx *Tx) error {
 		list.mu.unlock()
 		return closed_error()
 	}
+	atomic.store(&list.count, list.count + 1, atomic.relaxed)
 	tx.take_snapshot()
 	tx.list = list
 	tx.next = list.first
@@ -195,7 +198,17 @@ pub fn (p *Pager) begin_write_into(tx *Tx) error {
 		p.gate.release()
 		return p.broken
 	}
-	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: &Changes{statement: 1}}
+	ch := p.spare_changes
+	if ch == nil {
+		ch = &Changes{}
+	} else {
+		p.spare_changes = nil
+	}
+	ch.statement = 1
+	ch.is_alone = false
+	ch.path_root = 0
+	ch.append_root = 0
+	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: ch}
 	tx.take_snapshot()
 	tx.changes.saved_meta = tx.meta
 	return nil
@@ -221,7 +234,12 @@ fn (tx *Tx) finish() void {
 	tx.is_done = true
 	tx.upper = nil
 	if tx.is_writable {
-		tx.changes = &Changes{}
+		ch := tx.changes
+		tx.changes = &empty_changes
+		if ch != nil && ch != &empty_changes {
+			ch.reset_for_reuse()
+			tx.pager.spare_changes = ch
+		}
 		tx.pager.gate.release()
 		return
 	}
@@ -236,7 +254,37 @@ fn (tx *Tx) finish() void {
 	}
 	tx.prev = nil
 	tx.next = nil
+	atomic.store(&tx.list.count, tx.list.count - 1, atomic.relaxed)
 	tx.list.mu.unlock()
+}
+
+fn (c *Changes) reset_for_reuse() void {
+	for i := range c.small_count {
+		c.small_dirty[i] = {}
+	}
+	c.small_count = 0
+	c.chunks = nil
+	c.dirty_map = nil
+	c.dirty_count = 0
+	for i := range len(c.undo) {
+		c.undo[i] = {}
+	}
+	c.undo = c.undo[:0]
+	if cap(c.undo) > 256 {
+		c.undo = nil
+	}
+	c.saved = c.saved[:0]
+	if cap(c.saved) > 1 << 16 {
+		c.saved = nil
+	}
+	c.spare = nil
+	c.path = c.path[:0]
+	c.path_root = 0
+	c.append_root = 0
+	c.path_key = c.path_key[:0]
+	c.cells = nil
+	c.scratch = nil
+	c.both = nil
 }
 
 // Makes the changes durable and visible to later transactions. The transaction

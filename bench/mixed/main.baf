@@ -1,0 +1,207 @@
+//! Real-world mixed concurrent OLTP benchmark for emsql (see bench/mixed/run.py).
+//! Runs readers and writers concurrently against a multi-table schema with FKs and indexes.
+
+import (
+	"atomic"
+	"fmt"
+	"github.com/twharmon/emsql"
+	"os"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+type Post struct {
+	pub id     i64
+	pub author i64
+	pub views  i64
+	pub title  str
+}
+
+type FeedItem struct {
+	pub id     i64
+	pub title  str
+	pub views  i64
+	pub handle str
+}
+
+type PostSummary struct {
+	pub id    i64
+	pub title str
+	pub views i64
+}
+
+fn report_memory(name str) error {
+	for _, line := range strings.split(str(try os.read_file("/proc/self/status")), "\n") {
+		if strings.has_prefix(line, "VmHWM:") {
+			fmt.printf("memory %s\t%d\n", name, 1024 * (try strconv.parse_i64(strings.trim_space(line[6:len(line) - 2]), 10)))
+		}
+	}
+	return os.write_file("/proc/self/clear_refs", []u8("5"), 0)
+}
+
+fn next_rng(s *u64) u64 {
+	x := *s
+	x = x ^ x << 13
+	x = x ^ x >> 7
+	x = x ^ x << 17
+	*s = x
+	return x
+}
+
+fn seed_db(db *emsql.DB, users i64, posts i64) error {
+	try db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY, handle TEXT NOT NULL UNIQUE, score INTEGER NOT NULL)")
+	try db.exec("CREATE TABLE posts (id INTEGER PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), published BOOLEAN NOT NULL, views INTEGER NOT NULL, title TEXT NOT NULL)")
+	try db.exec("CREATE INDEX idx_posts_author ON posts (author)")
+	try db.exec("CREATE INDEX idx_posts_pub_views ON posts (published, views)")
+	return db.write(tx => {
+		for u := range users {
+			try tx.exec("INSERT INTO users (id, handle, score) VALUES ($1, $2, $3)", u, "user_" + strconv.itoa(u), u * 10)
+		}
+		for p := range posts {
+			author := p * 7919 % users
+			published := p % 5 != 0
+			views := p * 104729 % 50000
+			try tx.exec("INSERT INTO posts (id, author, published, views, title) VALUES ($1, $2, $3, $4, $5)", p, author, published, views, "post title number " + strconv.itoa(p))
+		}
+		return nil
+	})
+}
+
+fn run_reader_tx(db *emsql.DB, rng *u64, users i64, posts i64) error {
+	op := next_rng(rng) % 100
+	if op < 40 {
+		id := i64(next_rng(rng) % u64(posts))
+		return db.read(tx => {
+			_ = try emsql.query_one<Post>(tx, "SELECT id, author, views, title FROM posts WHERE id = $1", id)
+			return nil
+		})
+	}
+	if op < 65 {
+		author := i64(next_rng(rng) % u64(users))
+		return db.read(tx => {
+			n := 0
+			try for p := range emsql.query<PostSummary>(tx, "SELECT id, title, views FROM posts WHERE author = $1 LIMIT 10", author) {
+				n += p.views
+			}
+			if n < 0 {
+				fmt.println("")
+			}
+			return nil
+		})
+	}
+	if op < 85 {
+		min_views := i64(next_rng(rng) % 45000)
+		return db.read(tx => {
+			n := 0
+			try for item := range emsql.query<FeedItem>(tx, "SELECT p.id, p.title, p.views, u.handle FROM posts p JOIN users u ON u.id = p.author WHERE p.published = TRUE AND p.views >= $1 ORDER BY p.views DESC LIMIT 20", min_views) {
+				n += item.views
+			}
+			if n < 0 {
+				fmt.println("")
+			}
+			return nil
+		})
+	}
+	author := i64(next_rng(rng) % u64(users))
+	return db.read(tx => {
+		_ = try emsql.query_one<i64>(tx, "SELECT COUNT(*) FROM posts WHERE (published = TRUE OR author = $1) AND published = TRUE", author)
+		return nil
+	})
+}
+
+fn run_writer_tx(db *emsql.DB, rng *u64, users i64, posts i64, next_id *atomic.I64) error {
+	pid1 := i64(next_rng(rng) % u64(posts))
+	pid2 := i64(next_rng(rng) % u64(posts))
+	uid := i64(next_rng(rng) % u64(users))
+	new_id := next_id.add(1)
+	views := i64(next_rng(rng) % 50000)
+	return db.write(tx => {
+		try tx.exec("UPDATE posts SET title = $1 WHERE id = $2", "updated post title", pid1)
+		try tx.exec("UPDATE posts SET views = views + 1 WHERE id = $1", pid2)
+		try tx.exec("UPDATE users SET score = score + 1 WHERE id = $1", uid)
+		try tx.exec("INSERT INTO posts (id, author, published, views, title) VALUES ($1, $2, $3, $4, $5)", new_id, uid, true, views, "fresh post")
+		try tx.exec("DELETE FROM posts WHERE id = $1", new_id)
+		return nil
+	})
+}
+
+fn run_mixed(path str, label str, sync_mode emsql.SyncMode, users i64, posts i64, readers i64, writers i64, duration_ms i64, with_slow_reader bool) error {
+	db := try emsql.open_with(path, emsql.Options{sync: sync_mode})
+	defer db.close()
+	try seed_db(db, users, posts)
+	_ = try db.checkpoint()
+	try report_memory(label + " seed")
+
+	var stop atomic.Bool
+	var read_ops atomic.I64
+	var write_ops atomic.I64
+	var next_id atomic.I64
+	next_id.store(posts + 1000)
+
+	start := time.monotonic_now()
+	try task.scope(s => {
+		for r := range readers {
+			s.spawn(() error => {
+				rng := u64(0x9e3779b97f4a7c15 + u64(r + 1) * 1000003)
+				count := 0
+				for !stop.load() {
+					try run_reader_tx(db, &rng, users, posts)
+					count++
+				}
+				_ = read_ops.add(count)
+				return nil
+			})
+		}
+		for w := range writers {
+			s.spawn(() error => {
+				rng := u64(0x517cc1b727220a95 + u64(w + 1) * 999983)
+				count := 0
+				for !stop.load() {
+					try run_writer_tx(db, &rng, users, posts, &next_id)
+					count++
+				}
+				_ = write_ops.add(count)
+				return nil
+			})
+		}
+		if with_slow_reader {
+			s.spawn(() error => {
+				for !stop.load() {
+					try db.read(tx => {
+						_ = try emsql.query_one<i64>(tx, "SELECT SUM(views) FROM posts WHERE published = TRUE")
+						time.sleep(time.milliseconds(50))
+						return nil
+					})
+				}
+				return nil
+			})
+		}
+		time.sleep(time.milliseconds(duration_ms))
+		stop.store(true)
+		return nil
+	})
+	elapsed := time.monotonic_now() - start
+	fmt.printf("%s reads/s\t%d\n", label, read_ops.load() * 1000000000 / elapsed)
+	fmt.printf("%s writes/s\t%d\n", label, write_ops.load() * 1000000000 / elapsed)
+	stats := db.stats()
+	fmt.printf("%s wal_pages\t%d\n", label, stats.wal_pages)
+	try report_memory(label)
+	return nil
+}
+
+fn main() error {
+	dir := os.args()[1]
+	posts := try strconv.parse_i64(os.args()[2], 10)
+	duration_ms := try strconv.parse_i64(os.args()[3], 10)
+	users := posts / 20
+	if users < 100 {
+		users = 100
+	}
+	try run_mixed(dir + "/normal.db", "normal_6r2w", .normal, users, posts, 6, 2, duration_ms, false)
+	try run_mixed(dir + "/full.db", "full_6r2w", .full, users, posts, 6, 2, duration_ms, false)
+	try run_mixed(dir + "/writers.db", "normal_0r8w", .normal, users, posts, 0, 8, duration_ms, false)
+	try run_mixed(dir + "/mvcc.db", "mvcc_4r4w1s", .normal, users, posts, 4, 4, duration_ms, true)
+	return nil
+}

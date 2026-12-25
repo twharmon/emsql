@@ -22,11 +22,11 @@ type Cache struct {
 const shard_count i64 = 64
 
 type Cached struct {
-	no      u32
-	data    *u8 // first byte of the page, or nil when dropped; accessed atomically
-	slot    *Slot // set when this is slot.main, so clock eviction checks slot.main_used
-	used    bool // accessed atomically
-	in_ring bool // of its shard, whose lock guards this
+	no        u32
+	data      *u8 // first byte of the page, or nil when dropped; accessed atomically
+	slot      *Slot // set when this is slot.main, so clock eviction checks slot.main_used
+	used      bool // accessed atomically
+	ring_slot i32 // 1-based index into its shard's ring, or 0 if not in ring; shard lock guards this
 }
 
 type Version struct {
@@ -93,8 +93,12 @@ fn (c *Cache) find(no u32, mark u32) (u32, *Cached) {
 	if s == nil {
 		return 0, nil
 	}
+	return find_in_slot(s, mark)
+}
+
+fn find_in_slot(s *Slot, mark u32) (u32, *Cached) {
 	if mark != 0 {
-		for v := atomic.load(&s.newest, atomic.acquire); v != nil; v = v.older {
+		for v := atomic.load(&s.newest, atomic.acquire); v != nil; v = atomic.load(&v.older, atomic.acquire) {
 			if v.frame <= mark {
 				return v.frame, v.page
 			}
@@ -133,11 +137,11 @@ fn (s *Shard) admit(c *Cached, data []u8) void {
 	if c.slot != nil && atomic.load(&c.slot.main, atomic.relaxed) == c {
 		atomic.store(&c.slot.main_data, ptr, atomic.release)
 	}
-	if c.in_ring {
-		return // It was dropped by `Cache.drop`.
+	if c.ring_slot > 0 {
+		return // Already in ring (dropped by `Cache.drop` or handed off from superseded version).
 	}
-	c.in_ring = true
 	if len(s.ring) < s.limit {
+		c.ring_slot = i32(len(s.ring) + 1)
 		s.ring = append(s.ring, c)
 		return
 	}
@@ -162,9 +166,10 @@ fn (s *Shard) admit(c *Cached, data []u8) void {
 	}
 	victim := s.ring[s.hand]
 	s.ring[s.hand] = c
+	c.ring_slot = i32(s.hand + 1)
 	s.hand = (s.hand + 1) % len(s.ring)
 	atomic.store(&victim.data, nil, atomic.release)
-	victim.in_ring = false
+	victim.ring_slot = 0
 	slot := victim.slot
 	if slot == nil {
 		slot = s.cache.slot(victim.no)
@@ -198,17 +203,109 @@ fn (c *Cache) drop(no u32, mark u32) void {
 fn (s *Shard) add_version(no u32, frame u32, data []u8) void {
 	page := &Cached{no: no}
 	slot := s.slot(no)
-	atomic.store(&slot.newest, &Version{frame: frame, page: page, older: atomic.load(&slot.newest, atomic.relaxed)}, atomic.release)
+	old := atomic.load(&slot.newest, atomic.relaxed)
+	if old != nil && data != nil && atomic.load(&slot.main, atomic.relaxed) != old.page {
+		// Release the superseded WAL version's buffer and reuse its ring slot so hot
+		// pages do not fill the cache with dead versions; older readers read from WAL.
+		atomic.store(&old.page.data, nil, atomic.release)
+		if old.page.ring_slot > 0 {
+			idx := i64(old.page.ring_slot - 1)
+			old.page.ring_slot = 0
+			page.ring_slot = i32(idx + 1)
+			s.ring[idx] = page
+		}
+	}
+	atomic.store(&slot.newest, &Version{frame: frame, page: page, older: old}, atomic.release)
 	if data != nil {
 		s.admit(page, data)
 	}
 }
 
+fn (s *Shard) remove_from_ring(c *Cached) void {
+	if c.ring_slot <= 0 {
+		return
+	}
+	idx := i64(c.ring_slot - 1)
+	last := len(s.ring) - 1
+	if idx != last {
+		moved := s.ring[last]
+		s.ring[idx] = moved
+		moved.ring_slot = i32(idx + 1)
+	}
+	s.ring[last] = nil
+	s.ring = s.ring[:last]
+	if s.hand >= len(s.ring) {
+		s.hand = 0
+	}
+	c.ring_slot = 0
+}
+
+// Releases cached buffers and ring slots of pruned Version nodes not backing slot.main.
+fn (s *Shard) drop_versions(v *Version, main *Cached) void {
+	for ; v != nil; v = atomic.load(&v.older, atomic.relaxed) {
+		if v.page != nil && v.page != main {
+			atomic.store(&v.page.data, nil, atomic.release)
+			s.remove_from_ring(v.page)
+		}
+	}
+}
+
 // Attaches cached as the database-file version of slot. The caller holds the shard lock.
-fn set_main(slot *Slot, cached *Cached) void {
+fn (s *Shard) set_main(slot *Slot, cached *Cached) void {
+	prev := atomic.load(&slot.main, atomic.relaxed)
+	if prev != nil && prev != cached {
+		prev.slot = nil
+		atomic.store(&prev.data, nil, atomic.release)
+		s.remove_from_ring(prev)
+	}
 	cached.slot = slot
 	atomic.store(&slot.main, cached, atomic.release)
 	atomic.store(&slot.main_data, atomic.load(&cached.data, atomic.relaxed), atomic.release)
+}
+
+// Drops WAL Version nodes at or below target after checkpointing them to the main
+// database file and updating slot.main. Every non-expired reader has mark >= target,
+// so any lookup falling past the remaining (> target) versions reads the same bytes
+// from slot.main or the database file.
+fn (c *Cache) prune_versions(target u32) void {
+	for i, shard := range c.shards {
+		shard.mu.lock()
+		for b := i; b < len(c.buckets); b += shard_count {
+			for s := atomic.load(&c.buckets[b], atomic.relaxed); s != nil; s = atomic.load(&s.next, atomic.relaxed) {
+				v := atomic.load(&s.newest, atomic.relaxed)
+				if v == nil {
+					continue
+				}
+				main := atomic.load(&s.main, atomic.relaxed)
+				if v.frame <= target {
+					atomic.store(&s.newest, nil, atomic.release)
+					shard.drop_versions(v, main)
+					if main == nil || atomic.load(&main.data, atomic.relaxed) == nil {
+						atomic.store(&s.main_data, nil, atomic.release)
+						atomic.store(&s.main, nil, atomic.release)
+						if main != nil {
+							main.slot = nil
+						}
+						shard.remove(s)
+					}
+					continue
+				}
+				for {
+					older := atomic.load(&v.older, atomic.relaxed)
+					if older == nil {
+						break
+					}
+					if older.frame <= target {
+						atomic.store(&v.older, nil, atomic.release)
+						shard.drop_versions(older, main)
+						break
+					}
+					v = older
+				}
+			}
+		}
+		shard.mu.unlock()
+	}
 }
 
 // Forgets all frames after every one of them was copied to the database file.
@@ -217,8 +314,12 @@ fn (c *Cache) clear_versions() void {
 		shard.mu.lock()
 		for b := i; b < len(c.buckets); b += shard_count {
 			for s := atomic.load(&c.buckets[b], atomic.relaxed); s != nil; s = atomic.load(&s.next, atomic.relaxed) {
+				v := atomic.load(&s.newest, atomic.relaxed)
 				atomic.store(&s.newest, nil, atomic.release)
 				main := atomic.load(&s.main, atomic.relaxed)
+				if v != nil {
+					shard.drop_versions(v, main)
+				}
 				if main == nil || atomic.load(&main.data, atomic.relaxed) == nil {
 					atomic.store(&s.main_data, nil, atomic.release)
 					atomic.store(&s.main, nil, atomic.release)

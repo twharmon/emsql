@@ -54,12 +54,15 @@ pub type Pager struct {
 	is_closed     bool
 
 	// Used only while holding the gate.
-	salt        u64
-	chain       u32
-	frame_pages []u32 // page number of each frame
-	frame_ends  []u32 // page count after the commit that a frame ends, or 0
-	has_header  bool // whether the log starts with a header for this salt
-	broken      error // set when the log is in an unknown state
+	salt                u64
+	chain               u32
+	frame_pages         []u32 // page number of each frame
+	frame_ends          []u32 // page count after the commit that a frame ends, or 0
+	last_checkpoint_try u32 // frames when checkpoint_locked last ran
+	has_header          bool // whether the log starts with a header for this salt
+	broken              error // set when the log is in an unknown state
+	wal_buf             []u8 // reusable buffer for WAL writes and checkpoint batching
+	spare_changes       *Changes // reusable Changes for the next write transaction
 }
 
 // State is what a transaction starts from. It is immutable.
@@ -79,7 +82,8 @@ type State struct {
 type Readers struct {
 	mu    sync.Mutex
 	first *Tx
-	_     [6]u64 // keeps two of them out of one cache line
+	count i64 // updated under mu; read atomically by has_readers()
+	_     [5]u64 // keeps two of them out of one cache line
 }
 
 const reader_lists i64 = 64
@@ -126,6 +130,11 @@ fn (p *Pager) close_files() void {
 	if p.wal != nil {
 		_ = p.wal.close()
 	}
+	p.cache = nil
+	p.frame_pages = nil
+	p.frame_ends = nil
+	p.wal_buf = nil
+	p.spare_changes = nil
 }
 
 fn (p *Pager) lock_file() error {
@@ -237,8 +246,10 @@ pub const catalog_root u32 = 2
 // Returns page no as of mark. tx is the reader, or nil. If it expired meanwhile,
 // this may be the wrong page.
 fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
-	if mark == 0 {
-		if s := p.cache.slot(no); s != nil {
+	var frame u32
+	var cached *Cached
+	if s := p.cache.slot(no); s != nil {
+		if mark == 0 || atomic.load(&s.newest, atomic.acquire) == nil {
 			if data := atomic.load(&s.main_data, atomic.acquire); data != nil {
 				if !atomic.load(&s.main_used, atomic.relaxed) {
 					atomic.store(&s.main_used, true, atomic.relaxed)
@@ -246,8 +257,8 @@ fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
 				return unsafe.slice_from<u8>(unsafe.ref_addr(data), p.page_size), nil
 			}
 		}
+		frame, cached = find_in_slot(s, mark)
 	}
-	frame, cached := p.cache.find(no, mark)
 	if cached != nil {
 		if data := atomic.load(&cached.data, atomic.acquire); data != nil {
 			// Storing it every time would make tasks compete for the cache line.
@@ -277,7 +288,7 @@ fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
 	if frame == 0 {
 		slot := sh.slot(no)
 		if atomic.load(&slot.main, atomic.relaxed) == nil {
-			set_main(slot, &Cached{no: no})
+			sh.set_main(slot, &Cached{no: no})
 		}
 		cached = atomic.load(&slot.main, atomic.relaxed)
 	} else {
@@ -311,15 +322,11 @@ fn (p *Pager) read_raw(no u32, frame u32, page []u8) error {
 	return check_layout(page, no)
 }
 
-// Copies committed frames to the database file, as far as open read transactions
-// allow. Returns whether the file has everything. The caller holds the gate.
-fn (p *Pager) checkpoint_locked() (bool, error) {
-	s := p.state.load()
+// Returns the highest frame that can be copied to the database file without
+// overwriting a page an active read transaction still needs.
+fn (p *Pager) checkpoint_target(s *State, is_big bool, now i64) u32 {
 	total := s.frames
-	from := s.backfilled
 	target := total
-	is_big := i64(total) * (p.page_size + frame_header) > p.opts.max_wal_bytes
-	now := time.monotonic_now()
 	for _, list := range p.readers {
 		list.mu.lock()
 		for r := list.first; r != nil; r = r.next {
@@ -344,15 +351,11 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 		}
 		list.mu.unlock()
 	}
-	if target <= from {
-		return from == total, nil
-	}
-	if p.opts.sync == .normal {
-		p.wal.datasync() catch err {
-			return false, io_error(err, "sync the log")
-		}
-	}
+	return target
+}
 
+// Copies the latest version of each page modified in [from, target) to the database file.
+fn (p *Pager) write_checkpoint_range(from u32, target u32) (u32, error) {
 	seen := make(map[u32]bool)
 	pages := []u32{}
 	end := p.frame_ends[target - 1]
@@ -364,23 +367,92 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 		}
 	}
 	slices.sort(pages)
-	buf := make([]u8, p.page_size)
-	for _, no := range pages {
-		frame, cached := p.cache.find(no, target)
-		data := buf
-		known := atomic.load(&cached.data, atomic.acquire)
-		if known != nil {
-			data = unsafe.slice_from<u8>(unsafe.ref_addr(known), p.page_size)
+	var buf []u8
+	for i := 0; i < len(pages); {
+		// Batch contiguous pages into a single write_at call when there are several.
+		run_end := i + 1
+		for run_end < len(pages) && run_end - i < write_batch && pages[run_end] == pages[run_end - 1] + 1 {
+			run_end++
+		}
+		run_len := run_end - i
+		if run_len == 1 {
+			no := pages[i]
+			frame, cached := p.cache.find(no, target)
+			var data []u8
+			if known := atomic.load(&cached.data, atomic.acquire); known != nil {
+				data = unsafe.slice_from<u8>(unsafe.ref_addr(known), p.page_size)
+			} else {
+				if buf == nil {
+					buf = make([]u8, p.page_size)
+				}
+				try p.read_raw(no, frame, buf)
+				data = buf
+			}
+			p.db.write_at(data, i64(no - 1) * p.page_size) catch err {
+				return 0, io_error(err, "write " + page_name(no))
+			}
+			sh := p.cache.shard(no)
+			sh.mu.lock()
+			sh.set_main(sh.slot(no), cached)
+			sh.mu.unlock()
 		} else {
-			try p.read_raw(no, frame, buf)
+			need := run_len * p.page_size
+			if len(p.wal_buf) < need {
+				p.wal_buf = make([]u8, need)
+			}
+			out := p.wal_buf[:need]
+			for j := range run_len {
+				no := pages[i + j]
+				frame, cached := p.cache.find(no, target)
+				dst := out[j * p.page_size:(j + 1) * p.page_size]
+				if known := atomic.load(&cached.data, atomic.acquire); known != nil {
+					copy(dst, unsafe.slice_from<u8>(unsafe.ref_addr(known), p.page_size))
+				} else {
+					try p.read_raw(no, frame, dst)
+				}
+			}
+			p.db.write_at(out, i64(pages[i] - 1) * p.page_size) catch err {
+				return 0, io_error(err, "write " + page_name(pages[i]))
+			}
+			for j := range run_len {
+				no := pages[i + j]
+				_, cached := p.cache.find(no, target)
+				sh := p.cache.shard(no)
+				sh.mu.lock()
+				sh.set_main(sh.slot(no), cached)
+				sh.mu.unlock()
+			}
 		}
-		p.db.write_at(data, i64(no - 1) * p.page_size) catch err {
-			return false, io_error(err, "write " + page_name(no))
+		i = run_end
+	}
+	return end, nil
+}
+
+// Copies committed frames to the database file, as far as open read transactions
+// allow. Returns whether the file has everything. The caller holds the gate.
+fn (p *Pager) checkpoint_locked() (bool, error) {
+	s := p.state.load()
+	total := s.frames
+	from := s.backfilled
+	is_big := i64(total) * (p.page_size + frame_header) > p.opts.max_wal_bytes
+	target := p.checkpoint_target(s, is_big, time.monotonic_now())
+	if target <= from {
+		return from == total, nil
+	}
+	if p.opts.sync == .normal {
+		p.wal.datasync() catch err {
+			return false, io_error(err, "sync the log")
 		}
-		sh := p.cache.shard(no)
-		sh.mu.lock()
-		set_main(sh.slot(no), cached)
-		sh.mu.unlock()
+	}
+	end := try p.write_checkpoint_range(from, target)
+	// Brief readers that held an older frame often finish while we were writing;
+	// check once more before datasync so a single sync can complete the backfill.
+	if target < total {
+		next_target := p.checkpoint_target(s, is_big, time.monotonic_now())
+		if next_target > target {
+			end = try p.write_checkpoint_range(target, next_target)
+			target = next_target
+		}
 	}
 	size := p.db.size() catch err {
 		return false, io_error(err, "size of " + p.path)
@@ -396,6 +468,7 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 		}
 	}
 	p.state.store(&State{meta: s.meta, frames: total, backfilled: target, generation: s.generation})
+	p.cache.prune_versions(target)
 	return target == total, nil
 }
 
@@ -418,10 +491,7 @@ pub fn (p *Pager) checkpoint() (bool, error) {
 
 fn (p *Pager) has_readers() bool {
 	for _, list := range p.readers {
-		list.mu.lock()
-		is_used := list.first != nil
-		list.mu.unlock()
-		if is_used {
+		if atomic.load(&list.count, atomic.relaxed) != 0 {
 			return true
 		}
 	}

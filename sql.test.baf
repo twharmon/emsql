@@ -260,6 +260,16 @@ fn test_count_range(t *testing.T) void {
 		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE published = $1", true), "SEARCH posts USING COVERING INDEX by_pub_views (published=?) COUNT")
 		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE id = $1", 1), "SEARCH posts USING PRIMARY KEY (id=?) COUNT")
 		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE tag = 'row'"), "SCAN posts")
+		// Redundant OR disjuncts implied by another conjunct are pruned so covering-index COUNT activates.
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE (published = TRUE OR tag = $1) AND published = TRUE", "other"), "SEARCH posts USING COVERING INDEX by_pub_views (published=?) COUNT")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $1", true, "other"), "SEARCH posts USING COVERING INDEX by_pub_views (published=?) COUNT")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", false, "other", true), "SEARCH posts USING INDEX by_pub_views (published=?)")
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = TRUE OR tag = $1) AND published = TRUE", "other"), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $1", true, "other"), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", false, "row", true), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", false, "missing", true), 0)
+		_, div_err := query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (1 / 0 = 1 OR published = TRUE) AND published = TRUE")
+		fails(t, div_err, err_out_of_range(), "")
 
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts"), 2000)
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", true), 1600)

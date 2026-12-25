@@ -68,7 +68,14 @@ pub fn open_database(path str, opts storage.Options) (*Database, error) {
 }
 
 pub fn (db *Database) close() error {
-	return db.pager.close()
+	try db.pager.close()
+	for i := range len(db.kept) {
+		atomic.store(&db.kept[i], nil, atomic.relaxed)
+	}
+	db.mu.lock()
+	db.prepared = nil
+	db.mu.unlock()
+	return nil
 }
 
 pub fn (db *Database) checkpoint() (bool, error) {
@@ -337,6 +344,7 @@ pub fn (x *Txn) give_back(r *Run) void {
 	if k == nil {
 		return
 	}
+	r.frame = {}
 	if r.core != nil {
 		r.core.reset()
 	}

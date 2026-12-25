@@ -1,6 +1,7 @@
 import (
 	"crypto/rand"
 	"hash/crc32"
+	"time"
 )
 
 // The log is a header and then frames, each a frame header and a page.
@@ -129,21 +130,47 @@ fn (p *Pager) restart_wal() void {
 	if s.frames == 0 || s.backfilled != s.frames {
 		return
 	}
-	for _, list := range p.readers {
+	deadline := i64(0)
+	for {
 		is_needed := false
-		list.mu.lock()
-		for r := list.first; r != nil; r = r.next {
-			is_needed = is_needed || r.read_mark != 0 && !r.expired()
+		has_old := false
+		now := time.monotonic_now()
+		for _, list := range p.readers {
+			list.mu.lock()
+			for r := list.first; r != nil; r = r.next {
+				if r.read_mark != 0 && !r.expired() {
+					is_needed = true
+					if now - r.started > 2 * time.millisecond {
+						has_old = true
+					}
+				}
+			}
+			list.mu.unlock()
+			if has_old {
+				return
+			}
 		}
-		list.mu.unlock()
-		if is_needed {
+		if !is_needed {
+			break
+		}
+		// Since backfilled == frames, no new reader can acquire read_mark != 0.
+		// Briefly wait for in-flight short queries to finish so the WAL resets
+		// instead of growing unboundedly under continuous read traffic.
+		if i64(s.frames) < p.opts.checkpoint_pages {
 			return
 		}
+		if deadline == 0 {
+			deadline = now + 500 * time.microsecond
+		} else if now >= deadline {
+			return
+		}
+		time.sleep(time.microseconds(10))
 	}
 	p.cache.clear_versions()
 	p.state.store(&State{meta: s.meta, generation: s.generation + 1})
 	p.frame_pages = p.frame_pages[:0]
 	p.frame_ends = p.frame_ends[:0]
+	p.last_checkpoint_try = 0
 	p.has_header = false
 	p.salt = rand.next_u64()
 	p.chain = 0
@@ -151,15 +178,18 @@ fn (p *Pager) restart_wal() void {
 
 fn (p *Pager) write_wal_header() error {
 	size := try p.wal.size()
-	b := make([]u8, wal_header)
-	copy(b, wal_magic)
-	put_u32(b, 8, u32(p.page_size))
-	put_u32(b, 12, p.state.load().meta.page_count)
-	put_u64(b, 16, p.db_id)
-	put_u64(b, 24, p.salt)
-	put_u32(b, 32, crc32.checksum(b[:32], p.crc))
-	try p.wal.write_at(b, 0)
-	if p.opts.sync != .off {
+	var b [wal_header]u8
+	copy(b[:], wal_magic)
+	put_u32(b[:], 8, u32(p.page_size))
+	put_u32(b[:], 12, p.state.load().meta.page_count)
+	put_u64(b[:], 16, p.db_id)
+	put_u64(b[:], 24, p.salt)
+	put_u32(b[:], 32, crc32.checksum(b[:32], p.crc))
+	try p.wal.write_at(b[:], 0)
+	most := p.frame_offset(1) + 2 * p.opts.checkpoint_pages * (p.page_size + frame_header)
+	// In full sync, every header is durable before frames follow. In normal sync,
+	// only creating the file or truncating an oversized log needs a sync here.
+	if p.opts.sync == .full || p.opts.sync == .normal && (size == 0 || size > most) {
 		try p.wal.datasync()
 		if size == 0 {
 			try p.vfs.sync_parent(p.wal_path())
@@ -171,7 +201,6 @@ fn (p *Pager) write_wal_header() error {
 	// database is closed. What is usual stays, so that the log can be written over.
 	// Before the new header is durable, this could cut a commit from a log that
 	// still counts, and recovery would undo it.
-	most := p.frame_offset(1) + 2 * p.opts.checkpoint_pages * (p.page_size + frame_header)
 	if size > most {
 		// If this fails, the log only stays large.
 		p.wal.truncate(most) catch {}
@@ -200,7 +229,11 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
 	if total < batch {
 		batch = total
 	}
-	buf := make([]u8, batch * step)
+	need := batch * step
+	if len(p.wal_buf) < need {
+		p.wal_buf = make([]u8, need)
+	}
+	buf := p.wal_buf[:need]
 	for start := 0; start < total; start += batch {
 		n := total - start
 		if n > batch {
@@ -245,7 +278,14 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
 	}
 	frames := old.frames + u32(total)
 	p.state.store(&State{meta: meta, frames: frames, backfilled: old.backfilled, generation: old.generation})
+	should_checkpoint := false
 	if i64(frames - old.backfilled) >= p.opts.checkpoint_pages {
+		should_checkpoint = p.last_checkpoint_try == 0 || i64(frames - p.last_checkpoint_try) >= p.opts.checkpoint_pages || !p.has_readers()
+	} else if i64(frames) >= p.opts.checkpoint_pages && old.backfilled < frames && !p.has_readers() {
+		should_checkpoint = true
+	}
+	if should_checkpoint {
+		p.last_checkpoint_try = frames
 		// The commit is safe in the log. If this fails, a later checkpoint copies the same pages again.
 		_, _ = p.checkpoint_locked()
 	}

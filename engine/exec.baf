@@ -516,8 +516,8 @@ fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
 	if cap(r.key) < 32 {
 		r.key = make([]u8, 0, 32)
 	}
-	f := Frame{run: r}
-	key, ok := try encode_point(r.key, t, &l.access, &f)
+	r.frame = Frame{run: r}
+	key, ok := try encode_point(r.key, t, &l.access, &r.frame)
 	r.key = key
 	if !ok {
 		return nil
@@ -560,7 +560,7 @@ fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
 		out.single = row
 		return nil
 	}
-	f.regs = r.regs
+	r.frame.regs = r.regs
 	for i, item := range c.items {
 		if at := slot_of(item); at >= 0 {
 			switch r.regs[at] {
@@ -573,7 +573,7 @@ fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
 			default:
 			}
 		}
-		v := eval(item, &f) catch err {
+		v := eval(item, &r.frame) catch err {
 			for j := range last {
 				r.regs[j] = .null
 			}
