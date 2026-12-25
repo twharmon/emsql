@@ -1,7 +1,7 @@
 # Baf problems
 
 Bugs and limits of Baf found while building emsql. Everything here was reproduced with small programs outside emsql, on
-Baf 0.0.22, Linux x86-64 (Ryzen 7 7840HS, 8 cores). Remove an entry when Baf fixes it, along with the workaround here.
+Baf 0.0.23, Linux x86-64 (Ryzen 7 7840HS, 8 cores). Remove an entry when Baf fixes it, along with the workaround here.
 
 No open entry is a bug that gives wrong results.
 
@@ -12,13 +12,15 @@ number of allocations shared among the tasks:
 
 | `make([]*Node, n)` | 1 task | 2 | 4 | 8 |
 |---|---|---|---|---|
-| 16 bytes | 103 | 152 | 306 | 446 |
-| 64 bytes | 94 | 162 | 233 | 314 |
-| 128 bytes | 77 | 115 | 175 | 221 |
-| 1024 bytes | 27 | 29 | 28 | 24 |
-| 4096 bytes | 7 | 6 | 4 | 3 |
+| 16 bytes | 88 | 158 | 265 | 390 |
+| 64 bytes | 91 | 147 | 224 | 319 |
+| 128 bytes | 78 | 118 | 171 | 214 |
+| 1024 bytes | 26 | 29 | 28 | 23 |
+| 4096 bytes | 9.3 | 9.2 | 5.7 | 5.6 |
 
-From 1 KiB on, more tasks bring nothing, and with 4 KiB 8 tasks do less than half of what one does.
+From 1 KiB on, more tasks bring nothing, and with 4 KiB 8 tasks do less than one does. The last row is from a program that
+allocates nothing else. After the other sizes in the same process, 2 and 4 tasks reach only 2 and 1 million, less than on
+0.0.22 (5 to 8 and 4). Why is not known.
 
 **In emsql:** not a reason why it trails SQLite in C. A copy of the runtime that counts allocations by size showed, on
 0.0.20 and before emsql made fewer of them:
@@ -42,12 +44,12 @@ The same program with 4096 bytes and one task:
 
 | Goal | Allocations per second |
 |---|---|
-| 100 (the default) | 7 million |
-| 300 | less than 1 million |
-| 1000 | less than 1 million |
+| 100 (the default) | 9.3 million |
+| 300 | 6.1 million |
+| 1000 | 2.4 million |
 
-A higher goal should trade memory for speed. More than half of the CPU time is spent in the kernel, so it is probably the
-cost of touching new memory instead of reusing what is in the CPU's cache.
+0.0.23 fixed most of this: before, goals of 300 and 1000 gave 1 million or less. A higher goal should trade memory for speed.
+What is left is probably the cost of touching new memory instead of reusing what is in the CPU's cache.
 
 **In emsql:** nothing, as it leaves the goal alone.
 
@@ -73,21 +75,3 @@ Adding up a tree without names takes 2.3 ns per node, and 1.7 ns with the last p
 
 **In emsql:** the larger cases of the evaluator are functions with `@hint.no_inline()`. Without the marks, scans and sorts are
 about 5 % slower, though reads by key are a little faster. Those that make errors have `@hint.cold()`.
-
-## 4. Buffers of 4 KiB and more take up to half as much memory again
-
-A program that keeps 64 MiB of buffers of one size, and asks `gc.footprint()` after `gc.collect()`:
-
-| `make([]u8, n)` | Committed for 64 MiB |
-|---|---|
-| 3936 bytes | 67 MiB |
-| 4096 bytes | 86 MiB |
-| 8192 bytes | 96 MiB |
-| 16384 bytes | 80 MiB |
-| 65536 bytes | 68 MiB |
-
-A span has 16 KiB with its header, so only three buffers of 4096 bytes fit, and the rest is lost. Larger buffers seem to
-get their header in front, which costs one more page of the kernel each. Powers of 2 are the usual sizes of buffers.
-
-**In emsql:** pages have 4096 bytes unless `Options` says otherwise, so a quarter of the memory for them is lost. Pages of
-8192 bytes would lose a third.
