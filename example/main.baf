@@ -1,7 +1,7 @@
 //! Creates a small database, changes it and reads it.
 
 import (
-	"emsql"
+	"github.com/twharmon/emsql"
 	"errors"
 	"fmt"
 	"time"

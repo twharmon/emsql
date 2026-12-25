@@ -1,6 +1,6 @@
 import (
 	"bytes"
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"hint"
 	"slices"
 	"strconv"

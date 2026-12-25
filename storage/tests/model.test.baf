@@ -1,7 +1,7 @@
 import (
-	"emsql/dberr"
-	"emsql/storage"
-	"emsql/storage/simfs"
+	"github.com/twharmon/emsql/dberr"
+	"github.com/twharmon/emsql/storage"
+	"github.com/twharmon/emsql/storage/simfs"
 	"errors"
 	"fmt"
 	"slices"

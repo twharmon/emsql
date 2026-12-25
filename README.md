@@ -4,7 +4,7 @@ An embedded SQL database in pure Baf. A database is one file, or lives in memory
 
 ```baf
 import (
-	"emsql"
+	"github.com/twharmon/emsql"
 	"fmt"
 )
 
@@ -33,7 +33,8 @@ fn main() error {
 }
 ```
 
-[example/main.baf](example/main.baf) is a longer example. emsql needs Baf 0.0.23.
+Add it to a project with `baf get github.com/twharmon/emsql`. [example/main.baf](example/main.baf) is a longer example.
+emsql needs Baf 0.0.23.
 
 ## Using it
 

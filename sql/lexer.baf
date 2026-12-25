@@ -1,7 +1,7 @@
 //! The SQL parser.
 
 import (
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"encoding/hex"
 	"strconv"
 	"strings"

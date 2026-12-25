@@ -1,7 +1,7 @@
 //! The emsql half of the benchmark, see run.py. sqlite.c and go/main.go do the same work.
 
 import (
-	"emsql"
+	"github.com/twharmon/emsql"
 	"fmt"
 	"os"
 	"strconv"

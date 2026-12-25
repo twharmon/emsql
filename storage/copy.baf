@@ -1,5 +1,5 @@
 import (
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 )
 
 // Writes the snapshot of tx to a new database file at path, which must not exist.

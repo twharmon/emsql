@@ -1,8 +1,8 @@
 import (
 	"hint"
-	"emsql/dberr"
-	"emsql/engine"
-	"emsql/types"
+	"github.com/twharmon/emsql/dberr"
+	"github.com/twharmon/emsql/engine"
+	"github.com/twharmon/emsql/types"
 	"iter"
 	"encoding/json"
 	"strconv"

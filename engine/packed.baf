@@ -1,6 +1,6 @@
 import (
 	"crypto/rand"
-	"emsql/types"
+	"github.com/twharmon/emsql/types"
 	"hint"
 	"math"
 	"unsafe"

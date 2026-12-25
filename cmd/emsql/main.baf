@@ -2,8 +2,8 @@
 
 import (
 	"bufio"
-	"emsql"
-	"emsql/sql"
+	"github.com/twharmon/emsql"
+	"github.com/twharmon/emsql/sql"
 	"encoding/hex"
 	"errors"
 	"flag"

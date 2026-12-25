@@ -1,4 +1,4 @@
-import "emsql/dberr"
+import "github.com/twharmon/emsql/dberr"
 
 // Error is what every failed call returns. Get it with `errors.as<*emsql.Error>(err)`
 // to see which table, column or constraint it is about.

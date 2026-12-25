@@ -3,7 +3,7 @@
 
 import (
 	"bufio"
-	"emsql"
+	"github.com/twharmon/emsql"
 	"encoding/hex"
 	"encoding/json"
 	"io"

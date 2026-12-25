@@ -1,5 +1,5 @@
 import (
-	"emsql/storage/simfs"
+	"github.com/twharmon/emsql/storage/simfs"
 	"errors"
 	"os"
 	"strconv"

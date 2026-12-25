@@ -1,7 +1,7 @@
 import (
 	"atomic"
 	"task"
-	"emsql/storage"
+	"github.com/twharmon/emsql/storage"
 	"strings"
 	"testing"
 )

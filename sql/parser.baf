@@ -1,6 +1,6 @@
 import (
-	"emsql/dberr"
-	"emsql/types"
+	"github.com/twharmon/emsql/dberr"
+	"github.com/twharmon/emsql/types"
 	"strconv"
 	"strings"
 )

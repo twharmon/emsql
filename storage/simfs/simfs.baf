@@ -5,7 +5,7 @@
 //! the directory entry of a file whose parent was never synced may be gone.
 
 import (
-	"emsql/storage"
+	"github.com/twharmon/emsql/storage"
 	"errors"
 	"sync"
 )

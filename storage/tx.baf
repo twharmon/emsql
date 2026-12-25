@@ -1,6 +1,6 @@
 import (
 	"atomic"
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"slices"
 	"time"
 )

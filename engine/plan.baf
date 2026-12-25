@@ -1,5 +1,5 @@
 import (
-	"emsql/sql"
+	"github.com/twharmon/emsql/sql"
 	"strings"
 	"slices"
 )

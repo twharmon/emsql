@@ -1,7 +1,7 @@
 import (
 	"atomic"
 	"crypto/rand"
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"hash/crc32"
 	"slices"
 	"sync"

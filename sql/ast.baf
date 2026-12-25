@@ -1,5 +1,5 @@
 import (
-	"emsql/types"
+	"github.com/twharmon/emsql/types"
 )
 
 pub type Expr enum {

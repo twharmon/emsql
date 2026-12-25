@@ -1,6 +1,6 @@
 import (
-	"emsql/storage"
-	"emsql/types"
+	"github.com/twharmon/emsql/storage"
+	"github.com/twharmon/emsql/types"
 	"strings"
 	"testing"
 )

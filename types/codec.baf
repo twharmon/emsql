@@ -1,5 +1,5 @@
 import (
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"hint"
 	"math"
 	"unsafe"

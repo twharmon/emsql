@@ -1,7 +1,7 @@
 //! Tests of the storage engine against a model, with simulated crashes.
 
 import (
-	"emsql/storage"
+	"github.com/twharmon/emsql/storage"
 )
 
 pub fn options(vfs storage.Vfs) storage.Options {

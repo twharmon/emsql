@@ -2,7 +2,7 @@
 //!
 //! ```baf
 //! import (
-//!     "emsql"
+//!     "github.com/twharmon/emsql"
 //!     "fmt"
 //! )
 //!
@@ -29,11 +29,11 @@
 //! ```
 
 import (
-	"emsql/dberr"
-	"emsql/engine"
-	"emsql/sql"
-	"emsql/storage"
-	"emsql/types"
+	"github.com/twharmon/emsql/dberr"
+	"github.com/twharmon/emsql/engine"
+	"github.com/twharmon/emsql/sql"
+	"github.com/twharmon/emsql/storage"
+	"github.com/twharmon/emsql/types"
 	"io"
 	"iter"
 	"strconv"

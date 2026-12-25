@@ -1,6 +1,6 @@
 import (
 	"hint"
-	"emsql/dberr"
+	"github.com/twharmon/emsql/dberr"
 	"hash/crc32"
 	"strconv"
 	"unsafe"
