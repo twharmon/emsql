@@ -119,3 +119,19 @@ them. Inserting into a sorted array of small numbers is a common case of this.
 
 **In emsql:** `open_place` in `storage/btree.baf` makes room in the list of cells of a page, 2 bytes each, with a loop of its
 own. That made inserts 10 % faster.
+
+## 6. Freed memory of one size stays when nothing needs that size
+
+The runtime keeps freed objects of up to 256 KiB for new ones of the same size, and at least 16 MiB of them in all. Those of a
+size that nobody asks for again are never given back while the total is below that. A program that fills 16 MB with blocks four
+times, drops them, and then makes 400,000 buffers of 4 KiB, of which it holds 8 MB:
+
+| Blocks | Kept for reuse at the end | Committed |
+|---|---|---|
+| 128 KiB | 29 MB | 53 MB |
+| 512 KiB, which are not kept | 22 MB | 47 MB |
+
+There were 80 collections in between. Each could give back what was in the cache since the one before.
+
+**In emsql:** a large sort leaves about 7 MB of such blocks behind. Blocks of 512 KiB avoid that, but take about 6 % more time
+in sorts, as each page of them is new, so emsql goes on using 128 KiB.

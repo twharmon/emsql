@@ -1339,7 +1339,10 @@ type Sorter struct {
 	packed []i64
 	key_at []i64 // where each key is in packed
 	data   Packed
+	// With a limit, the rows so far. Without one, this is made when all rows are
+	// there and their number is known, as growing it would take twice the memory.
 	rows   []SortEntry
+	count  i64
 	// The expressions of the keys, if a row can be dropped before the rest of it is
 	// computed, or else nil.
 	keys   []*Node
@@ -1433,9 +1436,12 @@ fn (s *Sorter) is_late(f *Frame) (bool, error) {
 
 // Takes the row in next.
 fn (s *Sorter) add() void {
-	prefix := s.prefix(s.next[s.at[0]], 0)
-	if s.worst != nil && !s.is_before_worst(prefix) {
-		return
+	var prefix u64
+	if s.keep >= 0 {
+		prefix = s.prefix(s.next[s.at[0]], 0)
+		if s.worst != nil && !s.is_before_worst(prefix) {
+			return
+		}
 	}
 	size := 0
 	for _, i := range s.packed {
@@ -1445,10 +1451,35 @@ fn (s *Sorter) add() void {
 	for _, i := range s.packed {
 		block = types.append_value(block, s.next[i])
 	}
-	s.rows = append(s.rows, SortEntry{prefix: prefix, place: s.data.close(block)})
-	if s.keep >= 0 && len(s.rows) >= 2 * s.keep + 32 {
+	place := s.data.close(block)
+	if s.keep < 0 {
+		s.count++
+		return
+	}
+	s.rows = append(s.rows, SortEntry{prefix: prefix, place: place})
+	if len(s.rows) >= 2 * s.keep + 32 {
 		s.drop_rows()
 	}
+}
+
+// Sorts the rows after the last one was added.
+fn (s *Sorter) finish() void {
+	if s.keep < 0 {
+		s.rows = make([]SortEntry, 0, s.count)
+		for n, block := range s.data.blocks {
+			at := 0
+			for at < len(block) {
+				// The first value is the first sort key.
+				v, after := types.value_at(block, at)
+				s.rows = append(s.rows, SortEntry{prefix: s.prefix(v, 0), place: u64(n) << 32 | u64(at)})
+				for range len(s.packed) - 1 {
+					after = types.skip_value(block, after)
+				}
+				at = after
+			}
+		}
+	}
+	s.sort_by(s.rows, 0)
 }
 
 fn (s *Sorter) is_before_worst(prefix u64) bool {
@@ -1529,15 +1560,7 @@ fn (s *Sorter) prefix(v types.Value, key i64) u64 {
 // Going key by key, most comparisons need only the prefix, and not the row,
 // which is likely not in the cache of the processor.
 fn (s *Sorter) sort_by(rows []SortEntry, key i64) void {
-	slices.sort_stable_func(rows, (a, b SortEntry) i64 => {
-		if a.prefix == b.prefix {
-			return 0
-		}
-		if a.prefix < b.prefix {
-			return -1
-		}
-		return 1
-	})
+	sort_entries(rows)
 	for start := 0; start < len(rows); {
 		end := start + 1
 		is_same := true
@@ -1624,6 +1647,6 @@ fn (x *SelectRun) sort(order []SortKey) error {
 		}
 		s.add()
 	}
-	s.sort_by(s.rows, 0)
+	s.finish()
 	return nil
 }

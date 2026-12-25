@@ -1,0 +1,102 @@
+import "math"
+
+const few_entries i64 = 24
+
+// Sorts entries by their prefix, and equal ones by their place, in the memory they
+// are in. Goes from the highest bits that differ to the lowest, a few at a time: first
+// it counts how many entries each part gets, and then moves them there.
+fn sort_entries(rows []SortEntry) void {
+	if len(rows) <= few_entries {
+		insert_entries(rows)
+		return
+	}
+	first := rows[0]
+	last := first
+	is_sorted := true
+	var prefixes u64
+	var places u64
+	for _, row := range rows {
+		is_sorted = is_sorted && !comes_before(row, last)
+		last = row
+		prefixes = prefixes | (row.prefix ^ first.prefix)
+		places = places | (row.place ^ first.place)
+	}
+	if is_sorted {
+		return
+	}
+	by_place := prefixes == 0
+	differ := prefixes
+	if by_place {
+		differ = places
+	}
+	// Many parts are not worth it for few entries.
+	bits := u64(8)
+	if len(rows) < 1000 {
+		bits = 5
+	}
+	parts := i64(u64(1) << bits)
+	mask := u64(parts - 1)
+	var shift u64
+	if differ > mask {
+		shift = 64 - bits - math.leading_zeros(differ)
+	}
+
+	var ends [256]i64
+	var next [256]i64
+	for _, row := range rows {
+		ends[part_of(row, by_place, shift, mask)]++
+	}
+	at := 0
+	for i := range parts {
+		next[i] = at
+		at += ends[i]
+		ends[i] = at
+	}
+	for i := range parts {
+		for next[i] < ends[i] {
+			row := rows[next[i]]
+			part := part_of(row, by_place, shift, mask)
+			// Each swap brings one entry to where it belongs.
+			for part != i {
+				to := next[part]
+				next[part] = to + 1
+				other := rows[to]
+				rows[to] = row
+				row = other
+				part = part_of(row, by_place, shift, mask)
+			}
+			rows[next[i]] = row
+			next[i]++
+		}
+	}
+	start := 0
+	for i := range parts {
+		if ends[i] - start > 1 {
+			sort_entries(rows[start:ends[i]])
+		}
+		start = ends[i]
+	}
+}
+
+fn part_of(row SortEntry, by_place bool, shift u64, mask u64) i64 {
+	if by_place {
+		return i64(row.place >> shift & mask)
+	}
+	return i64(row.prefix >> shift & mask)
+}
+
+fn comes_before(a SortEntry, b SortEntry) bool {
+	return a.prefix < b.prefix || a.prefix == b.prefix && a.place < b.place
+}
+
+fn insert_entries(rows []SortEntry) void {
+	for i := 1; i < len(rows); i++ {
+		row := rows[i]
+		at := i
+		for at > 0 && comes_before(row, rows[at - 1]) {
+			rows[at] = rows[at - 1]
+			at--
+		}
+		rows[at] = row
+	}
+}

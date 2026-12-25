@@ -1,0 +1,58 @@
+import (
+	"slices"
+	"testing"
+)
+
+fn test_entries_are_sorted(t *testing.T) void {
+	state := u64(1)
+	random := () u64 => {
+		state = state * 6364136223846793005 + 1442695040888963407
+		return state >> 32 ^ state << 32
+	}
+	// What the prefixes have in common, and how many different ones there are.
+	kinds := []fn(u64) u64{
+		r => r,
+		r => r & 7,
+		r => 0x4000000000000000 | r % 1000,
+		r => r % 3 << 61 | r >> 40 & 1,
+		r => 0xffffffffffffffff - r % 300,
+		r => 5,
+	}
+	for k, kind := range kinds {
+		for _, n := range []i64{0, 1, 2, 24, 25, 26, 300, 999, 1000, 1001, 20000} {
+			rows := []SortEntry{}
+			for i := range n {
+				// Places have a block and a position there, and are all different.
+				rows = append(rows, SortEntry{prefix: kind(random()), place: u64(i / 100) << 32 | u64(i % 100 * 30)})
+			}
+			if k % 2 == 1 {
+				// Usually the places are in order at first, but that must not matter.
+				for i := range n {
+					j := i64(random() >> 1) % n
+					rows[i], rows[j] = rows[j], rows[i]
+				}
+			}
+			want := slices.clone(rows)
+			slices.sort_func(want, (a, b SortEntry) i64 => {
+				if comes_before(a, b) {
+					return -1
+				}
+				if comes_before(b, a) {
+					return 1
+				}
+				return 0
+			})
+			sort_entries(rows)
+			is_same := true
+			for i, row := range rows {
+				is_same = is_same && row == want[i]
+			}
+			t.assert(is_same, "sorted")
+			sort_entries(rows)
+			for i, row := range rows {
+				is_same = is_same && row == want[i]
+			}
+			t.assert(is_same, "sorted again")
+		}
+	}
+}

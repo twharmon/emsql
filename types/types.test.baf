@@ -303,3 +303,16 @@ fn test_utf8(t *testing.T) void {
 		t.assert(!is_utf8(str(bad)), "invalid")
 	}
 }
+
+fn test_sort_prefix_of_short_texts(t *testing.T) void {
+	text := "\xf1\x82\xe3\x04\xd5\x86\xc7\x08\xb9\x1a"
+	for n := range 11 {
+		var bits u64
+		for i := 0; i < n && i < 8; i++ {
+			bits = bits | u64(text[i]) << u64(56 - 8 * i)
+		}
+		// The type takes the first 3 bits.
+		t.equal(sort_prefix(.text(strings.clone(text[:n]))) << 3, bits >> 3 << 3, "a text")
+		t.equal(sort_prefix(.blob([]u8(text[:n]))) << 3, bits >> 3 << 3, "a blob")
+	}
+}
