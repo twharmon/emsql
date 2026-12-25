@@ -241,3 +241,50 @@ fn test_integers_that_are_too_large(t *testing.T) void {
 	}))
 	ok(t, db.close())
 }
+
+fn test_count_range(t *testing.T) void {
+	db := memory(t, "CREATE TABLE posts (id INTEGER PRIMARY KEY, published BOOLEAN NOT NULL, views INTEGER, tag TEXT); CREATE INDEX by_pub_views ON posts (published, views); CREATE INDEX by_views ON posts (views)")
+	ok(t, db.write(tx => {
+		for i := range 2000 {
+			published := i % 5 != 0
+			if i % 40 == 0 {
+				_ = try tx.exec("INSERT INTO posts VALUES ($1, $2, NULL, $3)", i, published, "row")
+			} else {
+				_ = try tx.exec("INSERT INTO posts VALUES ($1, $2, $3, $4)", i, published, i % 100, "row")
+			}
+		}
+		return nil
+	}))
+	ok(t, db.read(tx => {
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts"), "COUNT posts")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE published = $1", true), "SEARCH posts USING COVERING INDEX by_pub_views (published=?) COUNT")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE id = $1", 1), "SEARCH posts USING PRIMARY KEY (id=?) COUNT")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE tag = 'row'"), "SCAN posts")
+
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts"), 2000)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", true), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", false), 400)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", Value.null), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = TRUE AND views IS NULL"), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = FALSE AND views IS NULL"), 50)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE views IS NULL"), 50)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE views >= 0"), 1950)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE views < 10"), 190)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE views > 50 AND views < 20"), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = TRUE AND views BETWEEN 10 AND 19"), 160)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = TRUE AND views IN (1, 1, 2, 3, NULL)"), 60)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1", 42), 1)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1", 9999), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1", Value.null), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1", 42.5), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id >= $1 AND id <= $2", 10, 29), 20)
+		// Inexact bounds fall back to filtering; reuse the same prepared plan across exact and inexact values.
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id >= $1 AND id <= $2", 10.5, 29.5), 19)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id >= $1 AND id <= $2", 10, 29), 20)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE 1 = 0 AND published = TRUE"), 0)
+		same(t, len(try query_all<i64>(tx, "SELECT count(*) FROM posts WHERE published = TRUE HAVING count(*) > 2000")), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = TRUE HAVING count(*) = 1600"), 1600)
+		return nil
+	}))
+	ok(t, db.close())
+}

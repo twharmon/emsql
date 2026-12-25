@@ -533,7 +533,7 @@ fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 	}
 	if core.grouping != nil && !core.is_grouped && len(core.grouping.calls) == 1 && len(core.grouping.keys) == 0 && core.grouping.calls[0].func == .count_rows {
 		l := core.levels[0]
-		core.count_only = len(sources) == 1 && len(rest) == 0 && l.source.table != nil && !l.source.table.is_system
+		core.count_only = len(sources) == 1 && len(l.other_filters) == 0 && l.source.table != nil && !l.source.table.is_system
 	}
 	return nil
 }
@@ -660,7 +660,11 @@ fn explain_select(p *SelectPlan, indent str, out []str) []str {
 		for _, l := range c.levels {
 			line := l.describe()
 			if c.count_only {
-				line = "COUNT " + l.source.table.name
+				if len(l.filters) == 0 {
+					line = "COUNT " + l.source.table.name
+				} else {
+					line += " COUNT"
+				}
 			}
 			if c.first_only {
 				line += " FIRST ROW"

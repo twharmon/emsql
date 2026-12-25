@@ -1078,6 +1078,62 @@ pub fn count(tx *Tx, root u32) (i64, error) {
 	return count_below(tx, root, 0, &budget)
 }
 
+// Returns the number of keys from start (included) up to end (not included).
+// A nil start begins at the first key, and a nil end goes to the last.
+pub fn count_range(tx *Tx, root u32, start []u8, end []u8) (i64, error) {
+	if start != nil && end != nil && bytes.compare(start, end) >= 0 {
+		return 0, nil
+	}
+	budget := new_budget()
+	return count_range_below(tx, root, start, end, 0, &budget)
+}
+
+fn count_range_below(tx *Tx, no u32, start []u8, end []u8, depth i64, budget *Budget) (i64, error) {
+	if start == nil && end == nil {
+		return count_below(tx, no, depth, budget)
+	}
+	if depth > max_depth {
+		return 0, has_loop()
+	}
+	try budget.spend(tx)
+	page := try tx.tree_page(no)
+	n := cell_count(page)
+	if page[8] == type_leaf {
+		low := 0
+		if start != nil {
+			low, _ = search_leaf(page, start)
+		}
+		high := n
+		if end != nil {
+			high, _ = search_leaf(page, end)
+		}
+		if high <= low {
+			return 0, nil
+		}
+		return high - low, nil
+	}
+	first := 0
+	if start != nil {
+		first = search_interior(page, start)
+	}
+	last := n
+	if end != nil {
+		last = search_interior(page, end)
+	}
+	if first > last {
+		return 0, nil
+	}
+	if first == last {
+		return count_range_below(tx, child_at(page, first), start, end, depth + 1, budget)
+	}
+	total := try count_range_below(tx, child_at(page, first), start, nil, depth + 1, budget)
+	for i := first + 1; i < last; i++ {
+		total += try count_below(tx, child_at(page, i), depth + 1, budget)
+	}
+	total += try count_range_below(tx, child_at(page, last), nil, end, depth + 1, budget)
+	return total, nil
+}
+
 fn count_below(tx *Tx, no u32, depth i64, budget *Budget) (i64, error) {
 	if depth > max_depth {
 		return 0, has_loop()

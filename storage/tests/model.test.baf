@@ -56,7 +56,33 @@ fn verify(tx *storage.Tx, root u32, model map[str]str) error {
 		}
 		try verify_cells(tx, root, model, keys, size, []u8{255, 255})
 	}
+	try verify_count_range(tx, root, keys)
 	return check(tx, []u32{root})
+}
+
+fn verify_count_range(tx *storage.Tx, root u32, keys []str) error {
+	bounds := [][]u8{nil, []u8{0}}
+	if len(keys) > 0 {
+		for _, at := range []i64{0, len(keys) / 4, len(keys) / 2, len(keys) * 3 / 4, len(keys) - 1} {
+			bounds = append(bounds, []u8(keys[at]), []u8(keys[at] + "\0"))
+		}
+	}
+	bounds = append(bounds, []u8{255, 255})
+	for _, start := range bounds {
+		for _, end := range bounds {
+			want := 0
+			for _, k := range keys {
+				if (start == nil || k >= str(start)) && (end == nil || k < str(end)) {
+					want++
+				}
+			}
+			got := try storage.count_range(tx, root, start, end)
+			if got != want {
+				return errors.new("wrong count_range: got " + strconv.itoa(got) + ", want " + strconv.itoa(want))
+			}
+		}
+	}
+	return nil
 }
 
 // Compares what `Cursor.cells` finds with the sorted keys of a model: those below

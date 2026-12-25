@@ -1020,10 +1020,36 @@ fn (x *CoreRun) build_groups() error {
 		x.groups.size = 1
 	}
 	if p.count_only {
-		if try all_true(p.filters, x.frame) {
-			states[0].count = try storage.count(x.run.tx, p.levels[0].source.table.root)
+		if !(try all_true(p.filters, x.frame)) {
+			return nil
 		}
-		return nil
+		l := p.levels[0]
+		s := &x.levels[0]
+		try s.open()
+		if s.is_exact {
+			root := l.source.table.root
+			if l.access.index != nil {
+				root = l.access.index.root
+			}
+			if l.access.is_point {
+				if s.has_point {
+					_, found := try storage.get_near(x.run.tx, root, s.point, &s.finger)
+					if found {
+						states[0].count = 1
+					}
+				}
+				return nil
+			}
+			total := 0
+			for _, r := range s.ranges {
+				total += try storage.count_range(x.run.tx, root, r.start, r.end)
+			}
+			states[0].count = total
+			return nil
+		}
+		x.is_open = true
+		x.depth = 0
+		x.reads_table = l.access.is_scan()
 	}
 	key := []u8{}
 	values := make([]types.Value, len(g.keys))
