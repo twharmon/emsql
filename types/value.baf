@@ -493,6 +493,15 @@ fn fit_digits(d Decimal, digits Digits) (Value, bool) {
 pub fn is_utf8(s str) bool {
 	i := 0
 	n := len(s)
+	if n >= 8 {
+		p := unsafe.str_ptr(s)
+		for i + 8 <= n {
+			if p.add(i).cast<u64>().load_unaligned() & 0x8080808080808080 != 0 {
+				break
+			}
+			i += 8
+		}
+	}
 	for i < n {
 		c := s[i]
 		if c < 0x80 {

@@ -4,6 +4,7 @@ import (
 	"hint"
 	"slices"
 	"strconv"
+	"unsafe"
 )
 
 // A tree maps byte-string keys to values, in the order of the keys. The number
@@ -255,9 +256,11 @@ fn number_at(b []u8, at i64, size i64) u64 {
 		if hint.unlikely(at + 8 > cap(b)) {
 			return number_at_end(b, at, size)
 		}
-		b = b[:cap(b)]
 	}
-	v := get_u64_be(b, at)
+	v := unsafe.slice_ptr(b).add(at).cast<u64>().load_unaligned()
+	v = v >> 32 | v << 32
+	v = (v & 0xffff0000ffff0000) >> 16 | (v & 0x0000ffff0000ffff) << 16
+	v = (v & 0xff00ff00ff00ff00) >> 8 | (v & 0x00ff00ff00ff00ff) << 8
 	if size >= 8 {
 		return v
 	}
@@ -354,18 +357,19 @@ fn guess(first u64, last u64, wanted u64, n i64) i64 {
 }
 
 // Returns the position of the first key that is at least key, and whether it is equal.
-fn search_leaf(page []u8, key []u8) (i64, bool) {
-	needle := new_needle(key)
+fn search_leaf(page []u8, needle *Needle) (i64, bool) {
 	low := 0
 	high := cell_count(page)
-	if high > 4 && len(key) >= 2 {
+	if high > 4 && len(needle.key) >= 2 {
 		size, at := read_size(page, cell_at(page, 0))
 		end_size, end := read_size(page, cell_at(page, high - 1))
 		// The first byte is the type and size of the value, which are mostly the same.
-		if size > 0 && end_size > 0 && page[at] == key[0] && page[end] == key[0] {
+		tag := u8(needle.first >> 56)
+		if size > 0 && end_size > 0 && page[at] == tag && page[end] == tag {
 			first := number_at(page, at + 1, size - 1)
 			last := number_at(page, end + 1, end_size - 1)
-			mid := guess(first, last, number_at(key, 1, len(key) - 1), high)
+			wanted := needle.first << 8 | needle.second >> 56
+			mid := guess(first, last, wanted, high)
 			for step := 1; step <= 8; step *= 8 {
 				size, at = read_size(page, cell_at(page, mid))
 				c := needle.compare(page, at, size)
@@ -402,18 +406,19 @@ fn search_leaf(page []u8, key []u8) (i64, bool) {
 }
 
 // Returns which child has key.
-fn search_interior(page []u8, key []u8) i64 {
-	needle := new_needle(key)
+fn search_interior(page []u8, needle *Needle) i64 {
 	low := 0
 	high := cell_count(page)
-	if high > 4 && len(key) >= 2 {
+	if high > 4 && len(needle.key) >= 2 {
 		size, at := read_size(page, cell_at(page, 0) + 4)
 		end_size, end := read_size(page, cell_at(page, high - 1) + 4)
 		// The first byte is the type and size of the value, which are mostly the same.
-		if size > 0 && end_size > 0 && page[at] == key[0] && page[end] == key[0] {
+		tag := u8(needle.first >> 56)
+		if size > 0 && end_size > 0 && page[at] == tag && page[end] == tag {
 			first := number_at(page, at + 1, size - 1)
 			last := number_at(page, end + 1, end_size - 1)
-			mid := guess(first, last, number_at(key, 1, len(key) - 1), high)
+			wanted := needle.first << 8 | needle.second >> 56
+			mid := guess(first, last, wanted, high)
 			for step := 1; step <= 8; step *= 8 {
 				size, at = read_size(page, cell_at(page, mid) + 4)
 				if needle.compare(page, at, size) > 0 {
@@ -466,34 +471,51 @@ pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
 		leaf := path[len(path) - 1]
 		return try cell_value(tx, try tx.get(leaf.no), leaf.idx), true, nil
 	}
-	page := try find_leaf(tx, root, key)
-	i, found := search_leaf(page, key)
+	needle := new_needle(key)
+	page := try find_leaf(tx, root, &needle)
+	i, found := search_leaf(page, &needle)
 	if !found {
 		return nil, false, nil
 	}
 	return try cell_value(tx, page, i), true, nil
 }
 
-// Returns the leaf that has key, if any does.
-fn find_leaf(tx *Tx, root u32, key []u8) ([]u8, error) {
+// Returns the leaf that has key, if any does. For read transactions only.
+fn find_leaf(tx *Tx, root u32, needle *Needle) ([]u8, error) {
 	tx.lookups++
-	page := try tx.tree_page(root)
+	page := try tx.read_tree_page(root)
 	for depth := 0; page[8] == type_interior; depth++ {
 		if depth > max_depth {
 			return nil, has_loop()
 		}
-		page = try tx.tree_page(child_at(page, search_interior(page, key)))
+		page = try tx.read_tree_page(child_at(page, search_interior(page, needle)))
+	}
+	return page, nil
+}
+
+// Like tree_page, for a read transaction.
+fn (tx *Tx) read_tree_page(no u32) ([]u8, error) {
+	at := i64(no) & (max_upper - 1)
+	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && !tx.expired() {
+		return tx.upper[at].page, nil
+	}
+	page := try tx.get_read(no)
+	if page[8] != type_leaf && page[8] != type_interior {
+		return nil, corrupt(page_name(no) + " is not part of a tree")
+	}
+	if tx.lookups > 1 && page[8] == type_interior {
+		if tx.upper == nil {
+			tx.upper = make([]Upper, max_upper)
+		}
+		tx.upper[at] = Upper{no: no, page: page}
 	}
 	return page, nil
 }
 
 // Like node, but remembers interior pages.
 fn (tx *Tx) tree_page(no u32) ([]u8, error) {
-	if tx.is_writable {
-		return tx.node(no)
-	}
 	at := i64(no) & (max_upper - 1)
-	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && !tx.is_expired.load() {
+	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && (tx.is_writable || !tx.expired()) {
 		return tx.upper[at].page, nil
 	}
 	page := try tx.node(no)
@@ -508,12 +530,18 @@ fn (tx *Tx) tree_page(no u32) ([]u8, error) {
 
 // Returns the value of a leaf cell. It shares the page's memory if it has no overflow.
 fn cell_value(tx *Tx, page []u8, i i64) ([]u8, error) {
-	v := value_at(page, cell_at(page, i))
-	end := v.start + v.local
-	if v.local == v.size {
-		return page[v.start:end], nil
+	at := cell_at(page, i)
+	key_len, key := read_size(page, at)
+	n, start := read_size(page, key + key_len)
+	if hint.likely(key_len + n <= always_local) {
+		return page[start:start + n], nil
 	}
-	return long_value(tx, page[v.start:end], get_u32(page, end), v.size)
+	local := local_size(len(page), key_len, n)
+	end := start + local
+	if local == n {
+		return page[start:end], nil
+	}
+	return long_value(tx, page[start:end], get_u32(page, end), n)
 }
 
 // Reads a value of size n that goes on in overflow pages from next.
@@ -620,8 +648,53 @@ type Step struct {
 // Finger remembers where a value was found, for lookups that are likely to be
 // close to each other. Use one for a single tree and transaction.
 pub type Finger struct {
-	page []u8
-	idx  i64
+	page       []u8
+	idx        i64
+	first      u64
+	last       u64
+	has_bounds bool
+}
+
+fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
+	needle := new_needle(key)
+	if f.page != nil && !tx.is_done && !tx.expired() {
+		n := cell_count(f.page)
+		if !f.has_bounds {
+			s0, at0 := read_size(f.page, cell_at(f.page, 0))
+			s1, at1 := read_size(f.page, cell_at(f.page, n - 1))
+			f.first = number_at(f.page, at0, s0)
+			f.last = number_at(f.page, at1, s1)
+			f.has_bounds = true
+		}
+		if needle.first >= f.first && needle.first <= f.last {
+			if f.idx + 1 < n {
+				size, at := read_size(f.page, cell_at(f.page, f.idx + 1))
+				if needle.compare(f.page, at, size) == 0 {
+					f.idx++
+					return f.page, f.idx, true, nil
+				}
+			}
+			s0, at0 := read_size(f.page, cell_at(f.page, 0))
+			s1, at1 := read_size(f.page, cell_at(f.page, n - 1))
+			if needle.compare(f.page, at0, s0) <= 0 && needle.compare(f.page, at1, s1) >= 0 {
+				i, found := search_leaf(f.page, &needle)
+				if !found {
+					return nil, 0, false, nil
+				}
+				f.idx = i
+				return f.page, i, true, nil
+			}
+		}
+	}
+	page := try find_leaf(tx, root, &needle)
+	i, found := search_leaf(page, &needle)
+	if !found {
+		return nil, 0, false, nil
+	}
+	f.page = page
+	f.idx = i
+	f.has_bounds = false
+	return page, i, true, nil
 }
 
 // Like `get`, but looks near the last value first.
@@ -630,29 +703,21 @@ pub fn get_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, bool, error) {
 		// The page may have changed since.
 		return get(tx, root, key)
 	}
-	if f.page != nil && !tx.is_done && !tx.is_expired.load() {
-		n := cell_count(f.page)
-		if f.idx + 1 < n && bytes.compare(cell_key(f.page, f.idx + 1), key) == 0 {
-			f.idx++
-			return try cell_value(tx, f.page, f.idx), true, nil
-		}
-		if bytes.compare(key, cell_key(f.page, 0)) >= 0 && bytes.compare(key, cell_key(f.page, n - 1)) <= 0 {
-			i, found := search_leaf(f.page, key)
-			if !found {
-				return nil, false, nil
-			}
-			f.idx = i
-			return try cell_value(tx, f.page, i), true, nil
-		}
-	}
-	page := try find_leaf(tx, root, key)
-	i, found := search_leaf(page, key)
+	page, i, found := try find_near(tx, root, key, f)
 	if !found {
 		return nil, false, nil
 	}
-	f.page = page
-	f.idx = i
 	return try cell_value(tx, page, i), true, nil
+}
+
+// Reports whether key exists, looking near the last value first.
+pub fn has_near(tx *Tx, root u32, key []u8, f *Finger) (bool, error) {
+	if tx.is_writable {
+		_, found := try get(tx, root, key)
+		return found, nil
+	}
+	_, _, found := try find_near(tx, root, key, f)
+	return found, nil
 }
 
 // Finds the leaf for key. The last step is the position there. The path is valid
@@ -664,25 +729,32 @@ fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
 		return c.path, c.path_found, nil
 	}
 	c.path_root = 0
+	tx.lookups++
+	needle := new_needle(key)
 	path := c.path[:0]
 	no := root
+	is_rightmost := true
 	for {
 		if len(path) > max_depth {
 			return nil, false, has_loop()
 		}
-		page := try tx.node(no)
+		page := try tx.tree_page(no)
 		if page[8] == type_leaf {
-			i, found := search_leaf(page, key)
+			i, found := search_leaf(page, &needle)
 			path = append(path, Step{no: no, idx: i})
 			c.path = path
 			if keeps_path {
 				c.path_key = append(c.path_key[:0], ...key)
 				c.path_found = found
 				c.path_root = root
+			} else if is_rightmost && !found && i == cell_count(page) {
+				c.append_root = root
+				c.append_leaf = no
 			}
 			return path, found, nil
 		}
-		i := search_interior(page, key)
+		i := search_interior(page, &needle)
+		is_rightmost = is_rightmost && i == cell_count(page)
 		path = append(path, Step{no: no, idx: i})
 		no = child_at(page, i)
 	}
@@ -707,25 +779,54 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 	if len(value) > 0x7fffffff {
 		return false, dberr.new(.too_big, "a row is larger than 2 GiB")
 	}
+	if tx.changes.append_root == root && hint.likely(len(key) + len(value) <= always_local) {
+		leaf_no := tx.changes.append_leaf
+		if d := tx.find_dirty(leaf_no); d != nil {
+			n := cell_count(d.data)
+			if n > 0 {
+				last_size, last_at := read_size(d.data, cell_at(d.data, n - 1))
+				if bytes.compare(d.data[last_at:last_at + last_size], key) < 0 {
+					cell_sz := size_of_size(len(key)) + len(key) + size_of_size(len(value)) + len(value)
+					if page := tx.get_for_cell(leaf_no, .inserted, n, cell_sz + 2); page != nil {
+						top := get_u16(page, 12) - cell_sz
+						at := write_size(page, top, len(key))
+						copy(page[at:], key)
+						at = write_size(page, at + len(key), len(value))
+						copy(page[at:], value)
+						put_u16(page, page_header + n * 2, top)
+						put_u16(page, 12, top)
+						put_u16(page, 10, n + 1)
+						return true, nil
+					}
+				}
+			}
+		}
+	}
 	path, found := try descend(tx, root, key, false)
 	leaf := path[len(path) - 1]
 	if found {
 		if only_new {
 			return false, nil
 		}
-		if !has_overflow(try tx.get(leaf.no), leaf.idx) && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
-			now := try tx.get(leaf.no)
-			at := cell_at(now, leaf.idx)
-			spare := cell_size(now, at) - size_of_size(len(key)) - len(key) - size_of_size(len(value)) - len(value)
+		now := try tx.get(leaf.no)
+		at := cell_at(now, leaf.idx)
+		v := value_at(now, at)
+		if v.local == v.size && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
+			old_size := v.end() - at
+			key_head := size_of_size(len(key)) + len(key)
+			spare := old_size - key_head - size_of_size(len(value)) - len(value)
 			if spare >= 0 {
 				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
-				if page != nil {
-					// The key is there already.
-					start := write_size(page, at + size_of_size(len(key)) + len(key), len(value))
-					copy(page[start:], value)
-					put_u16(page, 14, get_u16(page, 14) + spare)
-					return true, nil
+				if page == nil {
+					page = try tx.get_mut(leaf.no)
 				}
+				// The key is there already.
+				start := write_size(page, at + key_head, len(value))
+				copy(page[start:], value)
+				if spare > 0 {
+					put_u16(page, 14, get_u16(page, 14) + spare)
+				}
+				return true, nil
 			}
 			cell := try make_leaf_cell(tx, key, value)
 			page := tx.get_for_cell(leaf.no, .replaced, leaf.idx, len(cell))
@@ -733,11 +834,14 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 				replace_cell(page, leaf.idx, cell)
 				return true, nil
 			}
+			page = try tx.get_mut(leaf.no)
+			remove_cell(page, leaf.idx)
+			try insert_at(tx, path, cell)
+			return true, nil
 		}
 		page := try tx.get_mut(leaf.no)
 		try free_overflow(tx, page, leaf.idx)
-		at := cell_at(page, leaf.idx)
-		old := cell_size(page, at)
+		old := v.end() - at
 		cell := try make_leaf_cell(tx, key, value)
 		if len(cell) <= old {
 			overwrite_cell(page, at, old, cell)
@@ -746,6 +850,22 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 		remove_cell(page, leaf.idx)
 		try insert_at(tx, path, cell)
 		return true, nil
+	}
+	if hint.likely(len(key) + len(value) <= always_local) {
+		cell_sz := size_of_size(len(key)) + len(key) + size_of_size(len(value)) + len(value)
+		if page := tx.get_for_cell(leaf.no, .inserted, leaf.idx, cell_sz + 2); page != nil {
+			n := cell_count(page)
+			top := get_u16(page, 12) - cell_sz
+			at := write_size(page, top, len(key))
+			copy(page[at:], key)
+			at = write_size(page, at + len(key), len(value))
+			copy(page[at:], value)
+			open_place(page, leaf.idx, n)
+			put_u16(page, page_header + leaf.idx * 2, top)
+			put_u16(page, 12, top)
+			put_u16(page, 10, n + 1)
+			return true, nil
+		}
 	}
 	try insert_at(tx, path, try make_leaf_cell(tx, key, value))
 	return true, nil
@@ -825,7 +945,7 @@ fn (tx *Tx) share_cells(above Step, step Step, cell []u8) (bool, error) {
 		return false, corrupt("neighbors in a tree do not match")
 	}
 	count := cell_count(left)
-	cells := make([][]u8, 0, count + cell_count(right) + 1)
+	cells := tx.changes.cells[:0]
 	idx := step.idx
 	if step.no == right_no {
 		idx += count
@@ -834,6 +954,7 @@ fn (tx *Tx) share_cells(above Step, step Step, cell []u8) (bool, error) {
 	tx.changes.both = both
 	total := append_cells(&cells, both[:len(left)]) + append_cells(&cells, both[len(left):]) + len(cell) + 2
 	cells = slices.insert(cells, idx, cell)
+	tx.changes.cells = cells
 	cut := middle_of(cells, total)
 	first := 0
 	for _, c := range cells[:cut] {
@@ -897,12 +1018,16 @@ fn (tx *Tx) fill_page(page []u8, cells [][]u8) void {
 // the empty page right. Returns the key that separates them. With is_append,
 // page stays full, so that ascending inserts leave no gaps.
 fn (tx *Tx) split_page(page []u8, right []u8, idx i64, cell []u8, is_append bool) []u8 {
-	old := make([]u8, len(page))
+	if len(tx.changes.scratch) != len(page) {
+		tx.changes.scratch = make([]u8, len(page))
+	}
+	old := tx.changes.scratch
 	copy(old, page)
 	n := cell_count(old)
-	cells := make([][]u8, 0, n + 1)
+	cells := tx.changes.cells[:0]
 	total := append_cells(&cells, old) + len(cell) + 2
 	cells = slices.insert(cells, idx, cell)
+	tx.changes.cells = cells
 	is_leaf := old[8] == type_leaf
 	cut := n
 	if !is_append {
@@ -945,6 +1070,7 @@ fn shortest_separator(low []u8, high []u8) []u8 {
 
 // Removes key and returns whether it was there.
 pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
+	tx.changes.append_root = 0
 	path, found := try descend(tx, root, key, false)
 	if !found {
 		return false, nil
@@ -1085,10 +1211,22 @@ pub fn count_range(tx *Tx, root u32, start []u8, end []u8) (i64, error) {
 		return 0, nil
 	}
 	budget := new_budget()
-	return count_range_below(tx, root, start, end, 0, &budget)
+	var start_n Needle
+	var end_n Needle
+	var sp *Needle
+	var ep *Needle
+	if start != nil {
+		start_n = new_needle(start)
+		sp = &start_n
+	}
+	if end != nil {
+		end_n = new_needle(end)
+		ep = &end_n
+	}
+	return count_range_below(tx, root, sp, ep, 0, &budget)
 }
 
-fn count_range_below(tx *Tx, no u32, start []u8, end []u8, depth i64, budget *Budget) (i64, error) {
+fn count_range_below(tx *Tx, no u32, start *Needle, end *Needle, depth i64, budget *Budget) (i64, error) {
 	if start == nil && end == nil {
 		return count_below(tx, no, depth, budget)
 	}

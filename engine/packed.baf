@@ -18,7 +18,8 @@ type Packed struct {
 }
 
 const min_block i64 = 128
-const max_block i64 = 131072
+const small_block i64 = 4096
+const max_block i64 = 524288
 
 // Returns the last block, which has room for size bytes. What is appended to it
 // has to be stored with `close`.
@@ -30,8 +31,15 @@ fn (p *Packed) open(size i64) []u8 {
 		if cap(last) - len(last) >= size {
 			return last
 		}
-		room = 2 * cap(last)
-		if room > max_block {
+		if cap(last) < small_block {
+			room = 2 * cap(last)
+		} else if n < 10 {
+			// Stay at 4 KiB (the page size) for small queries, so freed blocks
+			// share the runtime's 1-page cache with database pages.
+			room = small_block
+		} else {
+			// Jump past 256 KiB so large queries return memory directly to the OS
+			// instead of stranding intermediate sizes in the large-mapping cache.
 			room = max_block
 		}
 	}

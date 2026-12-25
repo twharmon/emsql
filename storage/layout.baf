@@ -114,7 +114,7 @@ fn (tx *Tx) most_pages() (i64, error) {
 	}
 	most := size / tx.pager.page_size + i64(tx.state.frames) + 1
 	if tx.is_writable {
-		most += len(tx.changes.dirty)
+		most += tx.changes.dirty_count
 	}
 	return most, nil
 }

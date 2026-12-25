@@ -58,8 +58,18 @@ fn (r *RowReader) set_keys(keys []i64, wanted []bool) void {
 // Reads the entry whose key and row are at these positions in the page. Returns how
 // many columns the row has, which may be fewer than the table has.
 pub fn (r *RowReader) read(key i64, key_end i64, at i64, end i64) (i64, error) {
-	try r.read_key(r.page, key, key_end)
+	if len(r.keys) > 0 {
+		try r.read_key(r.page, key, key_end)
+	}
 	return r.read_row(r.page, at, end)
+}
+
+// Reads a single entry from its key and row slices.
+pub fn (r *RowReader) read_single(key []u8, b []u8) (i64, error) {
+	if len(r.keys) > 0 {
+		try r.read_key(key, 0, len(key))
+	}
+	return r.read_row(b, 0, len(b))
 }
 
 // Reads the columns that are in the key, which is at these positions in b.
@@ -138,6 +148,17 @@ pub fn (r *RowReader) read_row(b []u8, at i64, end i64) (i64, error) {
 			continue
 		}
 		if tag == tag_integer {
+			if step == step_skip {
+				start := at
+				for at < end && b[at] >= 128 {
+					at++
+				}
+				if at >= end || at - start >= 10 {
+					return 0, bad_row()
+				}
+				at++
+				continue
+			}
 			var u u64
 			var after i64
 			if r.page == nil {
@@ -149,9 +170,7 @@ pub fn (r *RowReader) read_row(b []u8, at i64, end i64) (i64, error) {
 				return 0, bad_row()
 			}
 			at = after
-			if step == step_read {
-				r.out[i] = .integer(i64(u >> 1) ^ -i64(u & 1))
-			}
+			r.out[i] = .integer(i64(u >> 1) ^ -i64(u & 1))
 			continue
 		}
 		after := end_of_value(b[:end], at - 1)

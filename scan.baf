@@ -39,11 +39,6 @@ fn to_params(p *engine.Prepared, args []any, out []Value) ([]Value, error) {
 	names := p.param_names()
 	if len(names) == 0 {
 		for i, a := range args {
-			switch type a {
-			case NamedArg:
-				return nil, dberr.new(.misuse, "the statement has no named parameters")
-			default:
-			}
 			out[i] = try to_value(a, i, "")
 		}
 		return out, nil
@@ -228,52 +223,61 @@ fn from_pointer<T>(p *T, at i64, name str) (Value, error) {
 	return to_value(any(*p), at, name)
 }
 
+@hint.cold()
 fn scan_error(v Value, column str, want str) error {
 	return &dberr.Error{code: .type_mismatch, message: "column " + column + " is " + v.type_of().sql() + ", which does not fit " + want, column: column}
 }
 
-// Stores v in dst, converting only where nothing is lost.
-fn scan_value<T>(dst *T, v Value, column str) error {
+@hint.cold()
+fn null_scan_error(column str) error {
+	return &dberr.Error{code: .type_mismatch, message: "column " + column + " is NULL; use a pointer or emsql.Value for it", column: column}
+}
+
+// Stores *v in dst, converting only where nothing is lost.
+fn scan_value<T>(dst *T, v *Value, column str) error {
 	comptime if is_same<T, Value>() {
-		*dst = v
+		*dst = *v
 		return nil
 	} else {
 		comptime if is_ptr<T>() {
-			if v.is_null() {
+			switch *v {
+			case .null:
 				*dst = nil
 				return nil
+			default:
 			}
 			p := new(elem_of<T>)
 			try scan_value(p, v, column)
 			*dst = p
 			return nil
 		} else {
-			if v.is_null() {
-				return &dberr.Error{code: .type_mismatch, message: "column " + column + " is NULL; use a pointer or emsql.Value for it", column: column}
-			}
 			comptime if is_same<T, str>() {
-				switch v {
+				switch *v {
 				case .text(s):
 					*dst = s
 					return nil
 				case .json(s):
 					*dst = s
 					return nil
+				case .null:
+					return null_scan_error(column)
 				default:
-					return scan_error(v, column, "str")
+					return scan_error(*v, column, "str")
 				}
 			} else {
 				comptime if is_bool<T>() {
-					switch v {
+					switch *v {
 					case .boolean(b):
 						*dst = b
 						return nil
+					case .null:
+						return null_scan_error(column)
 					default:
-						return scan_error(v, column, "bool")
+						return scan_error(*v, column, "bool")
 					}
 				} else {
 					comptime if is_int<T>() {
-						switch v {
+						switch *v {
 						case .integer(n):
 							out := T(n)
 							if i64(out) != n || n < 0 && out > T(0) {
@@ -281,12 +285,14 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 							}
 							*dst = out
 							return nil
+						case .null:
+							return null_scan_error(column)
 						default:
-							return scan_error(v, column, "an integer")
+							return scan_error(*v, column, "an integer")
 						}
 					} else {
 						comptime if is_float<T>() {
-							switch v {
+							switch *v {
 							case .real(f):
 								*dst = T(f)
 								return nil
@@ -295,29 +301,40 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 									*dst = T(n)
 									return nil
 								}
+							case .null:
+								return null_scan_error(column)
 							default:
 							}
-							return scan_error(v, column, "a float")
+							return scan_error(*v, column, "a float")
 						} else {
 							comptime if is_same<T, time.Time>() {
-								switch v {
+								switch *v {
 								case .timestamp(ns):
 									*dst = time.unix_nano(ns)
 									return nil
+								case .null:
+									return null_scan_error(column)
 								default:
-									return scan_error(v, column, "time.Time")
+									return scan_error(*v, column, "time.Time")
 								}
 							} else {
 								comptime if is_same<T, []u8>() {
-									switch v {
+									switch *v {
 									case .blob(b):
 										*dst = b
 										return nil
+									case .null:
+										return null_scan_error(column)
 									default:
-										return scan_error(v, column, "[]u8")
+										return scan_error(*v, column, "[]u8")
 									}
 								} else {
-									return scan_other(dst, v, column)
+									switch *v {
+									case .null:
+										return null_scan_error(column)
+									default:
+									}
+									return scan_other(dst, *v, column)
 								}
 							}
 						}
@@ -409,13 +426,13 @@ fn (s *Scanner<T>) scan(dst *T, row []Value) error {
 		i := 0
 		comptime for f := range fields_of<T>() {
 			if s.places[i] >= 0 {
-				try scan_value(f.ptr(dst), row[s.places[i]], s.columns[s.places[i]])
+				try scan_value(f.ptr(dst), &row[s.places[i]], s.columns[s.places[i]])
 			}
 			i++
 		}
 		return nil
 	} else {
-		return scan_value(dst, row[0], s.columns[0])
+		return scan_value(dst, &row[0], s.columns[0])
 	}
 }
 
@@ -428,18 +445,17 @@ fn (s *Scanner<T>) scan(dst *T, row []Value) error {
 pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 	return yield => {
 		rows := try tx.start(statement, args)
+		defer rows.close()
 		s := try new_scanner<T>(rows)
 		rows.reuse_rows()
 		for {
 			row := try rows.next()
 			if row == nil {
-				rows.close()
 				return nil
 			}
 			var out T
 			try s.scan(&out, row)
 			if !yield(out) {
-				rows.close()
 				return nil
 			}
 		}
@@ -451,15 +467,34 @@ pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 	var out T
 	rows := try tx.start_short(statement, args)
-	s := try new_scanner<T>(rows)
-	rows.reuse_rows()
-	row := try rows.next()
-	if row == nil {
-		return out, dberr.new(.no_rows, "the query returned no rows")
+	comptime if !is_struct<T>() || is_same<T, time.Time>() || is_same<T, Decimal>() || is_same<T, time.Date>() || is_same<T, uuid.UUID>() || is_same<T, json.Value>() {
+		if len(rows.names) != 1 {
+			rows.close()
+			return out, dberr.new(.schema, "the result has " + strconv.itoa(len(rows.names)) + " columns; read them into a struct")
+		}
+		rows.reuse_rows()
+		row := rows.next() catch err {
+			rows.close()
+			return out, err
+		}
+		if row == nil {
+			rows.close()
+			return out, dberr.new(.no_rows, "the query returned no rows")
+		}
+		err := scan_value(&out, &row[0], rows.names[0])
+		rows.close()
+		return out, err
+	} else {
+		defer rows.close()
+		s := try new_scanner<T>(rows)
+		rows.reuse_rows()
+		row := try rows.next()
+		if row == nil {
+			return out, dberr.new(.no_rows, "the query returned no rows")
+		}
+		try s.scan(&out, row)
+		return out, nil
 	}
-	try s.scan(&out, row)
-	rows.close()
-	return out, nil
 }
 
 // Returns all rows.

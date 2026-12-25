@@ -16,7 +16,7 @@ pub type Tx struct {
 	// What to look up in the log: all frames of state, or 0 if the database file had all of them.
 	read_mark  u32
 	started    i64
-	is_expired atomic.Bool
+	is_expired bool // accessed atomically
 	is_done    bool
 	// The list of open read transactions that this one is in.
 	list       *Readers
@@ -33,30 +33,38 @@ pub type Tx struct {
 // Changes is what only a write transaction needs. It is apart from Tx, so that
 // read transactions need less memory.
 type Changes struct {
-	dirty      map[u32]*Dirty
-	// Pages of dirty that were used last, by the end of their number, which is
-	// faster than the map. Allocated once there are a few.
-	recent     []Recent
+	// Small transactions (up to 8 dirty pages) stay inline without allocating a table.
+	small_dirty [8]Recent
+	small_count i64
+	// Larger transactions use direct chunks of 256 pages for O(1) lookup without hashing,
+	// and dirty_map only for page numbers >= max_direct_chunks * dirty_chunk.
+	chunks      []*DirtyChunk
+	dirty_map   map[u32]*Dirty
+	dirty_count i64
 	// A page is copied before its first change in a statement, so it can be undone.
-	statement  i64
-	undo       []Undo
-	saved      []u8 // old cells, see CellChange
-	saved_meta Meta
+	statement   i64
+	undo        []Undo
+	saved       []u8 // old cells, see CellChange
+	saved_meta  Meta
 	// Copies that are no longer needed, for the next statements.
-	spare      [][]u8
+	spare       [][]u8
 	// Memory for one change of a tree at a time.
-	path       []Step
+	path        []Step
 	// The tree and key that path leads to, and whether the key is there. The root is 0
 	// if a page may have changed since.
-	path_root  u32
-	path_key   []u8
-	path_found bool
-	cell       []u8
-	scratch    []u8 // a page
-	both       []u8 // two pages
+	path_root   u32
+	path_key    []u8
+	path_found  bool
+	// Rightmost leaf of a tree for O(1) ascending inserts. Cleared on any structural change.
+	append_root u32
+	append_leaf u32
+	cell        []u8
+	scratch     []u8 // a page
+	both        []u8 // two pages
+	cells       [][]u8 // reusable slice for split_page and share_cells
 	// Whether nobody was reading at the first change, so that the old versions of
 	// pages can leave the cache.
-	is_alone   bool
+	is_alone    bool
 }
 
 type Upper struct {
@@ -64,14 +72,20 @@ type Upper struct {
 	page []u8
 }
 
-const max_upper i64 = 16
+const max_upper i64 = 64
 
 type Recent struct {
 	no   u32
 	page *Dirty
 }
 
-const max_recent i64 = 128
+type DirtyChunk struct {
+	pages [dirty_chunk]*Dirty
+}
+
+const dirty_chunk i64 = 256
+const dirty_shift u32 = 8
+const max_direct_chunks i64 = 4096
 
 type Dirty struct {
 	data      []u8
@@ -125,13 +139,20 @@ fn done_error() error {
 
 // Starts a read transaction. It never waits for writers, nor they for it.
 pub fn (p *Pager) begin_read() (*Tx, error) {
-	tx := &Tx{pager: p, started: time.monotonic_now()}
+	tx := &Tx{}
+	try p.begin_read_into(tx)
+	return tx, nil
+}
+
+// Like begin_read, initializing an existing Tx in place.
+pub fn (p *Pager) begin_read_into(tx *Tx) error {
+	*tx = Tx{pager: p, started: time.monotonic_now()}
 	// The last bits of the time are as good as random.
 	list := p.readers[tx.started & (reader_lists - 1)]
 	list.mu.lock()
 	if p.is_closed {
 		list.mu.unlock()
-		return nil, closed_error()
+		return closed_error()
 	}
 	tx.take_snapshot()
 	tx.list = list
@@ -141,7 +162,7 @@ pub fn (p *Pager) begin_read() (*Tx, error) {
 	}
 	list.first = tx
 	list.mu.unlock()
-	return tx, nil
+	return nil
 }
 
 fn (tx *Tx) take_snapshot() void {
@@ -155,22 +176,29 @@ fn (tx *Tx) take_snapshot() void {
 
 // Starts the write transaction, after those of the tasks that asked earlier.
 pub fn (p *Pager) begin_write() (*Tx, error) {
+	tx := &Tx{}
+	try p.begin_write_into(tx)
+	return tx, nil
+}
+
+// Like begin_write, initializing an existing Tx in place.
+pub fn (p *Pager) begin_write_into(tx *Tx) error {
 	if p.opts.read_only {
-		return nil, dberr.new(.read_only, "the database is open read-only")
+		return dberr.new(.read_only, "the database is open read-only")
 	}
 	try p.gate.acquire(p.opts.write_timeout_ns)
 	if p.is_closed {
 		p.gate.release()
-		return nil, closed_error()
+		return closed_error()
 	}
 	if p.broken != nil {
 		p.gate.release()
-		return nil, p.broken
+		return p.broken
 	}
-	tx := &Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: &Changes{dirty: make(map[u32]*Dirty), statement: 1}}
+	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: &Changes{statement: 1}}
 	tx.take_snapshot()
 	tx.changes.saved_meta = tx.meta
-	return tx, nil
+	return nil
 }
 
 pub fn (tx *Tx) is_open() bool {
@@ -218,7 +246,7 @@ pub fn (tx *Tx) commit() error {
 		return done_error()
 	}
 	defer tx.finish()
-	if !tx.is_writable || len(tx.changes.dirty) == 0 && tx.meta == tx.state.meta {
+	if !tx.is_writable || tx.changes.dirty_count == 0 && tx.meta == tx.state.meta {
 		return nil
 	}
 	p := tx.pager
@@ -227,20 +255,61 @@ pub fn (tx *Tx) commit() error {
 	first := try tx.first_page()
 	write_meta(first, tx.meta, p.page_size, p.db_id)
 
-	numbers := make([]u32, 0, len(tx.changes.dirty))
-	for no, _ := range tx.changes.dirty {
-		if no <= tx.meta.page_count {
-			numbers = append(numbers, no)
+	c := tx.changes
+	numbers := make([]u32, 0, c.dirty_count)
+	pages := make([][]u8, 0, c.dirty_count)
+	if c.chunks == nil && c.dirty_map == nil {
+		for i := range c.small_count {
+			no := c.small_dirty[i].no
+			if no <= tx.meta.page_count {
+				numbers = append(numbers, no)
+			}
 		}
-	}
-	slices.sort(numbers)
-	pages := make([][]u8, len(numbers))
-	for i, no := range numbers {
-		d := tx.changes.dirty[no] or {
-			panic("storage: lost a page")
+		slices.sort(numbers)
+		for _, no := range numbers {
+			d := tx.find_dirty(no)
+			seal_page(p.crc, d.data, no)
+			pages = append(pages, d.data)
 		}
-		seal_page(p.crc, d.data, no)
-		pages[i] = d.data
+	} else {
+		for ci, blk := range c.chunks {
+			if blk == nil {
+				continue
+			}
+			base := u32(ci) << dirty_shift
+			if base > tx.meta.page_count {
+				break
+			}
+			for j := range dirty_chunk {
+				d := blk.pages[j]
+				if d == nil {
+					continue
+				}
+				no := base + u32(j)
+				if no <= tx.meta.page_count {
+					seal_page(p.crc, d.data, no)
+					numbers = append(numbers, no)
+					pages = append(pages, d.data)
+				}
+			}
+		}
+		if c.dirty_map != nil && len(c.dirty_map) > 0 {
+			extra := make([]u32, 0, len(c.dirty_map))
+			for no, _ := range c.dirty_map {
+				if no <= tx.meta.page_count {
+					extra = append(extra, no)
+				}
+			}
+			slices.sort(extra)
+			for _, no := range extra {
+				d := c.dirty_map[no] or {
+					panic("storage: lost a page")
+				}
+				seal_page(p.crc, d.data, no)
+				numbers = append(numbers, no)
+				pages = append(pages, d.data)
+			}
+		}
 	}
 	return p.append_commit(numbers, pages, tx.meta)
 }
@@ -249,7 +318,7 @@ pub fn (tx *Tx) commit() error {
 fn (tx *Tx) first_page() ([]u8, error) {
 	if tx.state.meta.page_count == 0 {
 		page := make([]u8, tx.pager.page_size)
-		tx.changes.dirty[1] = &Dirty{data: page, statement: tx.changes.statement}
+		tx.put_dirty(1, &Dirty{data: page, statement: tx.changes.statement})
 		return page, nil
 	}
 	return tx.get_mut(1)
@@ -279,14 +348,14 @@ pub fn (tx *Tx) undo_statement() void {
 	for i := len(tx.changes.undo) - 1; i >= 0; i-- {
 		u := tx.changes.undo[i]
 		if u.prev == nil {
-			delete(tx.changes.dirty, u.no)
+			tx.del_dirty(u.no)
 			tx.forget(u.no)
 		} else {
 			if u.copy != nil {
 				u.prev.data = u.copy
 			}
 			u.small.take_back(u.prev.data, tx.changes.saved)
-			tx.changes.dirty[u.no] = u.prev
+			tx.put_dirty(u.no, u.prev)
 			tx.forget(u.no)
 		}
 	}
@@ -315,7 +384,26 @@ fn (tx *Tx) get(no u32) ([]u8, error) {
 		return nil, done_error()
 	}
 	page := try tx.pager.fetch(no, tx.read_mark, tx)
-	if tx.is_expired.load() {
+	if tx.expired() {
+		return nil, expired_error()
+	}
+	return page, nil
+}
+
+fn (tx *Tx) expired() bool {
+	return atomic.load(&tx.is_expired, atomic.relaxed)
+}
+
+// Like get, for a read transaction.
+fn (tx *Tx) get_read(no u32) ([]u8, error) {
+	if no == 0 || no > tx.meta.page_count {
+		return nil, corrupt("there is a reference to " + page_name(no) + ", which does not exist")
+	}
+	if tx.is_done {
+		return nil, done_error()
+	}
+	page := try tx.pager.fetch(no, tx.read_mark, tx)
+	if tx.expired() {
 		return nil, expired_error()
 	}
 	return page, nil
@@ -327,6 +415,7 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 		return nil, dberr.new(.read_only, "a read transaction cannot change the database")
 	}
 	tx.changes.path_root = 0
+	tx.changes.append_root = 0
 	d := tx.find_dirty(no)
 	if d != nil {
 		if d.statement != tx.changes.statement {
@@ -340,7 +429,7 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	page := make([]u8, len(old))
 	copy(page, old)
 	tx.set_dirty(no, nil, page)
-	if len(tx.changes.dirty) == 1 {
+	if tx.changes.dirty_count == 1 {
 		tx.changes.is_alone = !tx.pager.has_readers()
 	}
 	if tx.changes.is_alone {
@@ -414,31 +503,131 @@ fn (tx *Tx) copy_page(page []u8) []u8 {
 
 fn (tx *Tx) set_dirty(no u32, prev *Dirty, page []u8) void {
 	tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: prev})
-	tx.changes.dirty[no] = &Dirty{data: page, statement: tx.changes.statement}
+	tx.put_dirty(no, &Dirty{data: page, statement: tx.changes.statement})
 	tx.forget(no)
+}
+
+fn (tx *Tx) put_dirty(no u32, d *Dirty) void {
+	c := tx.changes
+	if c.chunks == nil && c.dirty_map == nil {
+		for i := range c.small_count {
+			if c.small_dirty[i].no == no {
+				c.small_dirty[i].page = d
+				return
+			}
+		}
+		if c.small_count < len(c.small_dirty) {
+			c.small_dirty[c.small_count] = Recent{no: no, page: d}
+			c.small_count++
+			c.dirty_count++
+			return
+		}
+		// Promote inline entries to chunked table.
+		c.chunks = make([]*DirtyChunk, 4)
+		prev := c.small_dirty
+		count := c.small_count
+		c.small_count = 0
+		c.dirty_count = 0
+		for i := range count {
+			tx.put_dirty(prev[i].no, prev[i].page)
+		}
+	}
+	chunk := i64(no >> dirty_shift)
+	if chunk < max_direct_chunks {
+		if chunk >= len(c.chunks) {
+			size := len(c.chunks) * 2
+			if size <= chunk {
+				size = chunk + 1
+			}
+			if size > max_direct_chunks {
+				size = max_direct_chunks
+			}
+			grown := make([]*DirtyChunk, size)
+			copy(grown, c.chunks)
+			c.chunks = grown
+		}
+		blk := c.chunks[chunk]
+		if blk == nil {
+			blk = &DirtyChunk{}
+			c.chunks[chunk] = blk
+		}
+		at := i64(no) & (dirty_chunk - 1)
+		if blk.pages[at] == nil {
+			c.dirty_count++
+		}
+		blk.pages[at] = d
+		return
+	}
+	if c.dirty_map == nil {
+		c.dirty_map = make(map[u32]*Dirty)
+	}
+	if (c.dirty_map[no] or nil) == nil {
+		c.dirty_count++
+	}
+	c.dirty_map[no] = d
+}
+
+fn (tx *Tx) del_dirty(no u32) void {
+	c := tx.changes
+	if c.chunks == nil && c.dirty_map == nil {
+		for i := range c.small_count {
+			if c.small_dirty[i].no == no {
+				c.small_count--
+				c.small_dirty[i] = c.small_dirty[c.small_count]
+				c.small_dirty[c.small_count] = {}
+				c.dirty_count--
+				return
+			}
+		}
+		return
+	}
+	chunk := i64(no >> dirty_shift)
+	if chunk < len(c.chunks) {
+		if blk := c.chunks[chunk]; blk != nil {
+			at := i64(no) & (dirty_chunk - 1)
+			if blk.pages[at] != nil {
+				blk.pages[at] = nil
+				c.dirty_count--
+			}
+		}
+		return
+	}
+	if c.dirty_map != nil && (c.dirty_map[no] or nil) != nil {
+		delete(c.dirty_map, no)
+		c.dirty_count--
+	}
 }
 
 // Returns what the transaction made of a page, or nil if it did not change it.
 fn (tx *Tx) find_dirty(no u32) *Dirty {
-	at := i64(no) & (max_recent - 1)
-	if tx.changes.recent != nil && tx.changes.recent[at].no == no {
-		return tx.changes.recent[at].page
-	}
-	d := tx.changes.dirty[no] or nil
-	if d != nil && len(tx.changes.dirty) > 4 {
-		if tx.changes.recent == nil {
-			tx.changes.recent = make([]Recent, max_recent)
+	c := tx.changes
+	if c.chunks == nil && c.dirty_map == nil {
+		for i := range c.small_count {
+			if c.small_dirty[i].no == no {
+				return c.small_dirty[i].page
+			}
 		}
-		tx.changes.recent[at] = Recent{no: no, page: d}
+		return nil
 	}
-	return d
+	chunk := i64(no >> dirty_shift)
+	if chunk < len(c.chunks) {
+		if blk := c.chunks[chunk]; blk != nil {
+			return blk.pages[i64(no) & (dirty_chunk - 1)]
+		}
+		return nil
+	}
+	if c.dirty_map != nil {
+		return c.dirty_map[no] or nil
+	}
+	return nil
 }
 
 // Has to follow each change of dirty.
 fn (tx *Tx) forget(no u32) void {
 	tx.changes.path_root = 0
-	if tx.changes.recent != nil {
-		tx.changes.recent[i64(no) & (max_recent - 1)] = {}
+	tx.changes.append_root = 0
+	if tx.upper != nil {
+		tx.upper[i64(no) & (max_upper - 1)] = {}
 	}
 }
 
@@ -498,8 +687,10 @@ fn (tx *Tx) free(no u32) error {
 			put_u32(trunk, page_header, u32(count + 1))
 			if d != nil {
 				tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: d})
-				delete(tx.changes.dirty, no)
+				tx.del_dirty(no)
 				tx.forget(no)
+			} else if tx.changes.is_alone {
+				tx.pager.cache.drop(no, tx.read_mark)
 			}
 			return nil
 		}

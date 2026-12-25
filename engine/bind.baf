@@ -709,6 +709,10 @@ type SelectPlan struct {
 	limit         *Node
 	offset        *Node
 	is_correlated bool
+	// Single-table primary-key lookup with no grouping, sorting, distinct, limit or residual filters.
+	is_point      bool
+	point_last    i64 // trimmed length of source.needed
+	point_col     i64 // slot index if selecting a single column, else -1
 }
 
 type CorePlan struct {
@@ -788,6 +792,24 @@ fn (b *Binder) select(q *sql.Select, outer *Scope) (*SelectPlan, error) {
 		plan.offset = try b.limit(limits, *q.offset, "OFFSET")
 	}
 	plan.is_correlated = plan.is_correlated || limits.is_correlated
+	if is_single && plan.limit == nil && plan.offset == nil && len(plan.order) == 0 && !plan.is_correlated {
+		c := plan.cores[0]
+		if len(c.levels) == 1 && c.grouping == nil && !c.is_distinct && len(c.filters) == 0 && len(c.values) == 0 && len(c.order) == 0 {
+			l := c.levels[0]
+			if l.access.is_point && !l.is_left && len(l.other_filters) == 0 && l.source.table != nil && !l.source.table.is_system {
+				plan.is_point = true
+				last := len(l.source.needed)
+				for last > 0 && !l.source.needed[last - 1] {
+					last--
+				}
+				plan.point_last = last
+				plan.point_col = -1
+				if len(c.items) == 1 {
+					plan.point_col = slot_of(c.items[0])
+				}
+			}
+		}
+	}
 	b.ctes = saved
 	return plan, nil
 }

@@ -164,12 +164,16 @@ pub fn (db *DB) write(f fn(*Tx) error) error {
 
 // Starts a read transaction. Prefer `read`, which ends it in every case.
 pub fn (db *DB) begin_read() (*Tx, error) {
-	return &Tx{txn: try db.db.begin(false)}, nil
+	tx := &Tx{}
+	try db.db.begin_into(&tx.txn, false)
+	return tx, nil
 }
 
 // Starts the write transaction. Prefer `write`, which ends it in every case.
 pub fn (db *DB) begin_write() (*Tx, error) {
-	return &Tx{txn: try db.db.begin(true)}, nil
+	tx := &Tx{}
+	try db.db.begin_into(&tx.txn, true)
+	return tx, nil
 }
 
 // Runs one statement in a write transaction of its own.
@@ -230,7 +234,7 @@ pub fn (db *DB) stats() Stats {
 
 // Tx is a transaction. Only one task can use it at a time.
 pub type Tx struct {
-	txn *engine.Txn
+	txn engine.Txn
 }
 
 // Result says what a statement did.
@@ -285,15 +289,23 @@ fn in_statement(err error, text str) error {
 
 fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
 	p := try tx.txn.prepare(statement)
-	return tx.txn.execute(p, try to_params(p, args, make([]Value, len(args))))
+	params := try to_params(p, args, tx.txn.borrow_params(len(args)))
+	rows, is_borrowed := tx.txn.borrow_rows()
+	try tx.txn.execute_borrowed(p, params, rows, is_borrowed)
+	return rows, nil
 }
 
 // Like start, for a statement that ends before the next one starts.
 fn (tx *Tx) start_short(statement str, args []any) (*engine.Rows, error) {
-	p := try tx.txn.prepare(statement)
-	params := try to_params(p, args, tx.txn.short_params(len(args)))
+	p, run := try tx.txn.prepare_run(statement)
+	params := to_params(p, args, tx.txn.short_params(len(args))) catch err {
+		if run != nil {
+			tx.txn.give_back(run)
+		}
+		return nil, err
+	}
 	rows := tx.txn.short_rows()
-	try tx.txn.execute_into(p, params, rows)
+	try tx.txn.execute_short(p, run, params, rows)
 	return rows, nil
 }
 
@@ -302,11 +314,11 @@ fn (tx *Tx) start_short(statement str, args []any) (*engine.Rows, error) {
 pub fn (tx *Tx) query(statement str, args ...any) iter.TrySeq<Row> {
 	return yield => {
 		rows := try tx.start(statement, args)
+		defer rows.close()
 		columns := column_names(rows)
 		for {
 			values := try rows.next()
 			if values == nil || !yield(Row{columns: columns, values: values}) {
-				rows.close()
 				return nil
 			}
 		}
@@ -346,7 +358,7 @@ pub fn (r Row) get<T>(column str) (T, error) {
 	if i < 0 {
 		return out, dberr.new(.schema, "the result has no column " + column)
 	}
-	try scan_value(&out, r.values[i], column)
+	try scan_value(&out, &r.values[i], column)
 	return out, nil
 }
 

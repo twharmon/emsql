@@ -1,33 +1,36 @@
-import "testing"
+import (
+	"atomic"
+	"testing"
+)
 
 fn test_dropped_pages_come_back_once(t *testing.T) void {
 	c := new_cache(1, 4096)
 	sh := c.shard(1)
 	page := &Cached{no: 1}
-	sh.slot(1).main.store(page)
+	atomic.store(&sh.slot(1).main, page, atomic.release)
 	for range 10 {
 		sh.admit(page, []u8{1})
 		c.drop(1, 0)
-		t.assert(page.data.load() == nil, "the page has no data")
+		t.assert(atomic.load(&page.data, atomic.acquire) == nil, "the page has no data")
 	}
 	t.equal(len(sh.ring), 1, "places in the ring")
 
 	// Others take the place of the dropped page first, though it was used and they not.
-	page.used.store(true)
+	atomic.store(&page.used, true, atomic.relaxed)
 	others := []*Cached{}
 	for i := range sh.limit {
 		no := u32((i + 1) * shard_count + 1)
 		other := &Cached{no: no}
-		sh.slot(no).main.store(other)
+		atomic.store(&sh.slot(no).main, other, atomic.release)
 		sh.admit(other, []u8{2})
 		others = append(others, other)
 	}
 	t.equal(len(sh.ring), sh.limit, "places in the ring")
 	for _, other := range others {
-		t.assert(other.data.load() != nil, "the others are still there")
+		t.assert(atomic.load(&other.data, atomic.acquire) != nil, "the others are still there")
 	}
 	t.assert(!page.in_ring, "the dropped page gave up its place")
 	sh.admit(page, []u8{1})
-	t.assert(page.in_ring && page.data.load() != nil, "it can come back")
+	t.assert(page.in_ring && atomic.load(&page.data, atomic.acquire) != nil, "it can come back")
 	t.equal(len(sh.ring), sh.limit, "places in the ring")
 }

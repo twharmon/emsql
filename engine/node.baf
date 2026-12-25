@@ -165,6 +165,9 @@ pub type Run struct {
 	// For the next time the transaction runs the same statement.
 	prepared *Prepared
 	core     *CoreRun // the main one of the statement
+	regs     []types.Value // for point SELECT without CoreRun
+	reader   *types.RowReader // for point SELECT or direct UPDATE
+	out_row  []types.Value // reused output row for point SELECT
 	encoded  []u8
 	changes  []RowChange
 	// Memory for the key of a row, for an index entry, and for a row to insert.

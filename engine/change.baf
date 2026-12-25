@@ -4,6 +4,7 @@ import (
 	"github.com/twharmon/emsql/sql"
 	"github.com/twharmon/emsql/storage"
 	"github.com/twharmon/emsql/types"
+	"hint"
 	"strconv"
 	"slices"
 )
@@ -36,16 +37,22 @@ type InsertPlan struct {
 
 // Changes the rows that core finds. UPDATE has a set, DELETE does not.
 type ChangePlan struct {
-	table     *Table
-	core      *CorePlan
-	is_delete bool
-	set       []SetColumn
-	returning []*Node
+	table            *Table
+	core             *CorePlan
+	is_delete        bool
+	set              []SetColumn
+	returning        []*Node
 	// Whether there is at most one row, and nothing needs its values after it is
 	// stored. They can then share the memory of its page.
-	is_single bool
+	is_single        bool
 	// Whether a DELETE needs nothing of a row but its keys.
-	keys_only bool
+	keys_only        bool
+	// For UPDATE: whether any primary-key column is in set, and which indexes may change.
+	changes_pk       bool
+	affected_indexes []*Index
+	// Single-row primary-key UPDATE with no PK/index/check/FK/filter work.
+	can_direct       bool
+	reads_pk         bool
 }
 
 fn (b *Binder) change_table(name str) (*Table, error) {
@@ -212,8 +219,33 @@ fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Exp
 	}
 	p.is_single = !is_delete && len(p.core.levels) == 1 && p.core.levels[0].access.is_point && len(returning) == 0 && len(t.foreign_keys) == 0 && len(t.referenced_by) == 0
 	for _, c := range p.set {
-		// The old row goes before the new one is stored.
-		p.is_single = p.is_single && !has_column(t.primary_key, c.column)
+		if has_column(t.primary_key, c.column) {
+			p.changes_pk = true
+			// The old row goes before the new one is stored.
+			p.is_single = false
+		}
+		walk(c.value, n => {
+			if slot := slot_of(n); slot >= 0 && slot < len(t.columns) && t.is_key[slot] {
+				p.reads_pk = true
+			}
+		})
+	}
+	if !is_delete {
+		for _, index := range t.indexes {
+			affected := p.changes_pk || index.where != nil
+			if !affected {
+				for _, c := range p.set {
+					if has_column(index.columns, c.column) {
+						affected = true
+						break
+					}
+				}
+			}
+			if affected {
+				p.affected_indexes = append(p.affected_indexes, index)
+			}
+		}
+		p.can_direct = p.is_single && !p.changes_pk && len(p.affected_indexes) == 0 && len(p.core.filters) == 0 && len(p.core.levels[0].other_filters) == 0 && len(t.checks) == 0
 	}
 	nodes, columns := try b.returning(t, alias, returning)
 	p.returning = nodes
@@ -416,32 +448,38 @@ fn is_same_in(a []types.Value, b []types.Value, columns []i64) bool {
 // Replaces rows. All old entries go before new ones are added, so that
 // `SET id = id + 1` does not conflict with itself.
 fn (r *Run) update_rows(t *Table, changes []RowChange) error {
+	return r.update_rows_with(t, changes, t.indexes, true)
+}
+
+fn (r *Run) update_rows_with(t *Table, changes []RowChange, indexes []*Index, changes_pk bool) error {
 	for _, c := range changes {
 		try r.check_row(t, c.row)
 	}
-	for i := range len(changes) {
-		c := &changes[i]
-		for _, index := range t.indexes {
-			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.old)) {
-				continue
+	if changes_pk || len(indexes) > 0 {
+		for i := range len(changes) {
+			c := &changes[i]
+			for _, index := range indexes {
+				if c.keeps_entry(t, index) || !(try index.covers_row(r, c.old)) {
+					continue
+				}
+				before := r.entry_key(index, c.old, r.row_key(t, c.old))
+				if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
+					continue
+				}
+				_ = try storage.remove(r.tx, index.root, before)
 			}
-			before := r.entry_key(index, c.old, r.row_key(t, c.old))
-			if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
-				continue
+			if changes_pk && !is_same_in(c.old, c.row, t.primary_key) {
+				_ = try storage.remove(r.tx, t.root, r.row_key(t, c.old))
 			}
-			_ = try storage.remove(r.tx, index.root, before)
-		}
-		if !is_same_in(c.old, c.row, t.primary_key) {
-			_ = try storage.remove(r.tx, t.root, r.row_key(t, c.old))
 		}
 	}
 	for i := range len(changes) {
 		c := &changes[i]
 		new_key := r.row_key(t, c.row)
-		if !is_same_in(c.old, c.row, t.primary_key) && (try r.find_same(t, nil, c.row)) != nil {
+		if changes_pk && !is_same_in(c.old, c.row, t.primary_key) && (try r.find_same(t, nil, c.row)) != nil {
 			return unique_error(t, nil, c.row)
 		}
-		for _, index := range t.indexes {
+		for _, index := range indexes {
 			if c.keeps_entry(t, index) || !(try index.covers_row(r, c.row)) {
 				continue
 			}
@@ -802,7 +840,7 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 	t := p.table
 	if p.is_single {
 		// One row of VALUES needs no query.
-		try r.insert_row(p, nil, r.open_whole(p.query.cores[0]), out)
+		try r.insert_row(p, nil, p.query.cores[0].values[0], out)
 		return r.save_identity(t)
 	}
 	source := [][]types.Value{}
@@ -828,17 +866,18 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 	return r.save_identity(t)
 }
 
-// Inserts a row with the given values, or with those that x has.
-fn (r *Run) insert_row(p *InsertPlan, values []types.Value, x *CoreRun, out *Rows) error {
+// Inserts a row with the given values, or with those that nodes compute.
+fn (r *Run) insert_row(p *InsertPlan, values []types.Value, nodes []*Node, out *Rows) error {
 	t := p.table
 	if len(r.row) != len(t.columns) {
 		// Columns without a value stay NULL, as a statement always gives the same ones.
 		r.row = make([]types.Value, len(t.columns))
 	}
 	row := r.row
-	if x != nil {
-		for i, n := range x.plan.values[0] {
-			row[p.columns[i]] = try convert_for(try eval(n, x.frame), t, p.columns[i])
+	if nodes != nil {
+		f := Frame{run: r}
+		for i, n := range nodes {
+			row[p.columns[i]] = try convert_for(try eval(n, &f), t, p.columns[i])
 		}
 	} else {
 		for i, c := range p.columns {
@@ -961,8 +1000,52 @@ fn (r *Run) add_returning(nodes []*Node, row []types.Value, out *Rows) error {
 	return nil
 }
 
+fn (r *Run) direct_update(p *ChangePlan, out *Rows) error {
+	t := p.table
+	if cap(r.key) < 32 {
+		r.key = make([]u8, 0, 32)
+	}
+	f := Frame{run: r}
+	key, ok := try encode_point(r.key, t, &p.core.levels[0].access, &f)
+	r.key = key
+	if !ok {
+		return nil
+	}
+	b, found := try storage.get(r.tx, t.root, key)
+	if !found {
+		return nil
+	}
+	if len(r.row) != len(t.columns) {
+		r.row = make([]types.Value, len(t.columns))
+	}
+	if r.reader == nil {
+		wanted := make([]bool, len(t.columns))
+		for i := range len(t.columns) {
+			wanted[i] = p.reads_pk || !t.is_key[i]
+		}
+		r.reader = types.new_row_reader(t.primary_key, t.is_key, wanted, r.row)
+	}
+	n := try r.reader.read_single(key, b)
+	if hint.unlikely(n < len(t.columns)) {
+		try t.fill_missing(n, r.row)
+	}
+	f.regs = r.row
+	try set_values(t, p.set, r.row, &f, true)
+	for _, s := range p.set {
+		if t.columns[s.column].not_null && r.row[s.column].is_null() {
+			return column_error(.not_null, t, s.column, "cannot be NULL")
+		}
+	}
+	try r.put_row(t, key, r.row)
+	out.affected = 1
+	return nil
+}
+
 fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	t := p.table
+	if p.can_direct {
+		return r.direct_update(p, out)
+	}
 	if p.is_delete && len(p.core.levels[0].filters) == 0 && len(p.core.filters) == 0 && len(p.returning) == 0 && len(t.referenced_by) == 0 {
 		out.affected = try storage.count(r.tx, t.root)
 		try storage.clear(r.tx, t.root)
@@ -1005,7 +1088,7 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 		return r.delete_rows(t, rows)
 	}
 	out.affected = len(changes)
-	try r.update_rows(t, changes)
+	try r.update_rows_with(t, changes, p.affected_indexes, p.changes_pk)
 	for _, c := range changes {
 		try r.add_returning(p.returning, c.row, out)
 	}

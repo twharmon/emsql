@@ -26,7 +26,7 @@ import (
 const wal_magic str = "emsqlwl1"
 const wal_header i64 = 64
 const frame_header i64 = 24
-const write_batch i64 = 256
+const write_batch i64 = 64
 
 type WalHeader struct {
 	is_valid   bool
@@ -70,11 +70,11 @@ fn (p *Pager) read_wal_header() (WalHeader, error) {
 }
 
 fn (p *Pager) frame_checksum(chain u32, head []u8, page []u8) u32 {
-	b := make([]u8, 24)
-	put_u32(b, 0, chain)
+	var b [24]u8
+	put_u32(b[:], 0, chain)
 	copy(b[4:], head[:16])
-	put_u32(b, 20, get_u32(page, 0))
-	return crc32.checksum(b, p.crc)
+	put_u32(b[:], 20, get_u32(page, 0))
+	return crc32.checksum(b[:], p.crc)
 }
 
 // Rebuilds the index from the frames up to the last complete commit.
@@ -133,7 +133,7 @@ fn (p *Pager) restart_wal() void {
 		is_needed := false
 		list.mu.lock()
 		for r := list.first; r != nil; r = r.next {
-			is_needed = is_needed || r.read_mark != 0 && !r.is_expired.load()
+			is_needed = is_needed || r.read_mark != 0 && !r.expired()
 		}
 		list.mu.unlock()
 		if is_needed {

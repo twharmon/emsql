@@ -6,6 +6,7 @@ import (
 	"github.com/twharmon/emsql/storage"
 	"github.com/twharmon/emsql/types"
 	"slices"
+	"strings"
 	"task"
 	"unsafe"
 )
@@ -149,12 +150,23 @@ fn (s *LevelState) open_ranges() error {
 	s.is_exact = true
 	prefix := s.point[:0]
 	for i, n := range a.equal {
-		if at := slot_of(n); at >= 0 && t.columns[path_column(t, path, i)].kind == .integer {
-			// A value that was just decoded is slow to copy as a whole.
-			switch f.regs[at] {
-			case .integer(k):
-				prefix = types.append_key(prefix, .integer(k))
-				continue
+		if t.columns[path_column(t, path, i)].kind == .integer {
+			switch n.op {
+			case .slot(at):
+				// A value that was just decoded is slow to copy as a whole.
+				switch f.regs[at] {
+				case .integer(k):
+					prefix = types.append_key(prefix, .integer(k))
+					continue
+				default:
+				}
+			case .param(idx):
+				switch f.run.params[idx] {
+				case .integer(k):
+					prefix = types.append_key(prefix, .integer(k))
+					continue
+				default:
+				}
 			default:
 			}
 		}
@@ -214,21 +226,46 @@ fn (s *LevelState) open_ranges() error {
 		c := path_column(t, path, len(a.equal))
 		kind := t.columns[c].kind
 		digits := t.columns[c].digits
-		// NULL sorts first and is never inside a range.
-		s.low = append(bound_in(s.low, prefix, .null), types.key_end)
 		if a.low != nil {
-			v := try eval(a.low, f)
-			if v.is_null() {
-				return nil
+			has_low := false
+			if kind == .integer {
+				switch a.low.op {
+				case .param(idx):
+					switch f.run.params[idx] {
+					case .integer(k):
+						s.low = types.append_key(append(s.low[:0], ...prefix), .integer(k))
+						if a.low_op == .gt {
+							s.low = append(s.low, types.key_end)
+						}
+						r.start = s.low
+						has_low = true
+						if a.high == nil {
+							s.ranges = append(s.ranges, r)
+							return nil
+						}
+					default:
+					}
+				default:
+				}
 			}
-			converted, is_exact := try convert_bound(v, kind, digits)
-			s.low = bound_in(s.low, prefix, converted)
-			s.is_exact = s.is_exact && is_exact
-			if is_exact && a.low_op == .gt {
-				s.low = append(s.low, types.key_end)
+			if !has_low {
+				v := try eval(a.low, f)
+				if v.is_null() {
+					return nil
+				}
+				converted, is_exact := try convert_bound(v, kind, digits)
+				s.low = bound_in(s.low, prefix, converted)
+				s.is_exact = s.is_exact && is_exact
+				if is_exact && a.low_op == .gt {
+					s.low = append(s.low, types.key_end)
+				}
+				r.start = s.low
 			}
+		} else {
+			// NULL sorts first and is never inside a range.
+			s.low = append(bound_in(s.low, prefix, .null), types.key_end)
+			r.start = s.low
 		}
-		r.start = s.low
 		if a.high != nil {
 			v := try eval(a.high, f)
 			if v.is_null() {
@@ -429,10 +466,127 @@ fn (s *LevelState) next_stored() (bool, error) {
 	if s.level.access.is_scan() {
 		return s.next_scanned()
 	}
-	if !(try s.next_entry()) {
+	key, ok := try s.next_entry()
+	if !ok {
 		return false, nil
 	}
-	return true, s.read_entry()
+	return true, s.read_entry(key)
+}
+
+// Encodes a primary-key lookup key into dst. Returns (key, possible, error).
+// possible is false if a bound is NULL (without IS NULL) or not exact, so no row can match.
+fn encode_point(dst []u8, t *Table, a *Access, f *Frame) ([]u8, bool, error) {
+	prefix := dst[:0]
+	for i, n := range a.equal {
+		c := t.primary_key[i]
+		if t.columns[c].kind == .integer {
+			switch n.op {
+			case .param(idx):
+				switch f.run.params[idx] {
+				case .integer(k):
+					prefix = types.append_key(prefix, .integer(k))
+					continue
+				default:
+				}
+			default:
+			}
+		}
+		v := try eval(n, f)
+		if v.is_null() {
+			if !a.null_ok[i] {
+				return prefix, false, nil
+			}
+		} else if v.type_of() != t.columns[c].kind || t.columns[c].kind == .decimal {
+			converted, is_exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
+			if !is_exact {
+				return prefix, false, nil
+			}
+			v = converted
+		}
+		prefix = types.append_key(prefix, v)
+	}
+	return prefix, true, nil
+}
+
+// Executes a single-table primary-key point SELECT without opening CoreRun or SelectRun.
+fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
+	c := plan.cores[0]
+	l := c.levels[0]
+	t := l.source.table
+	if cap(r.key) < 32 {
+		r.key = make([]u8, 0, 32)
+	}
+	f := Frame{run: r}
+	key, ok := try encode_point(r.key, t, &l.access, &f)
+	r.key = key
+	if !ok {
+		return nil
+	}
+	b, found := try storage.get(r.tx, t.root, key)
+	if !found {
+		return nil
+	}
+	last := plan.point_last
+	if len(r.regs) < c.slots {
+		r.regs = make([]types.Value, c.slots)
+	}
+	if r.reader == nil {
+		r.reader = types.new_row_reader(t.primary_key, t.is_key, l.source.needed, r.regs[:last])
+	}
+	n := try r.reader.read_single(key, b)
+	if hint.unlikely(n < last) {
+		try t.fill_missing(n, r.regs[:last])
+	}
+	var row []types.Value
+	if reuse {
+		if len(r.out_row) != len(c.items) {
+			r.out_row = make([]types.Value, len(c.items))
+		}
+		row = r.out_row
+	} else {
+		row = make([]types.Value, len(c.items))
+	}
+	if at := plan.point_col; at >= 0 {
+		switch r.regs[at] {
+		case .integer(k):
+			row[0] = .integer(k)
+		case .text(s):
+			row[0] = .text(strings.clone(s))
+		default:
+			row[0] = types.own(r.regs[at])
+		}
+		r.regs[at] = .null
+		out.has_single = true
+		out.single = row
+		return nil
+	}
+	f.regs = r.regs
+	for i, item := range c.items {
+		if at := slot_of(item); at >= 0 {
+			switch r.regs[at] {
+			case .integer(k):
+				row[i] = .integer(k)
+				continue
+			case .text(s):
+				row[i] = .text(strings.clone(s))
+				continue
+			default:
+			}
+		}
+		v := eval(item, &f) catch err {
+			for j := range last {
+				r.regs[j] = .null
+			}
+			return err
+		}
+		row[i] = types.own(v)
+	}
+	for i := range last {
+		r.regs[i] = .null
+	}
+	out.has_single = true
+	out.single = row
+	return nil
 }
 
 fn (s *LevelState) next_point() (bool, error) {
@@ -441,6 +595,9 @@ fn (s *LevelState) next_point() (bool, error) {
 	}
 	s.has_point = false
 	src := s.level.source
+	if len(s.regs) == 0 {
+		return storage.has_near(s.x.run.tx, src.table.root, s.point, &s.finger)
+	}
 	b, found := try storage.get_near(s.x.run.tx, src.table.root, s.point, &s.finger)
 	if !found {
 		return false, nil
@@ -452,8 +609,7 @@ fn (s *LevelState) next_point() (bool, error) {
 // Decodes a row of a table with its key.
 fn (s *LevelState) read_stored(key []u8, b []u8) error {
 	r := s.row_reader()
-	try r.read_key(key, 0, len(key))
-	n := try r.read_row(b, 0, len(b))
+	n := try r.read_single(key, b)
 	if hint.unlikely(n < len(s.regs)) {
 		return s.level.source.table.fill_missing(n, s.regs)
 	}
@@ -472,14 +628,17 @@ fn (s *LevelState) row_reader() *types.RowReader {
 	return s.reader
 }
 
-// Reads the row that the index entry at the cursor refers to.
-fn (s *LevelState) read_entry() error {
+// Reads the row that the index entry refers to.
+fn (s *LevelState) read_entry(key []u8) error {
 	src := s.level.source
 	t := src.table
 	index := s.level.access.index
-	key := s.cursor.key()
-	for range len(index.columns) {
-		key = key[try types.key_size(key):]
+	if len(s.level.access.equal) == len(index.columns) && s.is_exact {
+		key = key[len(s.point):]
+	} else {
+		for range len(index.columns) {
+			key = key[try types.key_size(key):]
+		}
 	}
 	b, found := try storage.get_near(s.x.run.tx, t.root, key, &s.finger)
 	if !found {
@@ -499,16 +658,17 @@ fn (s *LevelState) open_cursor() *storage.Cursor {
 	return s.cursor
 }
 
-// Moves the cursor to the next entry in one of the ranges.
-fn (s *LevelState) next_entry() (bool, error) {
+// Moves the cursor to the next entry in one of the ranges, returning its key.
+fn (s *LevelState) next_entry() ([]u8, bool, error) {
 	a := &s.level.access
 	c := s.open_cursor()
 	for {
 		if !(try s.step()) {
-			return false, nil
+			return nil, false, nil
 		}
+		key := c.key()
 		r := &s.ranges[s.at - 1]
-		if a.is_reverse && r.start != nil && bytes.compare(c.key(), r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(c.key(), r.end) >= 0 {
+		if a.is_reverse && r.start != nil && bytes.compare(key, r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(key, r.end) >= 0 {
 			s.in_range = false
 			continue
 		}
@@ -516,7 +676,7 @@ fn (s *LevelState) next_entry() (bool, error) {
 		if s.scanned & 1023 == 0 {
 			try task.check_canceled()
 		}
-		return true, nil
+		return key, true, nil
 	}
 }
 
@@ -950,6 +1110,13 @@ fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
 			case .integer(k):
 				row[i] = .integer(k)
 				continue
+			case .text(s):
+				if !x.shares_memory {
+					row[i] = .text(strings.clone(s))
+				} else {
+					row[i] = .text(s)
+				}
+				continue
 			default:
 			}
 		}
@@ -1267,13 +1434,29 @@ fn (x *SelectRun) open(plan *SelectPlan, run *Run, outer *Frame) error {
 	x.plan = plan
 	x.run = run
 	x.outer = outer
-	x.left = try limit_value(plan.limit, run, outer, "LIMIT")
-	x.skip = try limit_value(plan.offset, run, outer, "OFFSET")
-	if x.skip < 0 {
-		x.skip = 0
+	if plan.limit == nil {
+		x.left = -1
+	} else {
+		x.left = try limit_value(plan.limit, run, outer, "LIMIT")
 	}
-	x.order = x.find_order()
-	x.distinct_to = x.last_distinct()
+	if plan.offset == nil {
+		x.skip = 0
+	} else {
+		x.skip = try limit_value(plan.offset, run, outer, "OFFSET")
+		if x.skip < 0 {
+			x.skip = 0
+		}
+	}
+	if len(plan.cores) == 1 {
+		c := plan.cores[0]
+		if !c.is_ordered {
+			x.order = c.order
+		}
+		x.distinct_to = -1
+	} else {
+		x.order = plan.order
+		x.distinct_to = x.last_distinct()
+	}
 	return nil
 }
 
@@ -1291,6 +1474,26 @@ fn (x *SelectRun) find_order() []SortKey {
 // Returns the next row, or nil after the last.
 fn (x *SelectRun) next() ([]types.Value, error) {
 	if x.left == 0 {
+		return nil, nil
+	}
+	if len(x.order) == 0 && x.skip == 0 && x.distinct_to < 0 && len(x.plan.cores) == 1 && x.core != nil && x.core.reads_table && x.core.plan.grouping == nil && !x.core.plan.is_distinct && x.core.sorter == nil {
+		s := &x.core.levels[0]
+		filters := s.level.filters
+		if s.is_exact {
+			filters = s.level.other_filters
+		}
+		for try s.next_scanned() {
+			if len(filters) == 0 || (try all_true(filters, x.core.frame)) {
+				row := try x.core.output(x.core.plan.items)
+				if x.left > 0 {
+					x.left--
+				}
+				return row, nil
+			}
+		}
+		x.core.is_done = true
+		x.core = nil
+		x.at++
 		return nil, nil
 	}
 	for {

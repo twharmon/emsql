@@ -54,12 +54,13 @@ pub fn (c *Cursor) seek(key []u8) error {
 	c.tx.lookups++
 	c.start()
 	c.is_valid = false
+	needle := new_needle(key)
 	no := c.root
 	for {
 		page := try c.push(no)
 		top := &c.levels[len(c.levels) - 1]
 		if page[8] == type_leaf {
-			top.idx, _ = search_leaf(page, key)
+			top.idx, _ = search_leaf(page, &needle)
 			if top.idx < cell_count(page) {
 				c.is_valid = true
 				return nil
@@ -67,24 +68,26 @@ pub fn (c *Cursor) seek(key []u8) error {
 			top.idx--
 			return c.next()
 		}
-		top.idx = search_interior(page, key)
+		top.idx = search_interior(page, &needle)
 		no = child_at(page, top.idx)
 	}
 }
 
 // Moves to the last key that is below key.
 pub fn (c *Cursor) seek_before(key []u8) error {
+	c.tx.lookups++
 	c.start()
 	c.is_valid = false
+	needle := new_needle(key)
 	no := c.root
 	for {
 		page := try c.push(no)
 		top := &c.levels[len(c.levels) - 1]
 		if page[8] == type_leaf {
-			top.idx, _ = search_leaf(page, key)
+			top.idx, _ = search_leaf(page, &needle)
 			return c.prev()
 		}
-		top.idx = search_interior(page, key)
+		top.idx = search_interior(page, &needle)
 		no = child_at(page, top.idx)
 	}
 }

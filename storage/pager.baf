@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // When commits wait for the disk.
@@ -81,7 +82,7 @@ type Readers struct {
 	_     [6]u64 // keeps two of them out of one cache line
 }
 
-const reader_lists i64 = 32
+const reader_lists i64 = 64
 
 fn (p *Pager) wal_path() str {
 	return p.path + "-wal"
@@ -236,22 +237,31 @@ pub const catalog_root u32 = 2
 // Returns page no as of mark. tx is the reader, or nil. If it expired meanwhile,
 // this may be the wrong page.
 fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
+	if mark == 0 {
+		if s := p.cache.slot(no); s != nil {
+			if data := atomic.load(&s.main_data, atomic.acquire); data != nil {
+				if !atomic.load(&s.main_used, atomic.relaxed) {
+					atomic.store(&s.main_used, true, atomic.relaxed)
+				}
+				return unsafe.slice_from<u8>(unsafe.ref_addr(data), p.page_size), nil
+			}
+		}
+	}
 	frame, cached := p.cache.find(no, mark)
 	if cached != nil {
-		data := cached.data.load()
-		if data != nil {
+		if data := atomic.load(&cached.data, atomic.acquire); data != nil {
 			// Storing it every time would make tasks compete for the cache line.
-			if !cached.used.load() {
-				cached.used.store(true)
+			if !atomic.load(&cached.used, atomic.relaxed) {
+				atomic.store(&cached.used, true, atomic.relaxed)
 			}
-			return *data, nil
+			return unsafe.slice_from<u8>(unsafe.ref_addr(data), p.page_size), nil
 		}
 	}
 
 	page := make([]u8, p.page_size)
 	err := p.read_raw(no, frame, page)
 	// The page may have been replaced while it was read.
-	if tx != nil && tx.is_expired.load() {
+	if tx != nil && tx.expired() {
 		return nil, expired_error()
 	}
 	if err != nil {
@@ -261,22 +271,22 @@ fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
 	sh := p.cache.shard(no)
 	sh.mu.lock()
 	defer sh.mu.unlock()
-	if tx != nil && tx.is_expired.load() {
+	if tx != nil && tx.expired() {
 		return nil, expired_error()
 	}
 	if frame == 0 {
 		slot := sh.slot(no)
-		if slot.main.load() == nil {
-			slot.main.store(&Cached{no: no})
+		if atomic.load(&slot.main, atomic.relaxed) == nil {
+			set_main(slot, &Cached{no: no})
 		}
-		cached = slot.main.load()
+		cached = atomic.load(&slot.main, atomic.relaxed)
 	} else {
 		_, now := p.cache.find(no, mark)
 		if now != cached {
 			return page, nil
 		}
 	}
-	if cached.data.load() == nil {
+	if atomic.load(&cached.data, atomic.relaxed) == nil {
 		sh.admit(cached, page)
 	}
 	return page, nil
@@ -313,7 +323,7 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 	for _, list := range p.readers {
 		list.mu.lock()
 		for r := list.first; r != nil; r = r.next {
-			if r.is_expired.load() {
+			if r.expired() {
 				continue
 			}
 			limit := r.state.frames
@@ -325,7 +335,7 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 			}
 			if is_big && now - r.started > p.opts.max_reader_age_ns {
 				// From here on its reads fail, so its pages can be replaced.
-				r.is_expired.store(true)
+				atomic.store(&r.is_expired, true, atomic.release)
 				continue
 			}
 			if limit < target {
@@ -358,9 +368,9 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 	for _, no := range pages {
 		frame, cached := p.cache.find(no, target)
 		data := buf
-		known := cached.data.load()
+		known := atomic.load(&cached.data, atomic.acquire)
 		if known != nil {
-			data = *known
+			data = unsafe.slice_from<u8>(unsafe.ref_addr(known), p.page_size)
 		} else {
 			try p.read_raw(no, frame, buf)
 		}
@@ -369,7 +379,7 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 		}
 		sh := p.cache.shard(no)
 		sh.mu.lock()
-		sh.slot(no).main.store(cached)
+		set_main(sh.slot(no), cached)
 		sh.mu.unlock()
 	}
 	size := p.db.size() catch err {
