@@ -130,7 +130,7 @@ neighbor that has room before it is split. Space from deleted rows is used again
 
 A commit is on the disk when `write` returns. It goes to a log, `app.emsql-wal`, and from there to `app.emsql` at a
 checkpoint, which happens every 1000 pages and on closing. Every page and every entry of the log has a CRC-32C, which is
-checked when it is read. The next `open` recovers after a crash.
+checked when it is read. So is the layout of the page: a damaged file gives `err_corrupt`, and does not stop the program. The next `open` recovers after a crash.
 
 After a large transaction the log is as large as its changes. The next time it starts over, it is cut to twice the size at
 which a checkpoint happens.
@@ -229,11 +229,25 @@ bench/run.py --full    # a minute and a half, for numbers to rely on
 
 ## Tests
 
-`baf test .` runs all of them, including simulated power loss at every step of a workload, and tasks
-that read while another writes and the cache is far too small. To compare random SQL with
-SQLite, which needs Python 3:
+`baf test .` runs the ordinary tests, including simulated power loss at every step of a workload, and tasks
+that read while another writes and the cache is far too small.
+
+`tests/check.py` looks for mistakes with random tests, for as long as you like. It needs only Python 3:
 
 ```
-baf build tests/sqlite/driver -o driver
-tests/sqlite/compare.py ./driver
+tests/check.py                                  # everything, 10 seconds each
+tests/check.py --seconds 600 --seed random      # longer, and different each time
+tests/check.py sqlite --seed 411 --count 1      # one of them again
 ```
+
+| Probe | Checks that |
+|---|---|
+| `sqlite` | random SQL gives the same results as in SQLite |
+| `garbled` | SQL without sense gives errors, and leaves the database sound |
+| `alter` | changed tables are sound, and a dump of them makes the same database |
+| `decimals`, `documents` | exact numbers and JSON agree with Python |
+| `damage` | files with wrong content give errors, even if their checksums are right |
+| `faults` | no commit is lost or half there after a power loss or an I/O error |
+| `crash` | the same after a process was killed |
+
+Every push runs both, and `baf test` also as an optimized build.

@@ -14,6 +14,8 @@ pub type Cursor struct {
 	tx           *Tx
 	root         u32
 	levels       []Level
+	// The pages since the last seek. After one, a cursor only goes in one direction.
+	budget       Budget
 	pub is_valid bool
 }
 
@@ -32,10 +34,16 @@ pub fn (c *Cursor) set_tx(tx *Tx) void {
 	c.levels = all[:0]
 }
 
+fn (c *Cursor) start() void {
+	c.levels = c.levels[:0]
+	c.budget = new_budget()
+}
+
 fn (c *Cursor) push(no u32) ([]u8, error) {
 	if len(c.levels) > max_depth {
-		return nil, corrupt("a tree has a loop")
+		return nil, has_loop()
 	}
+	try c.budget.spend(c.tx)
 	page := try c.tx.tree_page(no)
 	c.levels = append(c.levels, Level{page: page})
 	return page, nil
@@ -44,7 +52,7 @@ fn (c *Cursor) push(no u32) ([]u8, error) {
 // Moves to the first key that is at least key.
 pub fn (c *Cursor) seek(key []u8) error {
 	c.tx.lookups++
-	c.levels = c.levels[:0]
+	c.start()
 	c.is_valid = false
 	no := c.root
 	for {
@@ -66,7 +74,7 @@ pub fn (c *Cursor) seek(key []u8) error {
 
 // Moves to the last key that is below key.
 pub fn (c *Cursor) seek_before(key []u8) error {
-	c.levels = c.levels[:0]
+	c.start()
 	c.is_valid = false
 	no := c.root
 	for {
@@ -82,13 +90,13 @@ pub fn (c *Cursor) seek_before(key []u8) error {
 }
 
 pub fn (c *Cursor) first() error {
-	c.levels = c.levels[:0]
+	c.start()
 	try c.down_first(c.root)
 	return c.settle_forward()
 }
 
 pub fn (c *Cursor) last() error {
-	c.levels = c.levels[:0]
+	c.start()
 	try c.down_last(c.root)
 	return c.settle_backward()
 }

@@ -97,7 +97,7 @@ fn (p *Pager) recover(head WalHeader) error {
 		}
 		no := get_u32(buf, 0)
 		sum := p.frame_checksum(chain, buf, page)
-		if sum != get_u32(buf, 16) || check_page(p.crc, page, no) != nil {
+		if no == 0 || sum != get_u32(buf, 16) || check_page(p.crc, page, no) != nil {
 			break
 		}
 		chain = sum

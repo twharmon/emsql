@@ -297,7 +297,8 @@ fn (p *Pager) read_raw(no u32, frame u32, page []u8) error {
 	if n != p.page_size {
 		return corrupt(page_name(no) + " is past the end of the file")
 	}
-	return check_page(p.crc, page, no)
+	try check_page(p.crc, page, no)
+	return check_layout(page, no)
 }
 
 // Copies committed frames to the database file, as far as open read transactions

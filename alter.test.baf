@@ -291,3 +291,11 @@ fn test_migrate_with_both_and_from_many_tasks(t *testing.T) void {
 		expect(t, db, [][]str{{"SELECT id FROM a", "1\n2\n3"}})
 	}
 }
+
+// Not in the order of whatever index has all columns.
+fn test_dumps_go_in_the_order_of_the_key(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER, UNIQUE (n, id)); INSERT INTO a VALUES (1, 30), (2, 20), (3, 10)")
+	script := &Buffer{}
+	ok(t, db.dump(script))
+	t.assert(strings.contains(str(script.out), "(1, 30),\n  (2, 20),\n  (3, 10)"), str(script.out))
+}

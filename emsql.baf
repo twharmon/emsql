@@ -400,8 +400,13 @@ fn dump_rows(tx *Tx, t *engine.Table, w io.Writer) error {
 			overriding = " OVERRIDING SYSTEM VALUE"
 		}
 	}
+	key := []str{}
+	for _, c := range t.primary_key {
+		key = append(key, sql.quote_name(t.columns[c].name))
+	}
 	n := 0
-	try for row := range tx.query("SELECT " + names + " FROM " + sql.quote_name(t.name)) {
+	// In this order, the rows also go quickly into another database.
+	try for row := range tx.query("SELECT " + names + " FROM " + sql.quote_name(t.name) + " ORDER BY " + strings.join(key, ", ")) {
 		line := ",\n  ("
 		if n % 100 == 0 {
 			line = "INSERT INTO " + sql.quote_name(t.name) + " (" + names + ")" + overriding + " VALUES\n  ("

@@ -1,0 +1,49 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: baf test ${{ matrix.build }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        build: ["--debug", "--optimized"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: .github/install-baf.sh
+      - run: baf fmt --check .
+      - run: baf check .
+      - run: baf test . ${{ matrix.build }}
+
+  probes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: .github/install-baf.sh
+      # The same seeds each time, so that a failure belongs to the change.
+      - run: tests/check.py --seconds 30 --jobs 4
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: failed
+          path: .check/failed
+          include-hidden-files: true
+          if-no-files-found: ignore

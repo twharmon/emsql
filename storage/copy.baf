@@ -8,8 +8,13 @@ pub fn (tx *Tx) backup(vfs Vfs, path str) error {
 		return dberr.new(.misuse, "cannot back up to " + path + ": the file exists")
 	}
 	free := make(map[u32]bool)
+	budget := new_budget()
 	for no := tx.meta.free_head; no != 0; {
+		try budget.spend(tx)
 		trunk := try tx.get(no)
+		if trunk[8] != type_free {
+			return corrupt(page_name(no) + " is not a list of free pages")
+		}
 		for i := range i64(get_u32(trunk, page_header)) {
 			free[get_u32(trunk, free_entries + i * 4)] = true
 		}

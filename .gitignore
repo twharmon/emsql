@@ -4,3 +4,5 @@
 *.emsql-wal
 /bench/.build/
 .bench-*/
+/.check/
+__pycache__/

@@ -1,0 +1,78 @@
+//! Writes to a database until it is killed, and says which commits were acknowledged.
+//! tests/probes/crash.py uses it.
+//!
+//!     crash write <file>    prints the number of each commit once it is done
+//!     crash verify <file>   prints the last commit, and how many problems there are
+
+import (
+	"fmt"
+	"github.com/twharmon/emsql"
+	"os"
+	"strings"
+)
+
+fn say(s str) error {
+	_ = try os.stdout().write([]u8(s + "\n"))
+	return nil
+}
+
+fn last_batch(db *emsql.DB) (i64, error) {
+	n := 0
+	try db.read(tx => {
+		n = try emsql.query_one<i64>(tx, "SELECT coalesce(max(batch), 0) FROM log")
+		return nil
+	})
+	return n, nil
+}
+
+fn verify(db *emsql.DB) error {
+	problems := len(try db.integrity_check())
+	is_there := false
+	try db.read(tx => {
+		is_there = (try emsql.query_one<i64>(tx, "SELECT count(*) FROM emsql_schema WHERE name = 'log'")) == 1
+		if is_there {
+			problems += try emsql.query_one<i64>(tx, "SELECT count(*) FROM log WHERE rows <> (SELECT count(*) FROM t WHERE t.batch = log.batch)")
+		}
+		return nil
+	})
+	if !is_there {
+		return say(fmt.sprintf("0 %d", problems))
+	}
+	return say(fmt.sprintf("%d %d", try last_batch(db), problems))
+}
+
+fn write_batch(tx *emsql.Tx, batch i64) error {
+	rows := 1 + batch % 13
+	for i := range rows {
+		try tx.exec("INSERT INTO t (batch, s) VALUES ($1, $2)", batch, strings.repeat("q", batch * i % 400))
+	}
+	try tx.exec("INSERT INTO log VALUES ($1, $2)", batch, rows)
+	if batch % 50 == 0 {
+		try tx.exec("DELETE FROM t WHERE batch < $1", batch - 200)
+		try tx.exec("DELETE FROM log WHERE batch < $1", batch - 200)
+	}
+	if batch % 6 == 3 {
+		// Large commits between small ones.
+		try tx.exec("ALTER TABLE t ALTER COLUMN s TYPE JSON USING json_array(s)")
+		try tx.exec("ALTER TABLE t ALTER COLUMN s TYPE TEXT USING s->>0")
+	}
+	return nil
+}
+
+fn main() error {
+	args := os.args()
+	// Few pages, so that the log starts over often.
+	db := try emsql.open_with(args[2], emsql.Options{checkpoint_pages: 20})
+	if args[1] == "verify" {
+		try verify(db)
+		return db.close()
+	}
+	try db.write(tx => tx.exec_script("CREATE TABLE IF NOT EXISTS t (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, batch INTEGER, s TEXT); CREATE INDEX IF NOT EXISTS by_batch ON t (batch); CREATE TABLE IF NOT EXISTS log (batch INTEGER PRIMARY KEY, rows INTEGER)"))
+	for batch := (try last_batch(db)) + 1; ; batch++ {
+		try db.write(tx => write_batch(tx, batch))
+		try say(fmt.sprintf("%d", batch))
+		if batch % 90 == 0 {
+			try db.vacuum()
+		}
+	}
+}

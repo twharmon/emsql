@@ -1,0 +1,15 @@
+import (
+	"task"
+	"testing"
+)
+
+fn test_faults_keep_commits_whole(t *testing.T) void {
+	task.scope(s => {
+		for part := range 6 {
+			s.spawn(() => run_seeds(part * 6, 6))
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+}

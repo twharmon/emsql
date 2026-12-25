@@ -186,13 +186,19 @@ fn (r *Report) check_overflow(page []u8, i i64, name str) void {
 
 // Reports pages that belong to nothing.
 pub fn (r *Report) finish() void {
-	lost := 0
-	for no := u32(1); no <= r.tx.meta.page_count; no++ {
-		if !(r.seen[no] or false) {
-			lost++
-			if lost <= 5 {
-				r.add(page_name(no) + " belongs to nothing")
-			}
+	used := 0
+	for no, _ := range r.seen {
+		if no != 0 && no <= r.tx.meta.page_count {
+			used++
+		}
+	}
+	lost := i64(r.tx.meta.page_count) - used
+	// This ends soon even if the number of pages is wrong and very large.
+	shown := 0
+	for no := i64(1); shown < 5 && shown < lost; no++ {
+		if !(r.seen[u32(no)] or false) {
+			shown++
+			r.add(page_name(u32(no)) + " belongs to nothing")
 		}
 	}
 	if lost > 5 {

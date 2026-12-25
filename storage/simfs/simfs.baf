@@ -37,6 +37,15 @@ pub type SimFs struct {
 	// Makes the next write fail once, after writing half of the data.
 	pub fail_next_write bool
 	pub syncs           i64
+	// The operations that sync, shorten or remove a file. The order around them matters.
+	pub turns           []i64
+	// Makes only this operation fail, as `ops` counts them. 0 means none.
+	pub fail_once_at    i64
+	// The same for reads, which `reads` counts.
+	pub fail_read_at    i64
+	pub reads           i64
+	// How often one of the last two did.
+	pub hits            i64
 }
 
 pub fn create(seed u64) *SimFs {
@@ -54,6 +63,10 @@ fn (fs *SimFs) step() error {
 	fs.ops++
 	if fs.fail_at != 0 && fs.ops >= fs.fail_at {
 		return errors.new("simulated power loss")
+	}
+	if fs.ops == fs.fail_once_at {
+		fs.hits++
+		return errors.new("simulated I/O error")
 	}
 	return nil
 }
@@ -164,6 +177,7 @@ pub fn (fs *SimFs) remove(path str) error {
 	fs.mu.lock()
 	defer fs.mu.unlock()
 	try fs.step()
+	fs.turns = append(fs.turns, fs.ops)
 	node := fs.files[path] or {
 		return errors.new("no such file: " + path)
 	}
@@ -195,6 +209,11 @@ pub fn (f *SimFile) read_at(buf []u8, offset i64) (i64, error) {
 	defer f.fs.mu.unlock()
 	if f.fs.fail_at != 0 && f.fs.ops >= f.fs.fail_at {
 		return 0, errors.new("simulated power loss")
+	}
+	f.fs.reads++
+	if f.fs.reads == f.fs.fail_read_at {
+		f.fs.hits++
+		return 0, errors.new("simulated read error")
 	}
 	if offset >= len(f.node.live) {
 		return 0, nil
@@ -235,6 +254,7 @@ pub fn (f *SimFile) truncate(size i64) error {
 	f.fs.mu.lock()
 	defer f.fs.mu.unlock()
 	try f.fs.step()
+	f.fs.turns = append(f.fs.turns, f.fs.ops)
 	w := Write{offset: size}
 	f.node.live = apply(f.node.live, w)
 	f.node.pending = append(f.node.pending, w)
@@ -246,6 +266,7 @@ pub fn (f *SimFile) datasync() error {
 	defer f.fs.mu.unlock()
 	try f.fs.step()
 	f.fs.syncs++
+	f.fs.turns = append(f.fs.turns, f.fs.ops)
 	if f.fs.fail_next_sync {
 		f.fs.fail_next_sync = false
 		f.node.pending = nil

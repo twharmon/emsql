@@ -461,6 +461,9 @@ fn (tx *Tx) alloc(kind u8) (u32, []u8, error) {
 		if count > 0 {
 			trunk = try tx.get_mut(no)
 			no = get_u32(trunk, free_entries + (count - 1) * 4)
+			if no <= catalog_root || no > tx.meta.page_count || no == tx.meta.free_head {
+				return 0, nil, corrupt("the list of free pages has a wrong entry for " + page_name(no))
+			}
 			put_u32(trunk, page_header, u32(count - 1))
 		} else {
 			tx.meta.free_head = get_u32(trunk, 16)
@@ -485,6 +488,9 @@ fn (tx *Tx) free(no u32) error {
 	tx.meta.free_count++
 	if head != 0 {
 		trunk := try tx.get(head)
+		if trunk[8] != type_free {
+			return corrupt(page_name(head) + " is not a list of free pages")
+		}
 		count := i64(get_u32(trunk, page_header))
 		if free_entries + (count + 1) * 4 <= tx.pager.page_size {
 			trunk = try tx.get_mut(head)

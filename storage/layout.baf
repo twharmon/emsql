@@ -1,0 +1,153 @@
+import (
+	"hint"
+	"unsafe"
+)
+
+// A damaged file must give an error and never a panic or a loop without end. Bits that
+// flip are found by the checksum of a page, but a file can also come from a stranger, or
+// from a faulty version of emsql.
+//
+// Each page is checked once, when it is read from a file, so that all other code can rely
+// on what it finds inside a page. What a page says about others is only known once they
+// are read, so what follows such references counts the pages.
+
+// Checks that everything a page refers to in itself is there.
+fn check_layout(page []u8, no u32) error {
+	switch page[8] {
+	case type_meta, type_overflow:
+		return nil
+	case type_free:
+		if i64(get_u32(page, page_header)) > (len(page) - free_entries) / 4 {
+			return bad_layout(no)
+		}
+		return nil
+	case type_leaf, type_interior:
+	default:
+		return corrupt(page_name(no) + " has an unknown type")
+	}
+	n := cell_count(page)
+	top := get_u16(page, 12)
+	if page_header + n * 2 > top || top > len(page) {
+		return bad_layout(no)
+	}
+	used := 0
+	if page[8] == type_leaf {
+		b := unsafe.slice_ptr(page)
+		for i := range n {
+			at := i64(b.add(page_header + i * 2).cast<u16>().load_unaligned())
+			if at < top || at >= len(page) {
+				return bad_layout(no)
+			}
+			// Nearly all lengths are one byte. This runs for every cell of every page that is
+			// read, so it does without checks that the lines around it make.
+			size := i64(b.add(at).load())
+			value := at + 1 + size
+			if hint.likely(size < 128 && value < len(page)) {
+				n_value := i64(b.add(value).load())
+				if hint.likely(n_value < 128) {
+					end := value + 1 + n_value
+					if end > len(page) {
+						return bad_layout(no)
+					}
+					used += end - at
+					continue
+				}
+			}
+			size = long_cell_size(page, at)
+			if size < 0 {
+				return bad_layout(no)
+			}
+			used += size
+		}
+	} else {
+		if get_u32(page, 16) == 0 {
+			return bad_layout(no)
+		}
+		for i := range n {
+			at := cell_at(page, i)
+			if at < top || at + 4 >= len(page) || get_u32(page, at) == 0 {
+				return bad_layout(no)
+			}
+			size, start := read_size(page, at + 4)
+			if size > max_key(len(page)) || start + size > len(page) {
+				return bad_layout(no)
+			}
+			used += start + size - at
+		}
+	}
+	// Otherwise the free space would not be enough for what the page says fits.
+	if used + get_u16(page, 14) > len(page) - top {
+		return bad_layout(no)
+	}
+	return nil
+}
+
+// Returns the size of a leaf cell, or -1 if it does not end within the page.
+@hint.no_inline()
+fn long_cell_size(page []u8, at i64) i64 {
+	size, start := read_size(page, at)
+	if size > max_key(len(page)) || start + size >= len(page) {
+		return -1
+	}
+	end := value_at(page, at).end()
+	if end > len(page) {
+		return -1
+	}
+	return end - at
+}
+
+@hint.cold()
+fn bad_layout(no u32) error {
+	return corrupt(page_name(no) + " is damaged inside")
+}
+
+@hint.cold()
+fn has_loop() error {
+	return corrupt("a tree or list of pages has a loop")
+}
+
+// Returns a number of pages that the snapshot of tx cannot have more of. The page count in
+// the file is not enough, because it can be damaged too.
+fn (tx *Tx) most_pages() (i64, error) {
+	size := tx.pager.db.size() catch err {
+		return 0, io_error(err, "size of " + tx.pager.path)
+	}
+	most := size / tx.pager.page_size + i64(tx.state.frames) + 1
+	if tx.is_writable {
+		most += len(tx.changes.dirty)
+	}
+	return most, nil
+}
+
+// Budget limits how many pages something visits that sees each page once at most.
+type Budget struct {
+	used  i64
+	limit i64
+}
+
+// Counts a page. Few need more than the first limit, so the real one is only looked up then.
+fn (b *Budget) spend(tx *Tx) error {
+	b.used++
+	if hint.likely(b.used <= b.limit) {
+		return nil
+	}
+	return b.extend(tx)
+}
+
+@hint.no_inline()
+fn (b *Budget) extend(tx *Tx) error {
+	b.limit = try tx.most_pages()
+	if b.limit < first_budget {
+		b.limit = first_budget
+	}
+	if b.used > b.limit {
+		return has_loop()
+	}
+	return nil
+}
+
+const first_budget i64 = 1000
+
+fn new_budget() Budget {
+	return Budget{limit: first_budget}
+}

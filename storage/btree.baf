@@ -480,7 +480,7 @@ fn find_leaf(tx *Tx, root u32, key []u8) ([]u8, error) {
 	page := try tx.tree_page(root)
 	for depth := 0; page[8] == type_interior; depth++ {
 		if depth > max_depth {
-			return nil, corrupt("a tree has a loop")
+			return nil, has_loop()
 		}
 		page = try tx.tree_page(child_at(page, search_interior(page, key)))
 	}
@@ -519,6 +519,7 @@ fn cell_value(tx *Tx, page []u8, i i64) ([]u8, error) {
 // Reads a value of size n that goes on in overflow pages from next.
 @hint.no_inline()
 fn long_value(tx *Tx, begin []u8, next u32, n i64) ([]u8, error) {
+	try tx.check_long(n)
 	local := len(begin)
 	out := make([]u8, n)
 	copy(out, begin)
@@ -533,6 +534,14 @@ fn long_value(tx *Tx, begin []u8, next u32, n i64) ([]u8, error) {
 	return out, nil
 }
 
+// Checks that there can be enough pages for a value of size n.
+fn (tx *Tx) check_long(n i64) error {
+	if n > first_budget * min_page_size && n / tx.pager.page_size > try tx.most_pages() {
+		return corrupt("a value is longer than the file")
+	}
+	return nil
+}
+
 fn has_overflow(page []u8, i i64) bool {
 	v := value_at(page, cell_at(page, i))
 	return v.local < v.size
@@ -543,6 +552,7 @@ fn free_overflow(tx *Tx, page []u8, i i64) error {
 	if v.local == v.size {
 		return nil
 	}
+	try tx.check_long(v.size)
 	next := get_u32(page, v.start + v.local)
 	for left := v.size - v.local; left > 0; left -= len(page) - page_header {
 		over := try tx.get(next)
@@ -658,7 +668,7 @@ fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
 	no := root
 	for {
 		if len(path) > max_depth {
-			return nil, false, corrupt("a tree has a loop")
+			return nil, false, has_loop()
 		}
 		page := try tx.node(no)
 		if page[8] == type_leaf {
@@ -811,6 +821,9 @@ fn (tx *Tx) share_cells(above Step, step Step, cell []u8) (bool, error) {
 	right_no := child_at(parent, left_idx + 1)
 	left := try tx.node(left_no)
 	right := try tx.node(right_no)
+	if left[8] != type_leaf || right[8] != type_leaf || left_no == right_no {
+		return false, corrupt("neighbors in a tree do not match")
+	}
 	count := cell_count(left)
 	cells := make([][]u8, 0, count + cell_count(right) + 1)
 	idx := step.idx
@@ -974,6 +987,9 @@ fn merge_with_sibling(tx *Tx, above Step, no u32) (bool, error) {
 		right_no := child_at(parent, left + 1)
 		left_page := try tx.node(left_no)
 		right_page := try tx.node(right_no)
+		if left_page[8] != page[8] || right_page[8] != page[8] || left_no == right_no {
+			return false, corrupt("neighbors in a tree do not match")
+		}
 		used := 2 * usable - free_space(left_page) - free_space(right_page)
 		is_interior := page[8] == type_interior
 		if is_interior {
@@ -1005,7 +1021,7 @@ fn merge_with_sibling(tx *Tx, above Step, no u32) (bool, error) {
 
 // Moves the content of the root's only child into the root.
 fn shrink_root(tx *Tx, root u32) error {
-	for {
+	for range max_depth {
 		page := try tx.get(root)
 		if page[8] != type_interior || cell_count(page) > 0 {
 			return nil
@@ -1016,11 +1032,13 @@ fn shrink_root(tx *Tx, root u32) error {
 		copy(changed[8:], child[8:])
 		try tx.free(child_no)
 	}
+	return has_loop()
 }
 
 // Removes all keys and keeps the root page.
 pub fn clear(tx *Tx, root u32) error {
-	try free_below(tx, root, 0)
+	budget := new_budget()
+	try free_below(tx, root, 0, &budget)
 	page := try tx.get_mut(root)
 	init_page(page, type_leaf)
 	return nil
@@ -1028,14 +1046,16 @@ pub fn clear(tx *Tx, root u32) error {
 
 // Removes the tree and its root page.
 pub fn drop_tree(tx *Tx, root u32) error {
-	try free_below(tx, root, 0)
+	budget := new_budget()
+	try free_below(tx, root, 0, &budget)
 	return tx.free(root)
 }
 
-fn free_below(tx *Tx, no u32, depth i64) error {
+fn free_below(tx *Tx, no u32, depth i64, budget *Budget) error {
 	if depth > max_depth {
-		return corrupt("a tree has a loop")
+		return has_loop()
 	}
+	try budget.spend(tx)
 	page := try tx.node(no)
 	n := cell_count(page)
 	if page[8] == type_leaf {
@@ -1046,7 +1066,7 @@ fn free_below(tx *Tx, no u32, depth i64) error {
 	}
 	for i := range n + 1 {
 		child := child_at(page, i)
-		try free_below(tx, child, depth + 1)
+		try free_below(tx, child, depth + 1, budget)
 		try tx.free(child)
 	}
 	return nil
@@ -1054,20 +1074,22 @@ fn free_below(tx *Tx, no u32, depth i64) error {
 
 // Returns the number of keys.
 pub fn count(tx *Tx, root u32) (i64, error) {
-	return count_below(tx, root, 0)
+	budget := new_budget()
+	return count_below(tx, root, 0, &budget)
 }
 
-fn count_below(tx *Tx, no u32, depth i64) (i64, error) {
+fn count_below(tx *Tx, no u32, depth i64, budget *Budget) (i64, error) {
 	if depth > max_depth {
-		return 0, corrupt("a tree has a loop")
+		return 0, has_loop()
 	}
+	try budget.spend(tx)
 	page := try tx.node(no)
 	if page[8] == type_leaf {
 		return cell_count(page), nil
 	}
 	total := 0
 	for i := range cell_count(page) + 1 {
-		total += try count_below(tx, child_at(page, i), depth + 1)
+		total += try count_below(tx, child_at(page, i), depth + 1, budget)
 	}
 	return total, nil
 }

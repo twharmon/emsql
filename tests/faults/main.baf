@@ -1,0 +1,182 @@
+//! Runs changes of data and tables on a simulated file system that fails at one point,
+//! by a loss of power, an error of a write or sync, or an error of a read. Afterwards
+//! the database has to have all commits that were acknowledged, and nothing of those
+//! that failed.
+//!
+//!     faults <first seed> <count>
+
+import (
+	"errors"
+	"fmt"
+	"github.com/twharmon/emsql"
+	"github.com/twharmon/emsql/storage/simfs"
+	"os"
+	"strconv"
+)
+
+fn steps() []str {
+	return []str{
+		"CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER, s TEXT); CREATE INDEX an ON a (n)",
+		"INSERT INTO a SELECT step, step * 7, 'x' FROM log",
+		"ALTER TABLE a ADD COLUMN d DECIMAL(8, 2) DEFAULT 1.25",
+		"INSERT INTO a SELECT id + 100, n, 'text that is long enough to fill the pages of the table', 2.5 FROM a",
+		"ALTER TABLE a ALTER COLUMN n TYPE DECIMAL(10, 3)",
+		"INSERT INTO a SELECT id + 1000, n + 1, s, d FROM a; INSERT INTO a SELECT id + 2000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 4000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 8000, n + 2, s, d FROM a",
+		"INSERT INTO a SELECT id + 16000, n + 1, s, d FROM a; INSERT INTO a SELECT id + 32000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 64000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 128000, n + 2, s, d FROM a",
+		"INSERT INTO a SELECT id + 256000, n + 1, s, d FROM a; INSERT INTO a SELECT id + 512000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 1024000, n + 2, s, d FROM a; INSERT INTO a SELECT id + 2048000, n + 2, s, d FROM a",
+		"ALTER TABLE a ALTER COLUMN d DROP DEFAULT",
+		"UPDATE a SET n = n + 1 WHERE id = 1",
+		"ALTER TABLE a ADD CONSTRAINT pos CHECK (n >= 0)",
+		"DELETE FROM a WHERE id % 3 = 0",
+		"ALTER TABLE a ALTER COLUMN id TYPE TEXT",
+		"UPDATE a SET s = 'y' WHERE n > 20",
+		"ALTER TABLE a ADD COLUMN u UUID UNIQUE DEFAULT uuid()",
+		"ALTER TABLE a DROP COLUMN s",
+		"DROP INDEX an",
+	}
+}
+
+fn count_steps(db *emsql.DB) (i64, error) {
+	n := 0
+	try db.read(tx => {
+		n = try emsql.query_one<i64>(tx, "SELECT count(*) FROM log")
+		return nil
+	})
+	return n, nil
+}
+
+// Work says how far a run got.
+type Work struct {
+	acknowledged i64
+	// The step that failed at the end, or 0. A commit whose sync failed may still have
+	// reached the disk.
+	uncertain    i64
+	problem      error
+}
+
+// Runs the steps in order, and each up to three times.
+fn work(db *emsql.DB) Work {
+	w := Work{}
+	for i, statements := range steps() {
+		is_done := false
+		for attempt := 0; attempt < 3 && !is_done; attempt++ {
+			err := db.write(tx => {
+				try tx.exec("INSERT INTO log VALUES ($1)", i + 1)
+				return tx.exec_script(statements)
+			})
+			is_done = err == nil
+			if err != nil {
+				seen, failure := count_steps(db)
+				if failure == nil && seen != i {
+					w.problem = errors.new(fmt.sprintf("step %d failed (%s), but there are %d steps", i + 1, err.error(), seen))
+					return w
+				}
+			}
+		}
+		if !is_done {
+			w.uncertain = i + 1
+			return w
+		}
+		w.acknowledged = i + 1
+		if i == 11 {
+			_ = db.vacuum()
+		}
+	}
+	return w
+}
+
+type Fault enum u8 {
+	none
+	power
+	write
+	read
+}
+
+// Totals says how many operations a run takes, and which of them are turns.
+type Totals struct {
+	ops   i64
+	reads i64
+	turns []i64
+}
+
+fn run(seed u64, fault Fault, at i64) (Totals, error) {
+	fs := simfs.create(seed)
+	options := emsql.Options{vfs: fs, cache_bytes: 1, checkpoint_pages: 6}
+	db := try emsql.open_with("f", options)
+	try db.exec("CREATE TABLE log (step INTEGER PRIMARY KEY)")
+	ops := fs.ops
+	reads := fs.reads
+	switch fault {
+	case .none:
+	case .power:
+		fs.fail_at = ops + at
+	case .write:
+		fs.fail_once_at = ops + at
+	case .read:
+		fs.fail_read_at = reads + at
+	}
+	w := work(db)
+	totals := Totals{ops: fs.ops - ops, reads: fs.reads - reads}
+	for _, turn := range fs.turns {
+		if turn > ops {
+			totals.turns = append(totals.turns, turn - ops)
+		}
+	}
+	if w.problem != nil {
+		return totals, w.problem
+	}
+	if fault == .none && w.acknowledged != len(steps()) {
+		return totals, errors.new(fmt.sprintf("step %d fails without a fault", w.uncertain))
+	}
+
+	if fault == .power || seed % 2 == 0 {
+		options.vfs = fs.crash()
+	} else {
+		_ = db.close()
+		fs.fail_once_at = 0
+		fs.fail_read_at = 0
+	}
+	db = try emsql.open_with("f", options)
+	n := try count_steps(db)
+	if n != w.acknowledged && n != w.uncertain {
+		return totals, errors.new(fmt.sprintf("%d steps were acknowledged, but there are %d", w.acknowledged, n))
+	}
+	problems := try db.integrity_check()
+	if len(problems) > 0 {
+		return totals, errors.new(problems[0])
+	}
+	try db.exec("CREATE TABLE after (id INTEGER PRIMARY KEY)")
+	return totals, db.close()
+}
+
+// Chooses a fault for each seed, so that seeds in a row are far apart in the run.
+fn run_seeds(first i64, count i64) error {
+	totals := try run(1, .none, 0)
+	for seed := first; seed < first + count; seed++ {
+		fault := Fault.power
+		most := totals.ops
+		switch seed % 3 {
+		case 0:
+			fault = .write
+		case 1:
+			fault = .read
+			most = totals.reads
+		default:
+		}
+		n := seed / 3
+		at := 1 + n / 2 * 379 % most
+		if n % 2 == 0 && fault != .read {
+			// Right at a turn, or one operation later.
+			at = totals.turns[n / 4 * 7 % len(totals.turns)] + n / 2 % 2
+		}
+		_ = run(u64(seed + 1), fault, at) catch err {
+			return errors.new(fmt.sprintf("seed %d, fault at %d of %d: %s", seed, at, most, err.error()))
+		}
+	}
+	return nil
+}
+
+fn main() error {
+	args := os.args()
+	return run_seeds(try strconv.parse_i64(args[1], 10), try strconv.parse_i64(args[2], 10))
+}
