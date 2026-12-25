@@ -75,3 +75,47 @@ Adding up a tree without names takes 2.3 ns per node, and 1.7 ns with the last p
 
 **In emsql:** the larger cases of the evaluator are functions with `@hint.no_inline()`. Without the marks, scans and sorts are
 about 5 % slower, though reads by key are a little faster. Those that make errors have `@hint.cold()`.
+
+## 4. Copying a value right after it was written is slow
+
+An enum with a payload is written in parts of 8 bytes, but copied with loads of 16 bytes. If the write is only a few
+instructions old, the processor cannot serve such a load from two pending writes, and waits until both are in the cache.
+Slices and strings are copied in the same way.
+
+```
+type Value enum {
+	null
+	integer(i64)
+	text(str)
+	blob([]u8)
+}
+
+regs[1] = .integer(i)   // in one function
+v := regs[1]            // in the next one: slow
+switch regs[1] {        // fast, as it loads the tag and the number by themselves
+case .integer(n):
+```
+
+Writing two values, and passing one of them on, takes 7.7 ns with the copy, and 4.4 ns without it. Copies in parts of 8
+bytes would avoid this.
+
+**In emsql:** a scan decodes a row into registers, and expressions read them at once. The most common operations look at the
+register first (`slot_of` in `engine`), and take integers from it without a copy of the value.
+
+## 5. `copy` moves bytes one by one if they overlap closely
+
+If the destination is 1 to 7 bytes after the source, `copy_any` in `std/runtime/memory.baf` goes byte by byte. Moving 200
+bytes:
+
+| Distance | Time |
+|---|---|
+| 1, 2 or 4 bytes up | 84 ns |
+| 8 bytes up | 7 ns |
+| 16 bytes up | 7 ns |
+| 2 bytes down | 6 ns |
+
+Going from the end in steps of 16 or 8 bytes works for any distance, as long as each step loads all its bytes before it stores
+them. Inserting into a sorted array of small numbers is a common case of this.
+
+**In emsql:** `open_place` in `storage/btree.baf` makes room in the list of cells of a page, 2 bytes each, with a loop of its
+own. That made inserts 10 % faster.

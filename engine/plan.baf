@@ -26,6 +26,11 @@ type Access struct {
 	ensures     []*Node
 }
 
+// Whether all that is needed are the entries of one tree, in ranges.
+fn (a *Access) is_scan() bool {
+	return !a.is_point && (a.index == nil || a.is_covering)
+}
+
 // Level is one source of a join, nested inside those before it.
 type Level struct {
 	source        *Source

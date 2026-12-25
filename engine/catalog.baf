@@ -467,12 +467,6 @@ fn (t *Table) decode_key(key []u8, wanted []bool, out []types.Value) error {
 	return nil
 }
 
-// Like `decode`, but text and blobs share the memory of key and b.
-fn (t *Table) decode_shared(key []u8, b []u8, wanted []bool, out []types.Value) error {
-	try t.decode_key(key, wanted, out)
-	return t.fill_missing(try types.decode_row_shared(b, t.is_key, wanted, out), out)
-}
-
 fn (t *Table) fill_missing(have i64, out []types.Value) error {
 	for i := have; i < len(out); i++ {
 		out[i] = t.columns[i].missing

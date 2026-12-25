@@ -1,5 +1,6 @@
 import (
 	"bytes"
+	"hint"
 	"math"
 	"emsql/dberr"
 	"emsql/storage"
@@ -32,6 +33,19 @@ type KeptRows struct {
 	key     []u8 // memory for one key
 }
 
+// Scan reads ranges of a table, or of an index that has all columns that the query
+// needs. It gets many entries at once from the cursor, which costs less than to step
+// to each. Nothing changes them meanwhile: a write transaction finds all rows of a
+// query before it goes on.
+type Scan struct {
+	cells []storage.Cell // those of one page
+	next  i64
+	count i64
+}
+
+const first_cells i64 = 4
+const max_cells i64 = 64
+
 // LevelState reads the source of a level for the current rows of the levels before it.
 type LevelState struct {
 	is_empty  bool // no row can match, because of on_before
@@ -39,6 +53,8 @@ type LevelState struct {
 	x         *CoreRun
 	regs      []types.Value // for the columns of a table, up to the last one that is needed
 	cursor    *storage.Cursor
+	reader    *types.RowReader // of the rows of a table, or nil before the first
+	scan      *Scan // or nil
 	ranges    []Range
 	at        i64 // the next range
 	in_range  bool
@@ -116,10 +132,20 @@ fn (s *LevelState) open_ranges() error {
 	s.ranges = s.ranges[:0]
 	s.at = 0
 	s.in_range = false
+	s.stop_scan()
 	s.has_point = false
 	s.is_exact = true
 	prefix := s.point[:0]
 	for i, n := range a.equal {
+		if at := slot_of(n); at >= 0 && t.columns[path_column(t, path, i)].kind == .integer {
+			// A value that was just decoded is slow to copy as a whole.
+			switch f.regs[at] {
+			case .integer(k):
+				prefix = types.append_key(prefix, .integer(k))
+				continue
+			default:
+			}
+		}
 		v := try eval(n, f)
 		if v.is_null() {
 			if !a.null_ok[i] {
@@ -382,21 +408,13 @@ fn (s *LevelState) next_stored() (bool, error) {
 	if s.level.access.is_point {
 		return s.next_point()
 	}
+	if s.level.access.is_scan() {
+		return s.next_scanned()
+	}
 	if !(try s.next_entry()) {
 		return false, nil
 	}
-	if s.level.access.index != nil {
-		return true, s.read_entry()
-	}
-	src := s.level.source
-	key, row := try s.cursor.entry()
-	return true, src.table.decode_shared(key, row, src.needed, s.regs)
-}
-
-// Returns the registers for the columns of the source.
-fn (s *LevelState) registers() []types.Value {
-	src := s.level.source
-	return s.x.frame.regs[src.base:src.base + len(src.columns)]
+	return true, s.read_entry()
 }
 
 fn (s *LevelState) next_point() (bool, error) {
@@ -410,29 +428,38 @@ fn (s *LevelState) next_point() (bool, error) {
 		return false, nil
 	}
 	// The registers may share the memory of the key, because both last until the next row.
-	return true, src.table.decode_shared(s.point, b, src.needed, s.regs)
+	return true, s.read_stored(s.point, b)
 }
 
-// Reads the row of the index entry at the cursor.
+// Decodes a row of a table with its key.
+fn (s *LevelState) read_stored(key []u8, b []u8) error {
+	r := s.row_reader()
+	try r.read_key(key, 0, len(key))
+	n := try r.read_row(b, 0, len(b))
+	if hint.unlikely(n < len(s.regs)) {
+		return s.level.source.table.fill_missing(n, s.regs)
+	}
+	return nil
+}
+
+fn (s *LevelState) row_reader() *types.RowReader {
+	if s.reader == nil {
+		src := s.level.source
+		if s.level.access.is_covering {
+			s.reader = types.new_key_reader(slices.concat(s.level.access.index.columns, src.table.primary_key), src.needed, s.regs)
+		} else {
+			s.reader = types.new_row_reader(src.table.primary_key, src.table.is_key, src.needed, s.regs)
+		}
+	}
+	return s.reader
+}
+
+// Reads the row that the index entry at the cursor refers to.
 fn (s *LevelState) read_entry() error {
 	src := s.level.source
 	t := src.table
 	index := s.level.access.index
 	key := s.cursor.key()
-	if s.level.access.is_covering {
-		regs := s.registers()
-		for _, column := range index.columns {
-			v, n := try types.decode_key_shared(key)
-			regs[column] = v
-			key = key[n:]
-		}
-		for _, column := range t.primary_key {
-			v, n := try types.decode_key_shared(key)
-			regs[column] = v
-			key = key[n:]
-		}
-		return nil
-	}
 	for range len(index.columns) {
 		key = key[try types.key_size(key):]
 	}
@@ -440,23 +467,47 @@ fn (s *LevelState) read_entry() error {
 	if !found {
 		return dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
 	}
-	return t.decode_shared(key, b, src.needed, s.regs)
+	return s.read_stored(key, b)
+}
+
+fn (s *LevelState) open_cursor() *storage.Cursor {
+	if s.cursor == nil {
+		root := s.level.source.table.root
+		if index := s.level.access.index; index != nil {
+			root = index.root
+		}
+		s.cursor = storage.new_cursor(s.x.run.tx, root)
+	}
+	return s.cursor
 }
 
 // Moves the cursor to the next entry in one of the ranges.
 fn (s *LevelState) next_entry() (bool, error) {
 	a := &s.level.access
-	if s.cursor == nil {
-		root := s.level.source.table.root
-		if a.index != nil {
-			root = a.index.root
+	c := s.open_cursor()
+	for {
+		if !(try s.step()) {
+			return false, nil
 		}
-		s.cursor = storage.new_cursor(s.x.run.tx, root)
+		r := &s.ranges[s.at - 1]
+		if a.is_reverse && r.start != nil && bytes.compare(c.key(), r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(c.key(), r.end) >= 0 {
+			s.in_range = false
+			continue
+		}
+		s.scanned++
+		if s.scanned & 1023 == 0 {
+			try task.check_canceled()
+		}
+		return true, nil
 	}
+}
+
+// Moves the cursor on. The entry may be after the end of the range.
+fn (s *LevelState) step() (bool, error) {
 	c := s.cursor
 	for {
 		if s.in_range {
-			if a.is_reverse {
+			if s.level.access.is_reverse {
 				try c.prev()
 			} else {
 				try c.next()
@@ -469,20 +520,86 @@ fn (s *LevelState) next_entry() (bool, error) {
 			s.at++
 			s.in_range = true
 		}
-		if !c.is_valid {
-			s.in_range = false
-			continue
+		if c.is_valid {
+			return true, nil
 		}
+		s.in_range = false
+	}
+}
+
+// Moves to the next row in one of the ranges, and decodes it. For `Access.is_scan`.
+fn (s *LevelState) next_scanned() (bool, error) {
+	scan := s.scan
+	if scan == nil || scan.next == scan.count {
+		if !(try s.fill_scan()) {
+			return false, nil
+		}
+		scan = s.scan
+	}
+	cell := &scan.cells[scan.next]
+	scan.next++
+	if hint.unlikely(cell.end < 0) {
+		page := s.reader.page
+		return true, s.read_stored(page[cell.key:cell.key_end], try s.cursor.long_value(page, cell))
+	}
+	if s.level.access.index != nil {
+		return true, s.reader.read_key(s.reader.page, cell.key, cell.key_end)
+	}
+	n := try s.reader.read(cell.key, cell.key_end, cell.value, cell.end)
+	if hint.unlikely(n < len(s.regs)) {
+		return true, s.level.source.table.fill_missing(n, s.regs)
+	}
+	return true, nil
+}
+
+// Gets the next rows from the cursor. The first time these are few, as a query may
+// need no more.
+@hint.no_inline()
+fn (s *LevelState) fill_scan() (bool, error) {
+	is_reverse := s.level.access.is_reverse
+	cursor := s.open_cursor()
+	reader := s.row_reader()
+	if s.scan == nil {
+		s.scan = &Scan{}
+	}
+	scan := s.scan
+	size := first_cells
+	if scan.count > 0 {
+		size = max_cells
+	}
+	if len(scan.cells) < size {
+		scan.cells = make([]storage.Cell, size)
+	}
+	for try s.step() {
 		r := &s.ranges[s.at - 1]
-		if a.is_reverse && r.start != nil && bytes.compare(c.key(), r.start) < 0 || !a.is_reverse && r.end != nil && bytes.compare(c.key(), r.end) >= 0 {
+		bound := r.end
+		if is_reverse {
+			bound = r.start
+		}
+		page, n := cursor.cells(scan.cells[:size], bound, is_reverse)
+		if n == 0 {
 			s.in_range = false
 			continue
 		}
-		s.scanned++
-		if s.scanned & 1023 == 0 {
+		reader.page = page
+		scan.next = 0
+		scan.count = n
+		s.scanned += n
+		if s.scanned >= 1024 {
+			s.scanned = 0
 			try task.check_canceled()
 		}
 		return true, nil
+	}
+	return false, nil
+}
+
+// Forgets the entries that are left.
+fn (s *LevelState) stop_scan() void {
+	if s.scan != nil && s.scan.count > 0 {
+		s.scan.next = 0
+		s.scan.count = 0
+		s.reader.page = nil
 	}
 }
 
@@ -656,6 +773,8 @@ fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
 		for last > 0 && !src.needed[last - 1] {
 			last--
 		}
+		// With some room after a key, the search for it reads 8 bytes at once.
+		x.levels[i].point = make([]u8, 0, 32)
 		x.levels[i].regs = x.own_frame.regs[src.base:src.base + last]
 	}
 	return x
@@ -676,14 +795,27 @@ fn (x *CoreRun) reset() void {
 	}
 	for i := range len(x.levels) {
 		s := &x.levels[i]
-		*s = LevelState{level: s.level, x: x, regs: s.regs, cursor: s.cursor, ranges: s.ranges[:0], point: s.point, low: s.low, high: s.high}
+		// The rest is set before it is used.
+		s.stop_scan()
+		s.finger = {}
+		s.kept = nil
 	}
 	// Whoever asks for reused rows is done with the last one.
 	row := x.row
 	for i := range len(row) {
 		row[i] = .null
 	}
-	*x = CoreRun{plan: x.plan, run: x.run, own_frame: x.own_frame, frame: x.frame, levels: x.levels, row: row}
+	x.is_open = false
+	x.is_done = false
+	x.reads_table = false
+	x.reuses_row = false
+	x.shares_memory = false
+	x.at = 0
+	x.next_values = 0
+	x.groups = nil
+	x.group_keys = nil
+	x.seen = nil
+	x.sorter = nil
 }
 
 // Moves to the next row of the join.
@@ -698,9 +830,7 @@ fn (x *CoreRun) advance() (bool, error) {
 		if s.is_exact {
 			filters = s.level.other_filters
 		}
-		for try s.next_entry() {
-			key, row := try s.cursor.entry()
-			try s.level.source.table.decode_shared(key, row, s.level.source.needed, s.regs)
+		for try s.next_scanned() {
 			if len(filters) == 0 || (try all_true(filters, x.frame)) {
 				return true, nil
 			}
@@ -723,7 +853,7 @@ fn (x *CoreRun) advance() (bool, error) {
 		x.depth = 0
 		l := s.level
 		t := l.source.table
-		if len(x.levels) == 1 && !s.is_empty && !l.is_left && t != nil && !t.is_system && len(l.hash_outer) == 0 && !l.access.is_point && l.access.index == nil {
+		if len(x.levels) == 1 && !s.is_empty && !l.is_left && t != nil && !t.is_system && len(l.hash_outer) == 0 && l.access.is_scan() {
 			x.reads_table = true
 			return x.advance()
 		}
@@ -794,6 +924,15 @@ fn (x *CoreRun) output(nodes []*Node) ([]types.Value, error) {
 		}
 	}
 	for i, n := range nodes {
+		// A value that was just decoded is slow to copy as a whole.
+		if at := slot_of(n); at >= 0 {
+			switch x.frame.regs[at] {
+			case .integer(k):
+				row[i] = .integer(k)
+				continue
+			default:
+			}
+		}
 		v := try eval(n, x.frame)
 		if !x.shares_memory {
 			v = types.own(v)
@@ -899,6 +1038,19 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 	if c.func == .count_rows {
 		s.count++
 		return nil
+	}
+	if at := slot_of(c.arg); at >= 0 && c.func == .sum && !c.is_distinct {
+		// A value that was just decoded is slow to copy as a whole.
+		switch f.regs[at] {
+		case .integer(n):
+			sum := s.whole + n
+			if hint.likely((s.whole ^ sum) & (n ^ sum) >= 0) {
+				s.count++
+				s.whole = sum
+				return nil
+			}
+		default:
+		}
 	}
 	v := try eval(c.arg, f)
 	if v.is_null() {

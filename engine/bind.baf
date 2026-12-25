@@ -186,6 +186,7 @@ fn is_slot(n *Node, slot i64) bool {
 	}
 }
 
+// Returns the register that a node reads, or -1 if it computes something.
 fn slot_of(n *Node) i64 {
 	switch n.op {
 	case .slot(s):

@@ -181,7 +181,18 @@ fn (tx *Tx) compact_page(page []u8) void {
 
 // Moves the positions of the cells from i on up by one. There are n.
 fn open_place(page []u8, i i64, n i64) void {
-	copy(page[page_header + i * 2 + 2:], page[page_header + i * 2:page_header + n * 2])
+	// From the end, in steps of 8 bytes. For such a short distance, `copy` takes one
+	// byte after the other. See BAF_PROBLEMS.md.
+	start := page_header + i * 2
+	at := page_header + n * 2
+	for at - start >= 8 {
+		at -= 8
+		put_u64(page, at + 2, get_u64(page, at))
+	}
+	for at > start {
+		at -= 2
+		put_u16(page, at + 2, get_u16(page, at))
+	}
 }
 
 // Moves the positions of the cells after i down by one. There are n.
@@ -240,7 +251,11 @@ fn new_needle(key []u8) Needle {
 // bytes belong to the key, and zeros take the place of what it lacks.
 fn number_at(b []u8, at i64, size i64) u64 {
 	if hint.unlikely(at + 8 > len(b)) {
-		return number_at_end(b, at, size)
+		// The bytes after the end do not matter, but they have to be there.
+		if hint.unlikely(at + 8 > cap(b)) {
+			return number_at_end(b, at, size)
+		}
+		b = b[:cap(b)]
 	}
 	v := get_u64_be(b, at)
 	if size >= 8 {

@@ -1,0 +1,192 @@
+import "unsafe"
+
+const step_skip u8 = 0
+const step_read u8 = 1
+const step_key u8 = 2 // the value is in the key
+
+// RowReader decodes the entries of a table or an index from the pages they are in,
+// in one call for each. It reads the columns that are marked in wanted. Text and
+// blobs share the memory of the page.
+pub type RowReader struct {
+	// The page for `read`, or nil while reading single entries.
+	pub page []u8
+	out      []Value
+	// What to do with each column of a row, up to the last one to read.
+	steps    []u8
+	// The columns of the key up to the last one to read, or -1 for one that is not.
+	keys     []i64
+}
+
+// Returns a reader for entries that have all of their columns in the key.
+pub fn new_key_reader(keys []i64, wanted []bool, out []Value) *RowReader {
+	r := &RowReader{out: out}
+	r.set_keys(keys, wanted)
+	return r
+}
+
+pub fn new_row_reader(keys []i64, is_key []bool, wanted []bool, out []Value) *RowReader {
+	r := &RowReader{out: out}
+	for i := range len(out) {
+		if is_key[i] {
+			r.steps = append(r.steps, step_key)
+		} else if wanted[i] {
+			r.steps = append(r.steps, step_read)
+		} else {
+			r.steps = append(r.steps, step_skip)
+		}
+	}
+	for len(r.steps) > 0 && r.steps[len(r.steps) - 1] != step_read {
+		r.steps = r.steps[:len(r.steps) - 1]
+	}
+	r.set_keys(keys, wanted)
+	return r
+}
+
+fn (r *RowReader) set_keys(keys []i64, wanted []bool) void {
+	for _, c := range keys {
+		if c < len(r.out) && wanted[c] {
+			r.keys = append(r.keys, c)
+		} else {
+			r.keys = append(r.keys, -1)
+		}
+	}
+	for len(r.keys) > 0 && r.keys[len(r.keys) - 1] < 0 {
+		r.keys = r.keys[:len(r.keys) - 1]
+	}
+}
+
+// Reads the entry whose key and row are at these positions in the page. Returns how
+// many columns the row has, which may be fewer than the table has.
+pub fn (r *RowReader) read(key i64, key_end i64, at i64, end i64) (i64, error) {
+	try r.read_key(r.page, key, key_end)
+	return r.read_row(r.page, at, end)
+}
+
+// Reads the columns that are in the key, which is at these positions in b.
+pub fn (r *RowReader) read_key(b []u8, key i64, key_end i64) error {
+	for _, c := range r.keys {
+		if key < key_end && b[key] >= key_lowest && b[key] <= key_highest {
+			size := i64(b[key]) - i64(key_zero)
+			if size < 0 {
+				size = -size
+			}
+			if key + size >= key_end {
+				return bad_key()
+			}
+			if c >= 0 {
+				if r.page == nil {
+					r.out[c] = .integer(integer_at(b, key))
+				} else {
+					r.out[c] = .integer(step_integer(b, key + 1, i64(b[key]) - i64(key_zero)))
+				}
+			}
+			key += size + 1
+			continue
+		}
+		v, n := try decode_key_as(b[key:key_end], true)
+		if c >= 0 {
+			r.out[c] = v
+		}
+		key += n
+	}
+	return nil
+}
+
+// Reads the columns that are in the row at these positions in b, and returns how
+// many it has.
+pub fn (r *RowReader) read_row(b []u8, at i64, end i64) (i64, error) {
+	if at >= end {
+		return 0, bad_row()
+	}
+	columns := i64(b[at])
+	at++
+	if columns >= 128 {
+		u, after := read_uvarint(b, at - 1)
+		if after < 0 {
+			return 0, bad_row()
+		}
+		columns = i64(u)
+		at = after
+	}
+	for i, step := range r.steps {
+		if step == step_key {
+			continue
+		}
+		if i >= columns {
+			break
+		}
+		if at >= end {
+			return 0, bad_row()
+		}
+		tag := b[at]
+		at++
+		if tag >= tag_short {
+			start := at
+			at += i64(tag - tag_short)
+			if at > end {
+				return 0, bad_row()
+			}
+			if step == step_read {
+				r.out[i] = .text(unsafe.str_from_bytes(b[start:at]))
+			}
+			continue
+		}
+		if tag >= tag_small {
+			if step == step_read {
+				r.out[i] = .integer(i64(tag - tag_small))
+			}
+			continue
+		}
+		if tag == tag_integer {
+			var u u64
+			var after i64
+			if r.page == nil {
+				u, after = read_uvarint(b, at)
+			} else {
+				u, after = step_uvarint(b, at)
+			}
+			if after < 0 || after > end {
+				return 0, bad_row()
+			}
+			at = after
+			if step == step_read {
+				r.out[i] = .integer(i64(u >> 1) ^ -i64(u & 1))
+			}
+			continue
+		}
+		after := end_of_value(b[:end], at - 1)
+		if after < 0 {
+			return 0, bad_row()
+		}
+		if step == step_read {
+			r.out[i], _ = value_at(b, at - 1)
+		}
+		at = after
+	}
+	return columns, nil
+}
+
+// Like skip_value, but returns -1 if the value is damaged. For the tags that the
+// reader has no case for.
+fn end_of_value(b []u8, at i64) i64 {
+	tag := b[at]
+	at++
+	switch tag {
+	case tag_null, tag_false, tag_true:
+		return at
+	case tag_real, tag_timestamp:
+		at += 8
+	case tag_text, tag_blob:
+		u, start := read_uvarint(b, at)
+		if start < 0 || u > u64(len(b)) {
+			return -1
+		}
+		at = start + i64(u)
+	default:
+		return -1
+	}
+	if at > len(b) {
+		return -1
+	}
+	return at
+}

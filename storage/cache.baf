@@ -21,9 +21,10 @@ type Cache struct {
 const shard_count i64 = 64
 
 type Cached struct {
-	no   u32
-	data atomic.Pointer<[]u8> // nil when dropped
-	used atomic.Bool
+	no      u32
+	data    atomic.Pointer<[]u8> // nil when dropped
+	used    atomic.Bool
+	in_ring bool // of its shard, whose lock guards this
 }
 
 type Version struct {
@@ -122,13 +123,17 @@ fn (s *Shard) remove(slot *Slot) void {
 // Sets the data of c, and drops another page if there are too many.
 fn (s *Shard) admit(c *Cached, data []u8) void {
 	c.data.store(&data)
+	if c.in_ring {
+		return // It was dropped by `Cache.drop`.
+	}
+	c.in_ring = true
 	if len(s.ring) < s.limit {
 		s.ring = append(s.ring, c)
 		return
 	}
-	// The first page that was not used since the hand last came by.
+	// The first page that has no data, or was not used since the hand last came by.
 	for range len(s.ring) {
-		if !s.ring[s.hand].used.load() {
+		if !s.ring[s.hand].used.load() || s.ring[s.hand].data.load() == nil {
 			break
 		}
 		s.ring[s.hand].used.store(false)
@@ -138,6 +143,7 @@ fn (s *Shard) admit(c *Cached, data []u8) void {
 	s.ring[s.hand] = c
 	s.hand = (s.hand + 1) % len(s.ring)
 	victim.data.store(nil)
+	victim.in_ring = false
 	slot := s.cache.slot(victim.no)
 	if slot != nil && slot.main.load() == victim {
 		slot.main.store(nil)
@@ -145,6 +151,19 @@ fn (s *Shard) admit(c *Cached, data []u8) void {
 			s.remove(slot)
 		}
 	}
+}
+
+// Drops the version of a page that a transaction made its own copy of. Few will ask
+// for it again, and they can read it from the file.
+fn (c *Cache) drop(no u32, mark u32) void {
+	_, cached := c.find(no, mark)
+	if cached == nil {
+		return
+	}
+	shard := c.shard(no)
+	shard.mu.lock()
+	cached.data.store(nil)
+	shard.mu.unlock()
 }
 
 fn (s *Shard) add_version(no u32, frame u32, data []u8) void {

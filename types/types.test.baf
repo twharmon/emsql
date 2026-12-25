@@ -1,5 +1,6 @@
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -129,7 +130,139 @@ fn test_rows_round_trip(t *testing.T) void {
 	}
 	for cut := range len(b) {
 		// Damaged rows are errors, not panics.
-		_, _ = decode_row(b[:cut], nil, nil, out)
+		_, err := decode_row(b[:cut], nil, nil, out)
+		t.assert(err != nil, "a row that is cut off")
+	}
+	b = encode_row([]Value{.integer(1 << 40)})
+	for cut := range len(b) {
+		_, err := decode_row(b[:cut], nil, nil, out)
+		t.assert(err != nil, "an integer that is cut off")
+	}
+}
+
+// Returns a copy with no memory after its end.
+fn exact(b []u8) []u8 {
+	out := make([]u8, len(b))
+	copy(out, b)
+	return out
+}
+
+// The reader decodes from a page, where other bytes follow, or from memory that ends
+// with the row. Both have to agree with what was encoded.
+fn test_reader(t *testing.T) void {
+	all := append(samples(), Value.real(-0.5), Value.text(strings.repeat("x", 300)))
+	for bits := u64(1); bits < 63; bits += 1 {
+		p := i64(u64(1) << bits)
+		all = append(all, .integer(p - 1), .integer(p), .integer(-p), .integer(-p - 1))
+	}
+	is_key := []bool{false, true, false, true, false}
+	keys := []i64{3, 1}
+	for i, v := range all {
+		w := all[(i * 7 + 3) % len(all)]
+		row := []Value{v, w, w, v, v}
+		key := append_key(append_key(nil, row[3]), row[1])
+		b := append_row(nil, row, is_key)
+		for mask := range 32 {
+			wanted := make([]bool, 5)
+			for c := range 5 {
+				wanted[c] = mask >> c & 1 != 0
+			}
+			for _, in_page := range []bool{false, true} {
+				out := make([]Value, 5)
+				for c := range 5 {
+					out[c] = .text("not read")
+				}
+				r := new_row_reader(keys, is_key, wanted, out)
+				var err error
+				n := 0
+				if in_page {
+					r.page = slices.concat([]u8{9}, key, b, []u8{255, 255, 255, 255, 255, 255, 255, 255, 255})
+					n, err = r.read(1, 1 + len(key), 1 + len(key), 1 + len(key) + len(b))
+				} else {
+					err = r.read_key(exact(key), 0, len(key))
+					if err == nil {
+						n, err = r.read_row(exact(b), 0, len(b))
+					}
+				}
+				if err != nil {
+					t.error(err.error())
+					return
+				}
+				t.equal(n, 5, "columns")
+				for c := range 5 {
+					if wanted[c] {
+						t.assert(compare(out[c], row[c]) == 0 && out[c].type_of() == row[c].type_of(), "reads " + row[c].sql() + ", not " + out[c].sql())
+					} else {
+						t.equal(out[c].string(), "not read", "a column that is not wanted")
+					}
+				}
+			}
+		}
+	}
+}
+
+fn test_reader_of_short_and_damaged_rows(t *testing.T) void {
+	all := append(samples(), Value.real(-0.5), Value.integer(300), Value.text(strings.repeat("x", 300)))
+	none := make([]bool, len(all) + 2)
+	wanted := make([]bool, len(all) + 2)
+	for i := range len(wanted) {
+		wanted[i] = true
+	}
+	out := make([]Value, len(all) + 2)
+	b := encode_row(all)
+	r := new_row_reader(nil, none, wanted, out)
+	n := r.read_row(b, 0, len(b)) catch err {
+		t.error(err.error())
+		return
+	}
+	t.equal(n, len(all), "columns that the row has")
+	number := encode_row([]Value{.integer(1 << 40)})
+	for cut := range len(number) {
+		for _, in_page := range []bool{false, true} {
+			r.page = nil
+			if in_page {
+				r.page = number
+			}
+			_, err := r.read_row(number, 0, cut)
+			t.assert(err != nil, "an integer that is cut off")
+		}
+	}
+	r.page = nil
+
+	key := []u8{}
+	keys := []i64{}
+	for i, v := range all {
+		key = append_key(key, v)
+		keys = append(keys, i)
+	}
+	k := new_key_reader(keys, wanted, out)
+	for _, in_page := range []bool{false, true} {
+		if in_page {
+			r.page = b
+			k.page = key
+		}
+		for cut := range len(b) {
+			// The bytes after the end are there, but do not belong to the row.
+			_, err := r.read_row(b, 0, cut)
+			t.assert(err != nil, "a row that is cut off")
+			_, err = r.read_row(exact(b[:cut]), 0, cut)
+			t.assert(err != nil, "a row that is cut off, and nothing after it")
+		}
+		for cut := range len(key) {
+			t.assert(k.read_key(key, 0, cut) != nil, "a key that is cut off")
+		}
+		t.assert(k.read_key(key, 0, len(key)) == nil, "the whole key")
+		for i := range len(b) {
+			for _, bad := range []u8{0, 9, 127, 128, 255} {
+				// These may be errors or other values, but not panics.
+				damaged := exact(b)
+				damaged[i] = bad
+				if in_page {
+					r.page = damaged
+				}
+				_, _ = r.read_row(damaged, 0, len(damaged))
+			}
+		}
 	}
 }
 

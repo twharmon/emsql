@@ -1,6 +1,7 @@
 import (
-	"hint"
 	"emsql/dberr"
+	"hint"
+	"math"
 	"unsafe"
 	"bytes"
 )
@@ -35,41 +36,71 @@ fn u64_be(b []u8) u64 {
 	return u64(b[0]) << 56 | u64(b[1]) << 48 | u64(b[2]) << 40 | u64(b[3]) << 32 | u64(b[4]) << 24 | u64(b[5]) << 16 | u64(b[6]) << 8 | u64(b[7])
 }
 
+// The next functions handle 8 bytes at once where a buffer has room for that, even
+// after its end. Loops over the few bytes that count would be slower: how many there
+// are is hard to predict for the processor.
+
+fn swap_bytes(v u64) u64 {
+	v = v >> 32 | v << 32
+	v = (v & 0xffff0000ffff0000) >> 16 | (v & 0x0000ffff0000ffff) << 16
+	return (v & 0xff00ff00ff00ff00) >> 8 | (v & 0x00ff00ff00ff00ff) << 8
+}
+
 fn append_integer(dst []u8, n i64) []u8 {
 	if n == 0 {
 		return append(dst, key_zero)
 	}
-	bits := u64(n)
-	size := u64(1)
-	if n > 0 {
-		for size < 8 && bits >> (size * 8) != 0 {
-			size++
-		}
-		dst = append(dst, key_zero + u8(size))
-	} else {
-		// The bytes that are left out are all 255.
-		for size < 8 && (bits ^ 0xffffffffffffffff) >> (size * 8) != 0 {
-			size++
-		}
-		dst = append(dst, key_zero - u8(size))
+	// The bytes that are left out are all 0, or all 255 for a negative number.
+	flip := u64(n >> 63)
+	size := i64((71 - math.leading_zeros(u64(n) ^ flip | flip & 1)) >> 3)
+	tag := key_zero + u8(size)
+	if n < 0 {
+		tag = key_zero - u8(size)
 	}
-	for size > 0 {
-		size--
-		dst = append(dst, u8(bits >> (size * 8)))
+	bits := u64(n) << u64(64 - size * 8)
+	at := len(dst)
+	if hint.likely(cap(dst) - at >= 9) {
+		dst = dst[:at + 9]
+		dst[at] = tag
+		unsafe.slice_ptr(dst).add(at + 1).cast<u64>().store_unaligned(swap_bytes(bits))
+		return dst[:at + 1 + size]
+	}
+	dst = append(dst, tag)
+	for range size {
+		dst = append(dst, u8(bits >> 56))
+		bits = bits << 8
 	}
 	return dst
 }
 
-// Returns the integer at the start of a key that is long enough.
-fn integer_at(b []u8) i64 {
-	size := i64(b[0]) - i64(key_zero)
+// Returns the integer at a position of a key that is long enough.
+fn integer_at(b []u8, at i64) i64 {
+	size := i64(b[at]) - i64(key_zero)
+	if size == 0 {
+		return 0
+	}
+	at++
+	if hint.unlikely(cap(b) - at < 8) {
+		return step_integer(b, at, size)
+	}
+	flip := u64(size >> 63)
+	if size < 0 {
+		size = -size
+	}
+	bits := swap_bytes(unsafe.slice_ptr(b).add(at).cast<u64>().load_unaligned())
+	return i64((bits ^ flip) >> u64(64 - size * 8) ^ flip)
+}
+
+// Returns an integer of size bytes, or -size if it is negative. This goes byte by
+// byte, which is faster for many numbers of the same length.
+fn step_integer(b []u8, at i64, size i64) i64 {
 	bits := u64(0)
 	if size < 0 {
 		size = -size
 		bits = 0xffffffffffffffff
 	}
-	for i := 1; i <= size; i++ {
-		bits = bits << 8 | u64(b[i])
+	for i := range size {
+		bits = bits << 8 | u64(b[at + i])
 	}
 	return i64(bits)
 }
@@ -186,7 +217,7 @@ pub fn key_integer(b []u8) (i64, bool) {
 	if size != len(b) - 1 && -size != len(b) - 1 {
 		return 0, false
 	}
-	return integer_at(b), true
+	return integer_at(b, 0), true
 }
 
 // Decodes the first value of a key and returns its length.
@@ -202,7 +233,7 @@ pub fn decode_key_shared(b []u8) (Value, i64, error) {
 fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 	n := try key_size(b)
 	if b[0] >= key_lowest && b[0] <= key_highest {
-		return .integer(integer_at(b)), n, nil
+		return .integer(integer_at(b, 0)), n, nil
 	}
 	switch b[0] {
 	case key_null:
@@ -307,6 +338,28 @@ fn bad_row() error {
 
 // Returns the value and the position after it, or a negative position.
 fn read_uvarint(b []u8, at i64) (u64, i64) {
+	if at < len(b) && cap(b) - at >= 8 {
+		v := unsafe.slice_ptr(b).add(at).cast<u64>().load_unaligned()
+		// The highest bit of each byte that has another one after it is set.
+		ends := (v ^ 0xffffffffffffffff) & 0x8080808080808080
+		if ends != 0 {
+			v = v & (ends ^ (ends - 1)) & 0x7f7f7f7f7f7f7f7f
+			v = v & 0x007f007f007f007f | (v & 0x7f007f007f007f00) >> 1
+			v = v & 0x00003fff00003fff | (v & 0x3fff00003fff0000) >> 2
+			v = v & 0x000000000fffffff | (v & 0x0fffffff00000000) >> 4
+			at += i64(math.trailing_zeros(ends) >> 3) + 1
+			if at > len(b) {
+				return 0, -1
+			}
+			return v, at
+		}
+	}
+	return step_uvarint(b, at)
+}
+
+// Like read_uvarint, but byte by byte, which is faster for many numbers of the same
+// length.
+fn step_uvarint(b []u8, at i64) (u64, i64) {
 	var v u64
 	for shift := u64(0); at < len(b) && shift < 64; shift += 7 {
 		c := b[at]

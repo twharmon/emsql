@@ -54,6 +54,9 @@ type Changes struct {
 	cell       []u8
 	scratch    []u8 // a page
 	both       []u8 // two pages
+	// Whether nobody was reading at the first change, so that the old versions of
+	// pages can leave the cache.
+	is_alone   bool
 }
 
 type Upper struct {
@@ -337,6 +340,12 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	page := make([]u8, len(old))
 	copy(page, old)
 	tx.set_dirty(no, nil, page)
+	if len(tx.changes.dirty) == 1 {
+		tx.changes.is_alone = !tx.pager.has_readers()
+	}
+	if tx.changes.is_alone {
+		tx.pager.cache.drop(no, tx.read_mark)
+	}
 	return page, nil
 }
 

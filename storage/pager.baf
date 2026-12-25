@@ -405,6 +405,18 @@ pub fn (p *Pager) checkpoint() (bool, error) {
 	return p.checkpoint_locked()
 }
 
+fn (p *Pager) has_readers() bool {
+	for _, list := range p.readers {
+		list.mu.lock()
+		is_used := list.first != nil
+		list.mu.unlock()
+		if is_used {
+			return true
+		}
+	}
+	return false
+}
+
 fn closed_error() error {
 	return dberr.new(.misuse, "the database is closed")
 }
