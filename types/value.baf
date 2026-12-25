@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"emsql/dberr"
 	"encoding/hex"
+	"hint"
 	"strconv"
 	"strings"
-	"unsafe"
 	"time"
+	"unsafe"
+	"uuid"
 )
 
 // Value is any SQL value.
@@ -19,6 +21,10 @@ pub type Value enum {
 	blob([]u8)
 	boolean(bool)
 	timestamp(i64) // nanoseconds since 1970 in UTC
+	decimal(Decimal)
+	date(i64) // days since 1970-01-01
+	uuid(uuid.UUID)
+	json(str) // in the form of normalize_json
 }
 
 // Type is the type of a column or expression.
@@ -31,10 +37,22 @@ pub type Type enum {
 	blob
 	boolean
 	timestamp
+	decimal
+	date
+	uuid
+	json
 }
 
 pub fn (t Type) sql() str {
 	return strings.to_upper(t.name())
+}
+
+// Returns the type of a column as SQL. Only DECIMAL has digits.
+pub fn type_sql(t Type, digits Digits) str {
+	if t == .decimal {
+		return "DECIMAL(" + strconv.itoa(digits.total) + ", " + strconv.itoa(digits.scale) + ")"
+	}
+	return t.sql()
 }
 
 pub fn (v Value) is_null() bool {
@@ -62,6 +80,14 @@ pub fn (v Value) type_of() Type {
 		return .boolean
 	case .timestamp:
 		return .timestamp
+	case .decimal:
+		return .decimal
+	case .date:
+		return .date
+	case .uuid:
+		return .uuid
+	case .json:
+		return .json
 	}
 }
 
@@ -85,6 +111,14 @@ pub fn (v Value) string() str {
 		return "false"
 	case .timestamp(ns):
 		return format_timestamp(ns)
+	case .decimal(d):
+		return d.string()
+	case .date(days):
+		return format_date(days)
+	case .uuid(id):
+		return id.string()
+	case .json(s):
+		return s
 	}
 }
 
@@ -95,6 +129,10 @@ pub fn (v Value) sql() str {
 		return quote_text(s)
 	case .timestamp(ns):
 		return "TIMESTAMP '" + format_timestamp(ns) + "'"
+	case .decimal, .date, .uuid:
+		return v.type_of().sql() + " '" + v.string() + "'"
+	case .json(s):
+		return "JSON " + quote_text(s)
 	case .integer(n):
 		if n == min_integer {
 			return "(-9223372036854775807 - 1)"
@@ -176,6 +214,48 @@ pub fn parse_timestamp(text str) (i64, error) {
 	return t.unix_nano(), nil
 }
 
+fn epoch() time.Date {
+	return time.Date{year: 1970, month: 1, day: 1}
+}
+
+// The dates from 0001-01-01 to 9999-12-31 exist.
+const first_day i64 = -719162
+const last_day i64 = 2932896
+
+pub fn is_day(days i64) bool {
+	return days >= first_day && days <= last_day
+}
+
+pub fn date_of(days i64) time.Date {
+	return epoch().add_days(days)
+}
+
+pub fn format_date(days i64) str {
+	return date_of(days).string()
+}
+
+// Reads a date such as `2024-05-01`.
+pub fn parse_date(text str) (i64, error) {
+	d := time.parse_date(strings.trim_space(text)) catch {
+		return 0, dberr.new(.type_mismatch, "not a date: " + quote_text(text) + "; write it like 2024-05-01")
+	}
+	return days_of(d)
+}
+
+pub fn days_of(d time.Date) (i64, error) {
+	if !d.is_valid() || d.year < 1 || d.year > 9999 {
+		return 0, dberr.new(.out_of_range, "a DATE must be a day from 0001-01-01 to 9999-12-31")
+	}
+	return d.days_since(epoch()), nil
+}
+
+pub fn parse_uuid(text str) (uuid.UUID, error) {
+	id := uuid.parse(strings.trim_space(text)) catch {
+		return uuid.UUID{}, dberr.new(.type_mismatch, "not a UUID: " + quote_text(text))
+	}
+	return id, nil
+}
+
 // Orders a number of each kind exactly, without rounding the integer.
 pub fn compare_integer_real(n i64, f f64) i64 {
 	if f >= 9223372036854775808.0 {
@@ -217,14 +297,20 @@ fn rank(v Value) i64 {
 		return 0
 	case .boolean:
 		return 1
-	case .integer, .real:
+	case .integer, .real, .decimal:
 		return 2
 	case .timestamp:
 		return 3
-	case .text:
+	case .date:
 		return 4
-	case .blob:
+	case .text:
 		return 5
+	case .blob:
+		return 6
+	case .uuid:
+		return 7
+	case .json:
+		return 8
 	}
 }
 
@@ -280,6 +366,54 @@ pub fn compare(a Value, b Value) i64 {
 		}
 	default:
 	}
+	return compare_others(a, b)
+}
+
+@hint.no_inline()
+fn compare_others(a Value, b Value) i64 {
+	switch a {
+	case .integer(x):
+		switch b {
+		case .decimal(y):
+			return compare_decimals(Decimal{units: x}, y)
+		default:
+		}
+	case .real(x):
+		switch b {
+		case .decimal(y):
+			return -compare_decimal_real(y, x)
+		default:
+		}
+	case .decimal(x):
+		switch b {
+		case .decimal(y):
+			return compare_decimals(x, y)
+		case .integer(y):
+			return compare_decimals(x, Decimal{units: y})
+		case .real(y):
+			return compare_decimal_real(x, y)
+		default:
+		}
+	case .date(x):
+		switch b {
+		case .date(y):
+			return order(x, y)
+		default:
+		}
+	case .uuid(x):
+		switch b {
+		case .uuid(y):
+			return x.compare(y)
+		default:
+		}
+	case .json(x):
+		switch b {
+		case .json(y):
+			return strings.compare(x, y)
+		default:
+		}
+	default:
+	}
 	return order(rank(a), rank(b))
 }
 
@@ -292,12 +426,15 @@ pub fn are_comparable(a Type, b Type) bool {
 }
 
 pub fn is_numeric(t Type) bool {
-	return t == .integer || t == .real
+	return t == .integer || t == .real || t == .decimal
 }
 
-// Converts v for storage in a column of type t. Only INTEGER to REAL converts,
-// and only without loss.
-pub fn coerce(v Value, t Type) (Value, bool) {
+// Converts v for storage in a column of type t. Only numbers convert, and only
+// without loss. A REAL becomes the DECIMAL that people read when they see it.
+pub fn coerce(v Value, t Type, digits Digits) (Value, bool) {
+	if t == .decimal && !v.is_null() {
+		return coerce_decimal(v, digits)
+	}
 	switch v {
 	case .null:
 		return v, true
@@ -313,6 +450,43 @@ pub fn coerce(v Value, t Type) (Value, bool) {
 	default:
 	}
 	return v, t == .any || v.type_of() == t
+}
+
+@hint.no_inline()
+fn coerce_decimal(v Value, digits Digits) (Value, bool) {
+	switch v {
+	case .integer(n):
+		return fit_digits(Decimal{units: n}, digits)
+	case .real(f):
+		d, ok := real_to_decimal(f)
+		if !ok {
+			return v, false
+		}
+		return fit_digits(d, digits)
+	case .decimal(d):
+		return fit_digits(d, digits)
+	default:
+		return v, false
+	}
+}
+
+// Whether v has the form in which a column of type t stores it.
+pub fn is_normal(v Value, t Type, digits Digits) bool {
+	switch v {
+	case .decimal(d):
+		_, fits := fit_digits(d, digits)
+		return t != .decimal || fits && d.scale == digits.scale
+	case .json(s):
+		doc, err := normalize_json(s)
+		return err == nil && doc == s
+	default:
+		return true
+	}
+}
+
+fn fit_digits(d Decimal, digits Digits) (Value, bool) {
+	out, is_exact, is_ok := d.rescale(digits.scale)
+	return .decimal(out), is_exact && is_ok && magnitude(out.units) < powers[digits.total]
 }
 
 // Reports whether s is valid UTF-8.
@@ -368,6 +542,8 @@ pub fn own(v Value) Value {
 	switch v {
 	case .text(s):
 		return .text(strings.clone(s))
+	case .json(s):
+		return .json(strings.clone(s))
 	case .blob(b):
 		out := make([]u8, len(b))
 		copy(out, b)
@@ -400,9 +576,30 @@ pub fn sort_prefix(v Value) u64 {
 		for i := 0; i < 8 && i < len(b); i++ {
 			bits = bits | u64(b[i]) << u64(56 - 8 * i)
 		}
+	case .null:
+	default:
+		bits = other_prefix(v)
+	}
+	return u64(rank(v) - 1) << 61 | bits >> 3
+}
+
+@hint.no_inline()
+fn other_prefix(v Value) u64 {
+	bits := u64(0)
+	switch v {
+	case .decimal(d):
+		return real_prefix(d.real())
+	case .date(n):
+		return u64(n) ^ 0x8000000000000000
+	case .uuid(id):
+		return u64_be(id.bytes[:])
+	case .json(s):
+		for i := 0; i < 8 && i < len(s); i++ {
+			bits = bits | u64(s[i]) << u64(56 - 8 * i)
+		}
 	default:
 	}
-	return u64(rank(v)) << 61 | bits >> 3
+	return bits
 }
 
 fn real_prefix(r f64) u64 {

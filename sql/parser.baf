@@ -714,7 +714,32 @@ fn (p *Parser) unary() (Expr, error) {
 		p.depth--
 		return e, nil
 	}
-	return p.primary()
+	return p.postfix()
+}
+
+// Reads a value and the parts of a JSON document that -> and ->> take from it.
+fn (p *Parser) postfix() (Expr, error) {
+	left := try p.primary()
+	links := 0
+	for p.is_symbol("->") || p.is_symbol("->>") {
+		op := BinaryOp.json_part
+		if p.is_symbol("->>") {
+			op = .json_text
+		}
+		p.at++
+		links++
+		try p.chain(links)
+		if p.symbol("-") {
+			if p.peek().kind != .number {
+				return left, p.unexpected("a number")
+			}
+			p.at++
+			left = binary(op, left, try p.number("-" + p.tokens[p.at - 1].text))
+		} else {
+			left = binary(op, left, try p.primary())
+		}
+	}
+	return left, nil
 }
 
 fn (p *Parser) number(text str) (Expr, error) {
@@ -826,6 +851,33 @@ fn (p *Parser) keyword_expr(word str) (Expr, bool, error) {
 			p.at += 2
 			return .literal(.timestamp(ns)), true, nil
 		}
+	case "DATE":
+		if p.peek_at(1).kind == .text {
+			days := try types.parse_date(p.peek_at(1).text)
+			p.at += 2
+			return .literal(.date(days)), true, nil
+		}
+	case "DECIMAL":
+		if p.peek_at(1).kind == .text {
+			d := try types.parse_decimal(p.peek_at(1).text)
+			p.at += 2
+			return .literal(.decimal(d)), true, nil
+		}
+	case "UUID":
+		if p.peek_at(1).kind == .text {
+			id := try types.parse_uuid(p.peek_at(1).text)
+			p.at += 2
+			return .literal(.uuid(id)), true, nil
+		}
+	case "JSON":
+		if p.peek_at(1).kind == .text {
+			doc := try types.normalize_json(p.peek_at(1).text)
+			p.at += 2
+			return .literal(.json(doc)), true, nil
+		}
+	case "CURRENT_DATE":
+		p.at++
+		return .call(&Call{name: "today"}), true, nil
 	case "CURRENT_TIMESTAMP":
 		p.at++
 		return .call(&Call{name: "now"}), true, nil
@@ -859,9 +911,9 @@ fn (p *Parser) keyword_expr(word str) (Expr, bool, error) {
 		try p.want_symbol("(")
 		e := try p.expr()
 		try p.want("AS")
-		kind := try p.type_name()
+		kind, digits := try p.type_name()
 		try p.want_symbol(")")
-		return .cast(&Cast{value: e, target: kind}), true, nil
+		return .cast(&Cast{value: e, target: kind, digits: digits}), true, nil
 	default:
 	}
 	return .literal(.null), false, nil
@@ -891,10 +943,11 @@ fn (p *Parser) call(name str) (Expr, error) {
 	return .call(c), nil
 }
 
-fn (p *Parser) type_name() (types.Type, error) {
+fn (p *Parser) type_name() (types.Type, types.Digits, error) {
 	t := p.peek()
+	digits := types.Digits{}
 	if t.kind != .word {
-		return .any, p.unexpected("a type")
+		return .any, digits, p.unexpected("a type")
 	}
 	kind := types.Type.any
 	hint := ""
@@ -911,25 +964,59 @@ fn (p *Parser) type_name() (types.Type, error) {
 		kind = .boolean
 	case "TIMESTAMP":
 		kind = .timestamp
+	case "DECIMAL", "NUMERIC":
+		p.at++
+		return .decimal, try p.digits(), nil
+	case "DATE":
+		kind = .date
+	case "UUID":
+		kind = .uuid
+	case "JSON", "JSONB":
+		kind = .json
 	case "ANY":
-	case "VARCHAR", "CHAR", "CHARACTER", "STRING", "CLOB", "UUID":
+	case "VARCHAR", "CHAR", "CHARACTER", "STRING", "CLOB":
 		hint = "TEXT"
-	case "DOUBLE", "FLOAT", "NUMERIC", "DECIMAL":
+	case "DOUBLE", "FLOAT":
 		hint = "REAL"
+	case "MONEY":
+		hint = "DECIMAL, such as DECIMAL(12, 2)"
 	case "SMALLINT", "TINYINT", "SERIAL":
 		hint = "INTEGER"
-	case "DATETIME", "DATE", "TIMESTAMPTZ":
+	case "DATETIME", "TIMESTAMPTZ":
 		hint = "TIMESTAMP"
 	case "BYTEA":
 		hint = "BLOB"
 	default:
-		hint = "INTEGER, REAL, TEXT, BLOB, BOOLEAN, TIMESTAMP or ANY"
+		hint = "INTEGER, REAL, DECIMAL, TEXT, BLOB, BOOLEAN, TIMESTAMP, DATE, UUID, JSON or ANY"
 	}
 	if hint != "" {
-		return .any, p.fail("there is no type " + t.raw + "; use " + hint)
+		return .any, digits, p.fail("there is no type " + t.raw + "; use " + hint)
 	}
 	p.at++
-	return kind, nil
+	return kind, digits, nil
+}
+
+// Reads the (10, 2) of DECIMAL(10, 2).
+fn (p *Parser) digits() (types.Digits, error) {
+	if !p.symbol("(") {
+		return types.Digits{}, p.fail("DECIMAL needs its number of digits, and how many of them are after the point, such as DECIMAL(10, 2)")
+	}
+	d := types.Digits{total: try p.digit_count(1, types.max_digits)}
+	if p.symbol(",") {
+		d.scale = try p.digit_count(0, d.total)
+	}
+	return d, p.want_symbol(")")
+}
+
+fn (p *Parser) digit_count(low i64, high i64) (i64, error) {
+	if p.peek().kind == .number {
+		n, err := strconv.parse_i64(p.peek().text, 10)
+		if err == nil && n >= low && n <= high {
+			p.at++
+			return n, nil
+		}
+	}
+	return 0, p.unexpected("a number of digits from " + strconv.itoa(low) + " to " + strconv.itoa(high))
 }
 
 // ---- Changes ----
@@ -1161,7 +1248,7 @@ fn (p *Parser) action() (Action, error) {
 
 fn (p *Parser) column_def(t *CreateTable) error {
 	c := ColumnDef{name: try p.name("a column name")}
-	c.kind = try p.type_name()
+	c.kind, c.digits = try p.type_name()
 	for {
 		name := ""
 		if p.word("CONSTRAINT") {
@@ -1243,10 +1330,27 @@ fn (p *Parser) alter() (*AlterTable, error) {
 	try p.want("ALTER", "TABLE")
 	a := &AlterTable{table: try p.name("a table name")}
 	if p.word("ADD") {
+		a.addition = &CreateTable{name: a.table}
+		name := ""
+		if p.word("CONSTRAINT") {
+			name = try p.name("a constraint name")
+		}
+		if name != "" || p.is_word("PRIMARY") || p.is_word("UNIQUE") || p.is_word("FOREIGN") || p.is_word("CHECK") {
+			a.kind = .add_constraint
+			if p.is_word("PRIMARY") {
+				return nil, unsupported("changing the PRIMARY KEY of a table")
+			}
+			return a, p.table_constraint(a.addition, name)
+		}
 		_ = p.word("COLUMN")
 		a.kind = .add_column
-		a.addition = &CreateTable{name: a.table}
 		return a, p.column_def(a.addition)
+	}
+	if p.word("DROP", "CONSTRAINT") {
+		a.kind = .drop_constraint
+		a.if_exists = p.word("IF", "EXISTS")
+		a.column = try p.name("a constraint name")
+		return a, nil
 	}
 	if p.word("DROP") {
 		_ = p.word("COLUMN")
@@ -1269,10 +1373,35 @@ fn (p *Parser) alter() (*AlterTable, error) {
 	}
 	if p.word("ALTER") {
 		_ = p.word("COLUMN")
-		a.kind = .restart_identity
 		a.column = try p.name("a column name")
+		if p.word("SET", "NOT", "NULL") {
+			a.kind = .set_not_null
+			return a, nil
+		}
+		if p.word("DROP", "NOT", "NULL") {
+			a.kind = .drop_not_null
+			return a, nil
+		}
+		if p.word("SET", "DEFAULT") {
+			a.kind = .set_default
+			a.value = try p.default_value()
+			return a, nil
+		}
+		if p.word("DROP", "DEFAULT") {
+			a.kind = .drop_default
+			return a, nil
+		}
+		if p.word("TYPE") || p.word("SET", "DATA", "TYPE") {
+			a.kind = .set_type
+			a.kind_after, a.digits = try p.type_name()
+			if p.word("USING") {
+				a.value = try p.boxed_expr()
+			}
+			return a, nil
+		}
+		a.kind = .restart_identity
 		if !p.word("RESTART", "WITH") {
-			return nil, unsupported("ALTER COLUMN other than RESTART WITH")
+			return nil, p.unexpected("TYPE, SET NOT NULL, DROP NOT NULL, SET DEFAULT, DROP DEFAULT or RESTART WITH")
 		}
 		sign := ""
 		if p.symbol("-") {
@@ -1287,7 +1416,7 @@ fn (p *Parser) alter() (*AlterTable, error) {
 		p.at++
 		return a, nil
 	}
-	return nil, p.unexpected("ADD, DROP or RENAME")
+	return nil, p.unexpected("ADD, DROP, ALTER or RENAME")
 }
 
 // Reports whether text ends with a semicolon that ends a statement, and not

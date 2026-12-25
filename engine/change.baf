@@ -103,8 +103,11 @@ fn check_assignable(kind types.Type, t *Table, column i64) error {
 		return nil
 	}
 	hint := ""
-	if c.kind == .timestamp && kind == .text {
-		hint = "; write a timestamp as TIMESTAMP '2024-05-01 10:30:00'"
+	if kind == .text {
+		hint = literal_hint(c.kind)
+	}
+	if c.kind == .date && kind == .timestamp || c.kind == .timestamp && kind == .date || kind == .decimal && types.is_numeric(c.kind) {
+		hint = "; use CAST(... AS " + c.kind.sql() + ")"
 	}
 	if c.kind == .boolean && kind == .integer {
 		hint = "; use TRUE and FALSE"
@@ -127,7 +130,7 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 	} else {
 		if len(q.query.cores) == 1 && len(q.query.cores[0].values) > 0 {
 			for _, c := range p.columns {
-				b.any_columns = append(b.any_columns, t.columns[c].kind == .any)
+				b.targets = append(b.targets, t.columns[c].kind)
 			}
 		}
 		p.query = try b.select(q.query, nil)
@@ -227,8 +230,23 @@ fn column_error(code dberr.Code, t *Table, column i64, message str) error {
 // Converts a value for a column, or explains why it does not fit.
 fn convert_for(v types.Value, t *Table, column i64) (types.Value, error) {
 	kind := t.columns[column].kind
-	out, ok := types.coerce(v, kind)
+	switch v {
+	case .integer, .text, .timestamp:
+		// Most values, which are as they should be.
+		if v.type_of() == kind {
+			return v, nil
+		}
+	default:
+	}
+	out, ok := types.coerce(v, kind, t.columns[column].digits)
 	if !ok {
+		if kind == .decimal && types.is_numeric(v.type_of()) {
+			hint := "; use round(..., " + strconv.itoa(t.columns[column].digits.scale) + ") if digits after the point may be lost"
+			if _, err := cast_decimal(v, t.columns[column].digits); err != nil {
+				hint = "; it is too large"
+			}
+			return .null, column_error(.out_of_range, t, column, "is " + types.type_sql(kind, t.columns[column].digits) + " and cannot hold " + v.string() + hint)
+		}
 		switch v {
 		case .integer(n):
 			if kind == .real {

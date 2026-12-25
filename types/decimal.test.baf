@@ -1,0 +1,123 @@
+import (
+	"math"
+	"testing"
+)
+
+fn dec(t *testing.T, text str) Decimal {
+	return parse_decimal(text) catch err {
+		t.error(err.error())
+		return Decimal{}
+	}
+}
+
+fn shown(d Decimal, err error) str {
+	if err != nil {
+		return "error"
+	}
+	return d.string()
+}
+
+fn test_decimals_read_and_write(t *testing.T) void {
+	for _, c := range [][]str{
+		{"0", "0"},
+		{"-0.00", "0.00"},
+		{"12.50", "12.50"},
+		{"-0.05", "-0.05"},
+		{" +7 ", "7"},
+		{".5", "0.5"},
+		{"5.", "5"},
+		{"1.5e3", "1500"},
+		{"15e-4", "0.0015"},
+		{"0.000000000000000001", "0.000000000000000001"},
+		{"999999999999999999", "999999999999999999"},
+		{"0999999999999999999", "999999999999999999"},
+		{"1.0000000000000000000000", "1.00000000000000000"},
+		{"1000000000000000000", "error"},
+		{"0.0000000000000000001", "error"},
+		{"1234567890123456789", "error"},
+		{"1.2.3", "error"},
+		{"", "error"},
+		{".", "error"},
+		{"1e", "error"},
+		{"1e999999999999", "error"},
+		{"1x", "error"},
+		{"--1", "error"},
+	} {
+		d, err := parse_decimal(c[0])
+		t.equal(shown(d, err), c[1], c[0])
+	}
+}
+
+fn test_decimal_arithmetic(t *testing.T) void {
+	for _, c := range [][]str{
+		// a, b, a + b, a - b, a * b, a / b, a % b
+		{"0.10", "0.2", "0.30", "-0.10", "0.020", "0.500000", "0.1"},
+		{"-7", "2", "-5", "-9", "-14", "-3.500000", "-1"},
+		{"2", "3", "5", "-1", "6", "0.666667", "2"},
+		{"-2", "3", "1", "-5", "-6", "-0.666667", "-2"},
+		{"999999999999999999", "1", "error", "999999999999999998", "999999999999999999", "999999999999999999", "0"},
+		{"99999999999999999.9", "0.1", "100000000000000000", "99999999999999999.8", "9999999999999999.99", "999999999999999999", "0.0"},
+		{"1000000000000000.0", "0.05", "1000000000000000.05", "999999999999999.95", "50000000000000.000", "20000000000000000.0", "0.00"},
+		{"10000000000000000.0", "0.05", "error", "9999999999999999.95", "500000000000000.000", "200000000000000000", "error"},
+		{"123456789.123", "1000000000", "1123456789.123", "-876543210.877", "123456789123000000", "0.123457", "123456789.123"},
+		{"0.000000000000000001", "0.1", "0.100000000000000001", "-0.099999999999999999", "error", "0.000000000000000010", "0.000000000000000001"},
+	} {
+		a := dec(t, c[0])
+		b := dec(t, c[1])
+		sum, err := add_decimals(a, b, false)
+		t.equal(shown(sum, err), c[2], c[0] + " + " + c[1])
+		sum, err = add_decimals(a, b, true)
+		t.equal(shown(sum, err), c[3], c[0] + " - " + c[1])
+		sum, err = multiply_decimals(a, b)
+		t.equal(shown(sum, err), c[4], c[0] + " * " + c[1])
+		sum, err = divide_decimals(a, b)
+		t.equal(shown(sum, err), c[5], c[0] + " / " + c[1])
+		sum, err = decimal_rest(a, b)
+		t.equal(shown(sum, err), c[6], c[0] + " % " + c[1])
+	}
+}
+
+fn test_decimals_and_reals(t *testing.T) void {
+	// 0.1 as a REAL is a little more than 0.1.
+	t.equal(compare_decimal_real(dec(t, "0.1"), 0.1), -1, "0.1")
+	t.equal(compare_decimal_real(dec(t, "-0.1"), -0.1), 1, "-0.1")
+	t.equal(compare_decimal_real(dec(t, "0.3"), 0.3), 1, "0.3")
+	t.equal(compare_decimal_real(dec(t, "2.50"), 2.5), 0, "2.5")
+	t.equal(compare_decimal_real(dec(t, "0"), 5e-324), -1, "a tiny number")
+	t.equal(compare_decimal_real(dec(t, "0.000000000000000001"), 5e-324), 1, "above a tiny number")
+	t.equal(compare_decimal_real(dec(t, "999999999999999999"), 1e18), -1, "10^18")
+	t.equal(compare_decimal_real(dec(t, "-5"), -1e300), 1, "a huge number")
+
+	for r, want := range map[f64]str{0.1: "0.1", 19.99: "19.99", -1e17: "-100000000000000000", 1e-18: "0.000000000000000001", 123456789012345.0: "123456789012345"} {
+		d, ok := real_to_decimal(r)
+		t.assert(ok, want)
+		t.equal(d.string(), want, "from REAL")
+	}
+	for _, r := range []f64{0.1 + 0.2, 1e18, 1e300, 1e-19, 1234567890123456.7} {
+		_, ok := real_to_decimal(r)
+		t.assert(!ok, "a REAL without a DECIMAL")
+	}
+	for _, c := range [][]f64{{2.675, 2.68}, {-0.005, -0.01}, {0.1 + 0.2, 0.3}, {1e-300, 0.0}, {5e15, 5e15}, {0.004999, 0.0}} {
+		d, ok := round_real(c[0], 2)
+		t.assert(ok && d.scale == 2 && math.abs(d.real() - c[1]) < 1e-9, "rounds to " + d.string())
+	}
+	_, ok := round_real(1e17, 2)
+	t.assert(!ok, "too large")
+	t.equal(dec(t, "0.3").real(), 0.3, "to REAL")
+	t.equal(dec(t, "9007199254740993.1").real(), 9007199254740993.1, "to REAL")
+}
+
+// Numbers that are equal are one group, whatever their type, and others are not.
+fn test_decimals_in_groups(t *testing.T) void {
+	numbers := []Value{.integer(3), .real(3.0), .integer(-1000000000000000000), .real(0.5), .real(0.1), .real(-1.25), .real(1e300)}
+	for _, text := range []str{"3.00", "3", "0.5", "0.500", "0.1", "0.10", "-1.25", "0.000000000000000001", "999999999999999.999", "549755813888.5"} {
+		numbers = append(numbers, .decimal(dec(t, text)))
+	}
+	numbers = append(numbers, .real(549755813888.5))
+	for _, a := range numbers {
+		for _, b := range numbers {
+			is_same := str(append_group_key(nil, a)) == str(append_group_key(nil, b))
+			t.assert(is_same == (compare(a, b) == 0), a.sql() + " and " + b.sql())
+		}
+	}
+}

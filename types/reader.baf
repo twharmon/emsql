@@ -176,7 +176,24 @@ fn end_of_value(b []u8, at i64) i64 {
 		return at
 	case tag_real, tag_timestamp:
 		at += 8
-	case tag_text, tag_blob:
+	case tag_uuid:
+		at += 16
+	case tag_date:
+		u, after := read_uvarint(b, at)
+		if after < 0 || !is_day(unzigzag(u)) {
+			return -1
+		}
+		at = after
+	case tag_decimal:
+		if at >= len(b) || i64(b[at]) > max_digits {
+			return -1
+		}
+		u, after := read_uvarint(b, at + 1)
+		if after < 0 || magnitude(unzigzag(u)) >= units_end {
+			return -1
+		}
+		at = after
+	case tag_text, tag_blob, tag_json:
 		u, start := read_uvarint(b, at)
 		if start < 0 || u > u64(len(b)) {
 			return -1

@@ -149,6 +149,12 @@ fn tokenize(s str, is_sqlite bool) ([]Token, error) {
 			size := 1
 			if i + 1 < n {
 				two := s[i:i + 2]
+				if two == "->" {
+					size = 2
+					if i + 2 < n && s[i + 2] == '>' {
+						size = 3
+					}
+				}
 				if two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "||" || two == "==" {
 					size = 2
 				}

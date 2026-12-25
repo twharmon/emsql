@@ -47,6 +47,7 @@ fn main() error {
 | `tx.exec_script(sql)` | runs statements separated by semicolons |
 | `emsql.query<T>(tx, sql, args...)` | returns an `iter.TrySeq<T>`; also `query_one<T>` and `query_all<T>` |
 | `tx.query(sql, args...)` | returns rows whose columns are only known at run time |
+| `db.migrate(steps)` | brings the schema up to date, see below |
 | `db.backup(path)` | writes a copy while others go on reading and writing |
 | `db.dump(writer)`, `db.import_sqlite(script)` | writes an SQL script; reads the output of `sqlite3 old.db .dump` |
 | `db.integrity_check()`, `db.vacuum()`, `db.checkpoint()`, `db.stats()` | maintenance |
@@ -54,8 +55,28 @@ fn main() error {
 Share one `*DB` between all tasks. Any number of them can read at once. One writes at a time, and the others wait in
 line, for 10 seconds at most. A failed statement is undone on its own, and the transaction can go on.
 
+### Migrations
+
+List all steps in the code, and call `migrate` after `open`. It runs the ones that the database does not have yet:
+
+```baf
+try db.migrate([]emsql.Migration{
+	{name: "users", sql: "CREATE TABLE users (id INTEGER PRIMARY KEY, balance REAL)"},
+	{name: "exact balance", sql: "ALTER TABLE users ALTER COLUMN balance TYPE DECIMAL(12, 2) USING CAST(balance AS DECIMAL(12, 2))"},
+	{name: "fill names", run: tx => fill_names(tx)},
+})
+```
+
+Every step is a transaction, so it happens as a whole or not at all. If one fails, those before it stay. Add new steps at the
+end only; `migrate` refuses a list that does not fit what the database had. The table `emsql_migrations` says what that was.
+
+### Parameters, results and errors
+
 Parameters are `$1`, `$2`, or `:name` with `emsql.named("name", value)`. `T` is a struct, with columns found by field name
 or `@emsql.col`, or a single value. Use a pointer or `emsql.Value` for a column that can be NULL.
+
+`DATE` goes with `time.Date`, `UUID` with `uuid.UUID`, and `DECIMAL` with `emsql.Decimal`, which `emsql.parse_decimal("19.99")`
+makes. A `JSON` column fills a field of any type. To store one, pass `try emsql.to_json(value)` or a `json.Value`.
 
 Test errors with `errors.is(err, emsql.err_unique())`, and with `err_constraint`, `err_foreign_key`, `err_check`,
 `err_not_null`, `err_type_mismatch`, `err_out_of_range`, `err_timeout`, `err_corrupt`, `err_locked` and others.
@@ -63,21 +84,31 @@ Test errors with `errors.is(err, emsql.err_unique())`, and with `err_constraint`
 
 ## SQL
 
-- **Types:** `INTEGER` (i64), `REAL`, `TEXT` (valid UTF-8), `BLOB`, `BOOLEAN`, `TIMESTAMP` (UTC, in nanoseconds), and `ANY`
+- **Types:** `INTEGER` (i64), `REAL`, `TEXT` (valid UTF-8), `BLOB`, `BOOLEAN`, `TIMESTAMP` (UTC, in nanoseconds), `DATE`,
+  `DECIMAL(p, s)` (exact, up to 18 digits), `UUID`, `JSON`, and `ANY`
 - **Tables:** `PRIMARY KEY`, identity columns, `UNIQUE [NULLS NOT DISTINCT]`, `CHECK`, `DEFAULT`, `FOREIGN KEY` with
   `CASCADE`, `RESTRICT` and `SET NULL`, `SET CONSTRAINTS ALL DEFERRED`
 - **Schema changes:** `CREATE` and `DROP` of tables and indexes, partial indexes, and `ALTER TABLE` to add, drop and rename
-  columns and to rename tables. All of them are transactional.
+  columns, rename tables, change the type of a column (`TYPE t [USING expression]`), set and drop `NOT NULL` and `DEFAULT`,
+  and add and drop `UNIQUE`, `CHECK` and `FOREIGN KEY`. All of them are transactional and check the rows that are there.
 - **Queries:** `INNER` and `LEFT JOIN`, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION [ALL]`, `ORDER BY` with `NULLS FIRST/LAST`,
   `LIMIT`, `WITH`, subqueries, `EXPLAIN QUERY PLAN`
 - **Changes:** `INSERT` with `ON CONFLICT`, `UPDATE` and `DELETE`, all with `RETURNING`
 
-Not there yet: recursive `WITH`, window functions, `RIGHT` and `FULL JOIN`, views, triggers, full-text search, JSON
-functions, and changing the type of a column.
+- **JSON:** `doc->'key'` and `doc->0` give JSON, `->>` gives text; `json_object`, `json_array`, `json_set`, `json_remove`,
+  `json_type`, `json_length`, `json_group_array`, `json_group_object`
+
+Not there yet: recursive `WITH`, window functions, `RIGHT` and `FULL JOIN`, views, triggers, full-text search, turning JSON
+into rows (`json_each`), indexes on expressions, and changing which columns are the `PRIMARY KEY`.
 
 ### Different from SQLite
 
 - Types are strict. `'5'` is not an integer, `1` is not `TRUE`, and a timestamp is written `TIMESTAMP '2024-05-01 10:30:00'`.
+- Dates, UUIDs and JSON are types and not text, so they are checked when they are stored. Write them as `DATE '2024-05-01'`,
+  `UUID '...'` and `JSON '{"a": 1}'`. JSON is stored in one form, with sorted keys, so equal documents are equal.
+- `DECIMAL` is exact: 0.1 + 0.2 is 0.3. Only division, `avg`, `round` and `CAST` round. A number with too many digits for its
+  column is an error. `REAL` columns do not mix with it without a `CAST`, but constants such as `19.99` do.
+- `ALTER TABLE ... TYPE` refuses to lose anything, such as digits, unless `USING` says how to convert.
 - Every table needs a `PRIMARY KEY`, and its columns are never NULL.
 - Integer overflow and division by zero are errors.
 - Foreign keys are always checked, at the end of each statement. So is uniqueness in an `UPDATE`, and `SET id = id + 1` works.

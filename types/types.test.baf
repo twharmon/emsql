@@ -3,8 +3,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"uuid"
 )
 
+fn id_of(text str) uuid.UUID {
+	return uuid.parse(text) catch uuid.UUID{}
+}
+
+// Different values in the order that they sort in.
 fn samples() []Value {
 	return []Value{
 		.null,
@@ -12,13 +18,23 @@ fn samples() []Value {
 		.boolean(true),
 		.integer(min_integer),
 		.integer(-256),
+		.decimal(Decimal{units: -101, scale: 2}),
 		.integer(-1),
+		.decimal(Decimal{units: -1, scale: 2}),
 		.integer(0),
+		.decimal(Decimal{units: 1, scale: 2}),
+		.decimal(Decimal{units: 50, scale: 2}),
 		.integer(1),
+		.decimal(Decimal{units: 999999999999999999, scale: 2}),
 		.integer(9223372036854775807),
 		.timestamp(-5),
 		.timestamp(0),
 		.timestamp(1700000000000000000),
+		.date(first_day),
+		.date(-1),
+		.date(0),
+		.date(19844),
+		.date(last_day),
 		.text(""),
 		.text("\0"),
 		.text("\0a"),
@@ -32,6 +48,12 @@ fn samples() []Value {
 		.blob([]u8{0, 0}),
 		.blob([]u8{0, 255}),
 		.blob([]u8{255}),
+		.uuid(uuid.UUID{}),
+		.uuid(id_of("00000000-0000-0000-0000-000000000001")),
+		.uuid(id_of("00000000-0000-0001-0000-000000000000")),
+		.uuid(uuid.max),
+		.json("{\"a\":\"" + strings.repeat("x", 200) + "\"}"),
+		.json("{}"),
 	}
 }
 
@@ -48,6 +70,9 @@ fn test_keys_sort_like_values_and_decode(t *testing.T) void {
 		for j, b := range all {
 			kb := append_key(append_key(nil, b), .integer(7))
 			want := order(i, j)
+			if want < 0 && i > 0 {
+				t.assert(sort_prefix(a) <= sort_prefix(b), "prefixes of " + a.sql() + " vs " + b.sql())
+			}
 			t.assert(compare(a, b) == want, a.sql() + " vs " + b.sql())
 			// Only the order within a type has to match.
 			if a.type_of() == b.type_of() {
@@ -253,7 +278,7 @@ fn test_reader_of_short_and_damaged_rows(t *testing.T) void {
 		}
 		t.assert(k.read_key(key, 0, len(key)) == nil, "the whole key")
 		for i := range len(b) {
-			for _, bad := range []u8{0, 9, 127, 128, 255} {
+			for _, bad := range []u8{0, 9, 10, 11, 12, 13, 127, 128, 255} {
 				// These may be errors or other values, but not panics.
 				damaged := exact(b)
 				damaged[i] = bad
@@ -273,7 +298,7 @@ fn test_integers_and_reals_compare_exactly(t *testing.T) void {
 	t.equal(compare(.integer(9223372036854775807), .real(9223372036854775808.0)), -1, "max")
 	t.equal(compare(.integer(min_integer), .real(-9223372036854775808.0)), 0, "min")
 	t.equal(compare(.integer(-2), .real(-2.5)), 1, "negative")
-	_, ok := coerce(.integer(big), .real)
+	_, ok := coerce(.integer(big), .real, Digits{})
 	t.assert(!ok, "a lossy conversion is refused")
 }
 
@@ -315,4 +340,15 @@ fn test_sort_prefix_of_short_texts(t *testing.T) void {
 		t.equal(sort_prefix(.text(strings.clone(text[:n]))) << 3, bits >> 3 << 3, "a text")
 		t.equal(sort_prefix(.blob([]u8(text[:n]))) << 3, bits >> 3 << 3, "a blob")
 	}
+}
+
+fn test_damaged_values_are_found(t *testing.T) void {
+	money := Digits{total: 5, scale: 2}
+	t.assert(is_normal(.decimal(Decimal{units: 99999, scale: 2}), .decimal, money), "a DECIMAL(5, 2)")
+	t.assert(!is_normal(.decimal(Decimal{units: 100000, scale: 2}), .decimal, money), "too many digits")
+	t.assert(!is_normal(.decimal(Decimal{units: 1, scale: 1}), .decimal, money), "another scale")
+	t.assert(is_normal(.decimal(Decimal{units: 1, scale: 1}), .any, Digits{}), "ANY has all scales")
+	t.assert(is_normal(.json("[1]"), .json, Digits{}), "JSON")
+	t.assert(!is_normal(.json("[1 ]"), .json, Digits{}), "JSON in another form")
+	t.assert(!is_normal(.json("[1"), .json, Digits{}), "not JSON")
 }

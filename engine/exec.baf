@@ -93,7 +93,10 @@ fn after(key []u8) []u8 {
 // Converts a value that a column is compared with to the type of the column.
 // is_exact says whether the result is equal to the value. Otherwise the result
 // is a neighbor of it.
-fn convert_bound(v types.Value, kind types.Type) (types.Value, bool, error) {
+fn convert_bound(v types.Value, kind types.Type, digits types.Digits) (types.Value, bool, error) {
+	if kind == .decimal {
+		return decimal_bound(v, digits)
+	}
 	switch v {
 	case .integer(n):
 		if kind == .real {
@@ -110,6 +113,15 @@ fn convert_bound(v types.Value, kind types.Type) (types.Value, bool, error) {
 			}
 			n := i64(f)
 			return .integer(n), types.compare_integer_real(n, f) == 0, nil
+		}
+	case .decimal(d):
+		if kind == .integer {
+			whole := d.floor(d.units < 0).units
+			return .integer(whole), types.compare(.integer(whole), v) == 0, nil
+		}
+		if kind == .real {
+			f := d.real()
+			return .real(f), types.compare_decimal_real(d, f) == 0, nil
 		}
 	default:
 	}
@@ -152,11 +164,14 @@ fn (s *LevelState) open_ranges() error {
 				return nil
 			}
 		} else {
-			converted, is_exact := try convert_bound(v, t.columns[path_column(t, path, i)].kind)
-			if !is_exact {
-				return nil
+			c := path_column(t, path, i)
+			if v.type_of() != t.columns[c].kind || t.columns[c].kind == .decimal {
+				converted, is_exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
+				if !is_exact {
+					return nil
+				}
+				v = converted
 			}
-			v = converted
 		}
 		prefix = types.append_key(prefix, v)
 	}
@@ -167,12 +182,13 @@ fn (s *LevelState) open_ranges() error {
 	}
 	if a.one_of != nil {
 		keys := [][]u8{}
+		c := path_column(t, path, len(a.equal))
 		for _, n := range a.one_of {
 			v := try eval(n, f)
 			if v.is_null() {
 				continue
 			}
-			converted, is_exact := try convert_bound(v, t.columns[path_column(t, path, len(a.equal))].kind)
+			converted, is_exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
 			if is_exact {
 				keys = append(keys, append_bound(prefix, converted))
 			}
@@ -195,7 +211,9 @@ fn (s *LevelState) open_ranges() error {
 		r.end = s.high
 	}
 	if a.low != nil || a.high != nil {
-		kind := t.columns[path_column(t, path, len(a.equal))].kind
+		c := path_column(t, path, len(a.equal))
+		kind := t.columns[c].kind
+		digits := t.columns[c].digits
 		// NULL sorts first and is never inside a range.
 		s.low = append(bound_in(s.low, prefix, .null), types.key_end)
 		if a.low != nil {
@@ -203,7 +221,7 @@ fn (s *LevelState) open_ranges() error {
 			if v.is_null() {
 				return nil
 			}
-			converted, is_exact := try convert_bound(v, kind)
+			converted, is_exact := try convert_bound(v, kind, digits)
 			s.low = bound_in(s.low, prefix, converted)
 			s.is_exact = s.is_exact && is_exact
 			if is_exact && a.low_op == .gt {
@@ -216,7 +234,7 @@ fn (s *LevelState) open_ranges() error {
 			if v.is_null() {
 				return nil
 			}
-			converted, is_exact := try convert_bound(v, kind)
+			converted, is_exact := try convert_bound(v, kind, digits)
 			s.high = bound_in(s.high, prefix, converted)
 			s.is_exact = s.is_exact && is_exact
 			if !is_exact || a.high_op == .le {
@@ -744,9 +762,10 @@ fn (g *Groups) add(keys []types.Value) void {
 
 // AggregateMemory is what only few aggregate functions need.
 type AggregateMemory struct {
-	text []u8 // of group_concat
-	seen KeyTable // for DISTINCT
-	key  []u8 // memory for one key
+	text  []u8 // of group_concat and the JSON functions
+	seen  KeyTable // for DISTINCT
+	key   []u8 // memory for one key
+	exact types.Decimal // sum of DECIMAL
 }
 
 type AggregateState struct {
@@ -758,6 +777,7 @@ type AggregateState struct {
 	more     *AggregateMemory
 	has_real bool
 	is_lossy bool // whole overflowed
+	is_exact bool // more has a sum of DECIMAL
 }
 
 fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
@@ -1053,7 +1073,10 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 		}
 	}
 	v := try eval(c.arg, f)
-	if v.is_null() {
+	if v.is_null() && c.func != .json_array {
+		if c.func == .json_object {
+			return mismatch("a key of json_group_object is NULL")
+		}
 		return nil
 	}
 	if c.is_distinct {
@@ -1088,6 +1111,8 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 		case .real(r):
 			s.has_real = true
 			s.add_real(r)
+		case .decimal(d):
+			return s.add_decimal(d)
 		default:
 			return mismatch(c.func.name() + " needs numbers, not " + v.type_of().sql())
 		}
@@ -1098,6 +1123,8 @@ fn (s *AggregateState) add(c *AggregateCall, f *Frame) error {
 		if s.count == 1 || (types.compare(v, s.best) > 0) == (c.func == .max) && types.compare(v, s.best) != 0 {
 			s.best = types.own(v)
 		}
+	case .json_array, .json_object:
+		return s.add_json(c, v, f)
 	case .group_concat:
 		if s.count > 1 {
 			separator := ","
@@ -1137,8 +1164,14 @@ fn (s *AggregateState) result(c *AggregateCall) (types.Value, error) {
 		return .integer(s.count), nil
 	default:
 	}
+	if c.func == .json_array || c.func == .json_object {
+		return s.json_result(c.func == .json_array)
+	}
 	if s.count == 0 {
 		return .null, nil
+	}
+	if s.is_exact && (c.func == .sum || c.func == .avg) {
+		return s.decimal_result(c.func == .avg)
 	}
 	switch c.func {
 	case .sum:

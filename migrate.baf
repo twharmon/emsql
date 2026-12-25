@@ -1,0 +1,108 @@
+import (
+	"emsql/dberr"
+	"strconv"
+)
+
+// Migration is one step from an older schema to a newer one. It needs `sql`, `run`,
+// or both, and then `sql` goes first.
+pub type Migration struct {
+	// Tells the steps apart. It must stay as it is once a database has the step.
+	pub name str
+	// Statements separated by semicolons.
+	pub sql  str
+	// For what SQL alone cannot do.
+	pub run  fn(*Tx) error
+}
+
+type AppliedStep struct {
+	number i64
+	name   str
+}
+
+// Brings the database up to date: runs the steps that it does not have yet, in order,
+// and returns how many that were. Call it after `open` with all steps there ever were,
+// and add new ones only at the end.
+//
+// Each step is a transaction, so it happens as a whole or not at all, also when it
+// changes tables. If one fails, those before it stay. The table emsql_migrations says
+// which steps a database has, and when it got them.
+pub fn (db *DB) migrate(steps []Migration) (i64, error) {
+	for i, s := range steps {
+		what := "migration " + strconv.itoa(i + 1)
+		if s.name == "" {
+			return 0, dberr.new(.misuse, what + " has no name")
+		}
+		if s.sql == "" && s.run == nil {
+			return 0, dberr.new(.misuse, what + " (" + s.name + ") does nothing; give it sql or run")
+		}
+		for _, other := range steps[:i] {
+			if other.name == s.name {
+				return 0, dberr.new(.misuse, "two migrations have the name " + s.name)
+			}
+		}
+	}
+	have := 0
+	try db.read(tx => {
+		have = try applied_steps(tx, steps)
+		return nil
+	})
+	n := 0
+	for have < len(steps) {
+		try db.write(tx => {
+			// Another task may have been faster.
+			have = try applied_steps(tx, steps)
+			if have == len(steps) {
+				return nil
+			}
+			step := &steps[have]
+			step.apply(tx, have + 1) catch err {
+				return in_migration(err, step.name)
+			}
+			have++
+			n++
+			return nil
+		})
+	}
+	return n, nil
+}
+
+fn (m *Migration) apply(tx *Tx, number i64) error {
+	try tx.exec_script(m.sql)
+	if m.run != nil {
+		try m.run(tx)
+	}
+	if number == 1 {
+		try tx.exec("CREATE TABLE emsql_migrations (number INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TIMESTAMP NOT NULL)")
+	}
+	try tx.exec("INSERT INTO emsql_migrations VALUES ($1, $2, now())", number, m.name)
+	return nil
+}
+
+// Returns how many of the steps the database has.
+fn applied_steps(tx *Tx, steps []Migration) (i64, error) {
+	if tx.txn.schema.find("emsql_migrations") == nil {
+		return 0, nil
+	}
+	n := 0
+	try for s := range query<AppliedStep>(tx, "SELECT number, name FROM emsql_migrations ORDER BY number") {
+		if n >= len(steps) {
+			return 0, dberr.new(.misuse, "the database has migration " + strconv.itoa(s.number) + " (" + s.name + "), which this program does not know; it may be older than the database")
+		}
+		if s.name != steps[n].name {
+			return 0, dberr.new(.misuse, "migration " + strconv.itoa(s.number) + " is " + steps[n].name + ", but the database had " + s.name + " there; add new migrations at the end")
+		}
+		n++
+	}
+	return n, nil
+}
+
+fn in_migration(err error, name str) error {
+	switch type e := err {
+	case *dberr.Error:
+		copy_of := *e
+		copy_of.message = "migration " + name + ": " + e.message
+		return &copy_of
+	default:
+		return err
+	}
+}

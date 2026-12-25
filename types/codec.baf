@@ -4,6 +4,7 @@ import (
 	"math"
 	"unsafe"
 	"bytes"
+	"uuid"
 )
 
 // Keys: each value is a tag and bytes that sort like the value does, and the
@@ -22,6 +23,12 @@ const key_real u8 = 21
 const key_timestamp u8 = 22
 const key_text u8 = 23
 const key_blob u8 = 24
+const key_date u8 = 25
+const key_uuid u8 = 26
+const key_json u8 = 27
+// Then the digits after the point plus 1, and the units as an integer. All keys of a
+// column have the same digits after the point.
+const key_decimal u8 = 28
 // Larger than any tag.
 pub const key_end u8 = 0xff
 
@@ -151,7 +158,42 @@ pub fn append_key(dst []u8, v Value) []u8 {
 		return append_escaped(append(dst, key_text), []u8(s))
 	case .blob(b):
 		return append_escaped(append(dst, key_blob), b)
+	default:
+		return append_other_key(dst, v)
 	}
+}
+
+// The types below have functions of their own, so that the more common ones do not pay
+// for the memory that they need.
+
+@hint.no_inline()
+fn append_other_key(dst []u8, v Value) []u8 {
+	switch v {
+	case .date(n):
+		return append_integer(append(dst, key_date), n)
+	case .uuid(id):
+		return append(append(dst, key_uuid), ...id.bytes[:])
+	case .json(s):
+		return append_escaped(append(dst, key_json), []u8(s))
+	case .decimal(d):
+		return append_integer(append(dst, key_decimal, u8(d.scale) + 1), d.units)
+	default:
+		return dst
+	}
+}
+
+@hint.no_inline()
+fn append_decimal_group(dst []u8, d Decimal) []u8 {
+	d = d.trim()
+	if d.scale == 0 {
+		return append_key(dst, .integer(d.units))
+	}
+	// Only these are also REAL numbers, because d.units is not a multiple of 10.
+	by := i64(powers[d.scale] >> u64(d.scale))
+	if d.units % by == 0 && magnitude(d.units / by) < 9007199254740992 {
+		return append_key(dst, .real(d.real()))
+	}
+	return append_key(dst, .decimal(d))
 }
 
 // Like `append_key`, but numbers that are equal get the same bytes whatever
@@ -162,6 +204,8 @@ pub fn append_group_key(dst []u8, v Value) []u8 {
 		if f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f64(i64(f)) == f {
 			return append_key(dst, .integer(i64(f)))
 		}
+	case .decimal(d):
+		return append_decimal_group(dst, d)
 	default:
 	}
 	return append_key(dst, v)
@@ -194,7 +238,19 @@ pub fn key_size(b []u8) (i64, error) {
 			return 0, bad_key()
 		}
 		return 9, nil
-	case key_text, key_blob:
+	case key_uuid:
+		if len(b) < 17 {
+			return 0, bad_key()
+		}
+		return 17, nil
+	case key_date:
+		return integer_key_size(b, 1)
+	case key_decimal:
+		if len(b) < 3 || b[1] == 0 || i64(b[1]) > max_digits + 1 {
+			return 0, bad_key()
+		}
+		return integer_key_size(b, 2)
+	case key_text, key_blob, key_json:
 		for i := 1; i + 1 < len(b); i++ {
 			if b[i] == 0 {
 				if b[i + 1] == 1 {
@@ -206,6 +262,14 @@ pub fn key_size(b []u8) (i64, error) {
 	default:
 	}
 	return 0, bad_key()
+}
+
+// Returns the length of a key whose value is an integer after some other bytes.
+fn integer_key_size(b []u8, before i64) (i64, error) {
+	if len(b) <= before || b[before] < key_lowest || b[before] > key_highest {
+		return 0, bad_key()
+	}
+	return before + try key_size(b[before:]), nil
 }
 
 // Returns the integer that is all of a key, and whether it is one.
@@ -252,6 +316,8 @@ fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 			bits = bits ^ 0xffffffffffffffff
 		}
 		return .real(unsafe.bit_cast<f64, u64>(bits)), n, nil
+	case key_date, key_uuid, key_decimal:
+		return try decode_other_key(b), n, nil
 	default:
 	}
 	raw := b[1:n - 2]
@@ -259,7 +325,7 @@ fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 		if b[0] == key_text {
 			return .text(unsafe.str_from_bytes(raw)), n, nil
 		}
-		return .blob(raw), n, nil
+		return with_bytes(b[0], raw), n, nil
 	}
 	out := make([]u8, 0, len(raw))
 	for i := 0; i < len(raw); i++ {
@@ -268,10 +334,44 @@ fn decode_key_as(b []u8, can_share bool) (Value, i64, error) {
 			i++
 		}
 	}
-	if b[0] == key_text {
-		return .text(unsafe.str_from_bytes(out)), n, nil
+	return with_bytes(b[0], out), n, nil
+}
+
+@hint.no_inline()
+fn decode_other_key(b []u8) (Value, error) {
+	switch b[0] {
+	case key_date:
+		days := integer_at(b, 1)
+		if !is_day(days) {
+			return .null, bad_key()
+		}
+		return .date(days), nil
+	case key_uuid:
+		return .uuid(uuid_at(b, 1)), nil
+	default:
+		d := Decimal{units: integer_at(b, 2), scale: i64(b[1]) - 1}
+		if magnitude(d.units) >= units_end {
+			return .null, bad_key()
+		}
+		return .decimal(d), nil
 	}
-	return .blob(out), n, nil
+}
+
+fn with_bytes(tag u8, raw []u8) Value {
+	switch tag {
+	case key_text:
+		return .text(unsafe.str_from_bytes(raw))
+	case key_json:
+		return .json(unsafe.str_from_bytes(raw))
+	default:
+		return .blob(raw)
+	}
+}
+
+fn uuid_at(b []u8, at i64) uuid.UUID {
+	var id uuid.UUID
+	copy(id.bytes[:], b[at:at + 16])
+	return id
 }
 
 // Rows: the number of columns, then a tag and the content of each. Rows may
@@ -286,6 +386,10 @@ const tag_real u8 = 5
 const tag_timestamp u8 = 6
 const tag_text u8 = 7
 const tag_blob u8 = 8
+const tag_date u8 = 9
+const tag_uuid u8 = 10
+const tag_json u8 = 11
+const tag_decimal u8 = 12 // and a byte for the digits after the point
 // From here on, the tag has a small integer in it.
 const tag_small u8 = 16
 // From here on, the tag has the length of a short text in it.
@@ -311,6 +415,10 @@ pub fn append_row(dst []u8, values []Value, is_key []bool) []u8 {
 		switch v {
 		case .text(s):
 			size += len(s)
+		case .json(s):
+			size += len(s)
+		case .uuid, .decimal:
+			size += 8
 		case .blob(b):
 			size += len(b)
 		default:
@@ -370,6 +478,12 @@ fn step_uvarint(b []u8, at i64) (u64, i64) {
 		}
 	}
 	return 0, -1
+}
+
+// Returns how many columns an encoded row has. Damaged rows have none.
+pub fn row_columns(b []u8) i64 {
+	n, _ := read_uvarint(b, 0)
+	return i64(n)
 }
 
 // Decodes the columns that are marked in wanted into out, and returns how many
@@ -473,7 +587,14 @@ pub fn decode_row_shared(b []u8, is_key []bool, wanted []bool, out []Value) (i64
 				}
 			}
 		default:
-			return 0, bad_row()
+			after := end_of_value(b, at - 1)
+			if after < 0 {
+				return 0, bad_row()
+			}
+			if want {
+				out[i], _ = value_at(b, at - 1)
+			}
+			at = after
 		}
 	}
 	return columns, nil
@@ -507,7 +628,33 @@ pub fn append_value(dst []u8, v Value) []u8 {
 		return append(dst, ...s)
 	case .blob(b):
 		return append(append_uvarint(append(dst, tag_blob), u64(len(b))), ...b)
+	default:
+		return append_other_value(dst, v)
 	}
+}
+
+@hint.no_inline()
+fn append_other_value(dst []u8, v Value) []u8 {
+	switch v {
+	case .date(n):
+		return append_uvarint(append(dst, tag_date), zigzag(n))
+	case .uuid(id):
+		return append(append(dst, tag_uuid), ...id.bytes[:])
+	case .json(s):
+		return append(append_uvarint(append(dst, tag_json), u64(len(s))), ...s)
+	case .decimal(d):
+		return append_uvarint(append(dst, tag_decimal, u8(d.scale)), zigzag(d.units))
+	default:
+		return dst
+	}
+}
+
+fn zigzag(n i64) u64 {
+	return u64(n << 1) ^ u64(n >> 63)
+}
+
+fn unzigzag(u u64) i64 {
+	return i64(u >> 1) ^ -i64(u & 1)
 }
 
 // Returns the most bytes that append_value takes.
@@ -515,8 +662,14 @@ pub fn value_size(v Value) i64 {
 	switch v {
 	case .text(s):
 		return 11 + len(s)
+	case .json(s):
+		return 11 + len(s)
 	case .blob(b):
 		return 11 + len(b)
+	case .uuid:
+		return 17
+	case .decimal:
+		return 12
 	default:
 		return 11
 	}
@@ -551,8 +704,29 @@ pub fn value_at(b []u8, at i64) (Value, i64) {
 			return .text(unsafe.str_from_bytes(b[start:end])), end
 		}
 		return .blob(b[start:end]), end
+	case tag_date, tag_uuid, tag_json, tag_decimal:
+		return other_value_at(b, at)
 	default:
 		return .null, at
+	}
+}
+
+// Like value_at, for a position after the tag.
+@hint.no_inline()
+fn other_value_at(b []u8, at i64) (Value, i64) {
+	switch b[at - 1] {
+	case tag_date:
+		u, after := read_uvarint(b, at)
+		return .date(unzigzag(u)), after
+	case tag_uuid:
+		return .uuid(uuid_at(b, at)), at + 16
+	case tag_json:
+		u, start := read_uvarint(b, at)
+		end := start + i64(u)
+		return .json(unsafe.str_from_bytes(b[start:end])), end
+	default:
+		u, after := read_uvarint(b, at + 1)
+		return .decimal(Decimal{units: unzigzag(u), scale: i64(b[at])}), after
 	}
 }
 
@@ -564,12 +738,17 @@ pub fn skip_value(b []u8, at i64) i64 {
 		return at + i64(tag - tag_short)
 	}
 	switch tag {
-	case tag_integer:
+	case tag_integer, tag_date:
 		_, after := read_uvarint(b, at)
 		return after
 	case tag_real, tag_timestamp:
 		return at + 8
-	case tag_text, tag_blob:
+	case tag_uuid:
+		return at + 16
+	case tag_decimal:
+		_, after := read_uvarint(b, at + 1)
+		return after
+	case tag_text, tag_blob, tag_json:
 		u, start := read_uvarint(b, at)
 		return start + i64(u)
 	default:

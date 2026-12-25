@@ -1,0 +1,292 @@
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+)
+
+// A table with the new types in all roles that a column can have.
+const values_schema = "CREATE TABLE v (id DECIMAL(8, 3), day DATE, u UUID NOT NULL UNIQUE, doc JSON, price DECIMAL(18, 2) DEFAULT 0.5, x ANY, PRIMARY KEY (day, id)); CREATE INDEX by_price ON v (price, day); CREATE INDEX by_doc ON v (doc) WHERE price > 1.25"
+
+fn test_decimal_columns(t *testing.T) void {
+	db := memory(t, "CREATE TABLE d (id INTEGER PRIMARY KEY, a DECIMAL(6, 2), r REAL, x ANY); CREATE INDEX da ON d (a)")
+	expect(t, db, [][]str{
+		{"INSERT INTO d VALUES (1, 19.99, 0.1, 0.1), (2, -3, 2.5, DECIMAL '0.10'), (3, 0.1, 1.0, 5), (4, NULL, NULL, NULL), (5, '1.0', 1.0, 1)", "!mixes DECIMAL and TEXT"},
+		{"INSERT INTO d VALUES (1, 19.99, 0.1, 0.1), (2, -3, 2.5, DECIMAL '0.10'), (3, 0.1, 1.0, 5), (4, NULL, NULL, NULL)", ""},
+		{"SELECT a, x FROM d ORDER BY a", "NULL|NULL\n-3.00|0.10\n0.10|5\n19.99|0.1"},
+		{"SELECT id FROM d WHERE a = 19.99", "1"},
+		{"SELECT id FROM d WHERE 0.1 = a", "3"},
+		{"SELECT id FROM d WHERE a = -3", "2"},
+		{"SELECT id FROM d WHERE a = 0.101", ""},
+		{"SELECT id FROM d WHERE a > 0.099 AND a < 0.101", "3"},
+		{"SELECT id FROM d WHERE a > 0.1 ORDER BY id", "1"},
+		{"SELECT id FROM d WHERE a >= 0.1 ORDER BY id", "1\n3"},
+		{"SELECT id FROM d WHERE a < 19.99 ORDER BY id", "2\n3"},
+		{"SELECT id FROM d WHERE a < 19.991 ORDER BY id", "1\n2\n3"},
+		{"SELECT id FROM d WHERE a > -3.001 AND a < 1e300 ORDER BY id", "1\n2\n3"},
+		{"SELECT id FROM d WHERE a > 99999999 OR a < -1e300", ""},
+		{"SELECT id FROM d WHERE a IN (0.1, 19.99, 7.777) ORDER BY id", "1\n3"},
+		{"SELECT id FROM d WHERE a BETWEEN 0.1 AND 19.99 ORDER BY id", "1\n3"},
+		{"SELECT id FROM d WHERE a IN (SELECT DECIMAL '0.100')", "3"},
+		{"SELECT id FROM d WHERE 0.1 IN (SELECT a FROM d) ORDER BY id", "1\n2\n3\n4"},
+		{"SELECT CASE a WHEN 0.1 THEN 'yes' ELSE 'no' END FROM d WHERE id = 3", "yes"},
+		{"SELECT a IS DISTINCT FROM 0.1 FROM d WHERE id >= 3", "false\ntrue"},
+		{"SELECT nullif(a, 0.1), coalesce(a, 1.5), greatest(a, 0.25), least(a, 7) FROM d WHERE id >= 3 ORDER BY id", "NULL|0.10|0.25|0.10\nNULL|1.5|0.25|7"},
+		{"SELECT a + 0.01, a - 1, a * 1.5, a / 4, a % 3, -a, 2 * a FROM d WHERE id = 1", "20.00|18.99|29.985|4.997500|1.99|-19.99|39.98"},
+		{"SELECT round(a * 1.0825, 2), round(a), ceil(a), floor(a), abs(-a) FROM d WHERE id = 1", "21.64|20|20|19|19.99"},
+		{"SELECT sum(a), avg(a), min(a), max(a), count(a) FROM d", "17.09|5.696667|-3.00|19.99|3"},
+		{"SELECT sum(a) FROM d WHERE id = 4", "NULL"},
+		{"SELECT sum(DISTINCT a * 0) FROM d", "0.00"},
+		{"SELECT typeof(a), typeof(a * 2), typeof(round(a)), typeof(sum(a)) FROM d WHERE id = 1 GROUP BY a", "decimal|decimal|decimal|decimal"},
+		{"SELECT a + r FROM d", "!REAL is not exact"},
+		{"SELECT a = r FROM d", "!REAL is not exact"},
+		{"SELECT coalesce(a, r) FROM d", "!REAL is not exact"},
+		{"SELECT a IN (SELECT r FROM d) FROM d", "!REAL is not exact"},
+		{"SELECT a FROM d UNION SELECT r FROM d", "!REAL is not exact"},
+		{"SELECT id FROM d WHERE CAST(a AS REAL) = r", ""},
+		{"SELECT id FROM d WHERE a = 0.12345678901234567", "!has no exact DECIMAL"},
+		{"UPDATE d SET a = 1.005 WHERE id = 1", "!use round(..., 2)"},
+		{"UPDATE d SET a = 12345.5 WHERE id = 1", "!it is too large"},
+		{"UPDATE d SET a = 9999.99, r = a WHERE id = 1", "!use CAST(... AS REAL)"},
+		{"UPDATE d SET a = r WHERE id = 1 RETURNING a", "0.10"},
+		{"UPDATE d SET a = round(a / 3, 2) WHERE id = 1 RETURNING a", "0.03"},
+		// Equal numbers are one group.
+		{"SELECT count(*) FROM (SELECT DISTINCT x FROM (SELECT CAST(0.5 AS ANY) AS x UNION ALL SELECT DECIMAL '0.50' UNION ALL SELECT DECIMAL '0.500' UNION ALL SELECT 1 UNION ALL SELECT DECIMAL '1.0') v) w", "2"},
+		{"SELECT CAST('12.345' AS DECIMAL(5, 2)), CAST(2.675 AS DECIMAL(5, 2)), CAST(-2.5 AS DECIMAL(3)), CAST(DECIMAL '-2.7' AS INTEGER), CAST(DECIMAL '2.5' AS REAL)", "12.35|2.68|-3|-2|2.5"},
+		{"SELECT CAST(1000 AS DECIMAL(5, 2))", "!does not fit in DECIMAL(5, 2)"},
+		{"SELECT CAST('x' AS DECIMAL(5, 2))", "!not a DECIMAL"},
+		{"SELECT DECIMAL '999999999999999999' * 10", "!more than 18 digits"},
+		{"SELECT DECIMAL '1' / 0", "!division by zero"},
+		{"SELECT DECIMAL '1' + 0.30000000000000004", "!has no exact DECIMAL"},
+		{"CREATE TABLE e (a DECIMAL PRIMARY KEY)", "!such as DECIMAL(10, 2)"},
+		{"CREATE TABLE e (a DECIMAL(19) PRIMARY KEY)", "!from 1 to 18"},
+		{"CREATE TABLE e (a DECIMAL(3, 4) PRIMARY KEY)", "!from 0 to 3"},
+		{"EXPLAIN SELECT id FROM d WHERE a = 0.1", "SEARCH d USING COVERING INDEX da (a=?)"},
+	})
+	ok(t, db.read(tx => {
+		same(t, try query_one<i64>(tx, "SELECT id FROM d WHERE a = $1", 0.1), 3)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM d WHERE a < $1", 1e300), 3)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM d WHERE a > $1", 0.1 + 0.2), 0)
+		same(t, (try query_one<Decimal>(tx, "SELECT a * $1 FROM d WHERE id = 3", 1.5)).string(), "0.150")
+		_, err := query_one<Decimal>(tx, "SELECT a * $1 FROM d WHERE id = 3", 0.1 + 0.2)
+		t.assert(err != nil && strings.contains(err.error(), "no exact DECIMAL"), "a parameter that is not exact")
+		_, err = query_one<Decimal>(tx, "SELECT $1", Decimal{units: 1, scale: 19})
+		t.assert(err != nil, "a Decimal that cannot be")
+		return nil
+	}))
+}
+
+fn test_bounds_that_no_decimal_has(t *testing.T) void {
+	db := memory(t, "CREATE TABLE d (id INTEGER PRIMARY KEY, a DECIMAL(6, 2) NOT NULL, x ANY); CREATE INDEX da ON d (a); INSERT INTO d VALUES (1, -9999.99, 0.1), (2, 9999.99, DECIMAL '0.10')")
+	expect(t, db, [][]str{
+		{"SELECT id FROM d WHERE a > -1e300", "1\n2"},
+		{"SELECT id FROM d WHERE a >= -1e300 AND a <= 1e300", "1\n2"},
+		{"SELECT id FROM d WHERE a < -1e300", ""},
+		{"SELECT id FROM d WHERE a > 1e300", ""},
+		{"SELECT id FROM d WHERE a > DECIMAL '-99999999999999999.9'", "1\n2"},
+		{"SELECT id FROM d WHERE a < DECIMAL '-99999999999999999.9'", ""},
+		{"SELECT sum(x) FROM d", "!REAL is not exact"},
+		{"SELECT avg(x) FROM d", "!REAL is not exact"},
+		{"SELECT sum(x) FROM d WHERE id = 2", "0.10"},
+	})
+}
+
+fn test_dates(t *testing.T) void {
+	db := memory(t, "CREATE TABLE d (day DATE PRIMARY KEY)")
+	expect(t, db, [][]str{
+		{"INSERT INTO d VALUES (DATE '2024-02-28'), (DATE '0001-01-01'), (DATE '9999-12-31'), (DATE '1969-12-31')", ""},
+		{"SELECT day FROM d", "0001-01-01\n1969-12-31\n2024-02-28\n9999-12-31"},
+		{"SELECT day + 2, 1 + day, day - 28, day - DATE '2023-02-28' FROM d WHERE day = DATE '2024-02-28'", "2024-03-01|2024-02-29|2024-01-31|365"},
+		{"SELECT day FROM d WHERE day > DATE '1970-01-01' AND day < DATE '2100-01-01'", "2024-02-28"},
+		{"SELECT max(day) + 1 FROM d", "!outside 0001-01-01"},
+		{"SELECT day FROM d WHERE day = '2024-02-28'", "!write a date as DATE"},
+		{"SELECT day FROM d WHERE day = TIMESTAMP '2024-02-28'", "!use CAST(... AS DATE)"},
+		{"INSERT INTO d VALUES (now())", "!use CAST(... AS DATE)"},
+		{"SELECT CAST(TIMESTAMP '1969-12-31 23:59' AS DATE), CAST(DATE '2024-01-02' AS TIMESTAMP), CAST(' 2024-01-02 ' AS DATE), CAST(DATE '1970-01-03' AS INTEGER), CAST(2 AS DATE)", "1969-12-31|2024-01-02T00:00:00Z|2024-01-02|2|1970-01-03"},
+		{"SELECT CAST(DATE '9999-01-01' AS TIMESTAMP)", "!outside the range of TIMESTAMP"},
+		{"SELECT DATE '2023-02-29'", "!not a date"},
+		{"SELECT CAST('yesterday' AS DATE)", "!not a date"},
+		{"SELECT CURRENT_DATE = CAST(now() AS DATE), typeof(today())", "true|date"},
+		{"SELECT DATE '2024-01-01' * 2", "!cannot compute DATE * INTEGER"},
+	})
+}
+
+fn test_uuids(t *testing.T) void {
+	db := memory(t, "CREATE TABLE u (id UUID PRIMARY KEY DEFAULT uuid(), n INTEGER)")
+	expect(t, db, [][]str{
+		{"INSERT INTO u (n) VALUES (1), (2), (3)", ""},
+		// Version 7 sorts by time.
+		{"SELECT n FROM u", "1\n2\n3"},
+		{"SELECT count(DISTINCT id), typeof(min(id)) FROM u", "3|uuid"},
+		{"INSERT INTO u VALUES (UUID 'F81D4FAE-7dec-11d0-a765-00a0c91e6bf6', 4)", ""},
+		{"SELECT id FROM u WHERE id = UUID 'f81d4fae-7dec-11d0-a765-00a0c91e6bf6'", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"},
+		{"SELECT id FROM u WHERE id = CAST('f81d4fae-7dec-11d0-a765-00a0c91e6bf6' AS UUID)", "f81d4fae-7dec-11d0-a765-00a0c91e6bf6"},
+		{"SELECT CAST(CAST(id AS BLOB) AS UUID) = id, length(CAST(id AS TEXT)) FROM u WHERE n = 4", "true|36"},
+		{"SELECT id FROM u WHERE id = 'f81d4fae-7dec-11d0-a765-00a0c91e6bf6'", "!write a UUID as UUID"},
+		{"SELECT UUID 'f81d4fae'", "!not a UUID"},
+		{"SELECT CAST(x'00' AS UUID)", "!cannot convert"},
+	})
+}
+
+fn test_json(t *testing.T) void {
+	db := memory(t, "CREATE TABLE j (id INTEGER PRIMARY KEY, doc JSON)")
+	expect(t, db, [][]str{
+		{"INSERT INTO j VALUES (1, JSON '{\"name\": \"Ann\", \"tags\": [\"x\", \"y\"], \"age\": 41, \"on\": true, \"no\": null}'), (2, CAST('[1, 2.50]' AS JSON)), (3, NULL)", ""},
+		{"SELECT doc FROM j ORDER BY id", "{\"age\":41,\"name\":\"Ann\",\"no\":null,\"on\":true,\"tags\":[\"x\",\"y\"]}\n[1,2.5]\nNULL"},
+		{"SELECT doc->'name', doc->>'name', doc->'tags'->1, doc->'tags'->>-1, doc->>'no', doc->'no', doc->'zz', doc->0 FROM j WHERE id = 1", "\"Ann\"|Ann|\"y\"|y|NULL|null|NULL|NULL"},
+		{"SELECT 'is ' || doc->>'name' FROM j WHERE CAST(doc->'age' AS INTEGER) > 40", "is Ann"},
+		{"SELECT id FROM j WHERE doc = JSON ' [1.0, 25e-1]'", "2"},
+		{"SELECT json_type(doc), json_length(doc) FROM j ORDER BY id", "object|5\narray|2\nNULL|NULL"},
+		{"SELECT json_set(doc, 1, 'two'), json_set(doc, 2, NULL), json_set(doc, 9, 1), json_remove(doc, 0), json_remove(doc, 7) FROM j WHERE id = 2", "[1,\"two\"]|[1,2.5,null]|[1,2.5]|[2.5]|[1,2.5]"},
+		{"UPDATE j SET doc = json_set(json_remove(doc, 'no'), 'tags', 0, JSON '{\"b\": 1}') WHERE id = 1 RETURNING doc", "{\"age\":41,\"name\":\"Ann\",\"on\":true,\"tags\":[{\"b\":1},\"y\"]}"},
+		{"SELECT json_object('b', DECIMAL '1.50', 'a', DATE '2024-01-02', 'c', NULL), json_array(), json_array(1, 'x', FALSE, JSON '[]')", "{\"a\":\"2024-01-02\",\"b\":1.5,\"c\":null}|[]|[1,\"x\",false,[]]"},
+		{"SELECT json_group_array(id), json_group_object(CAST(id AS TEXT), doc->0) FROM j", "[1,2,3]|{\"1\":null,\"2\":1,\"3\":null}"},
+		{"SELECT json_group_array(id), json_group_object('a', id) FROM j WHERE id > 5", "[]|{}"},
+		{"SELECT json_group_object('a', id) FROM j", "!appears twice"},
+		{"SELECT json_group_object(NULL, id) FROM j", "!is NULL"},
+		{"SELECT CAST(JSON '12' AS INTEGER), CAST(JSON '1.5' AS DECIMAL(3, 1)), CAST(JSON '1.5' AS REAL), CAST(JSON 'true' AS BOOLEAN), CAST(JSON 'null' AS INTEGER), CAST(JSON '\"a\"' AS TEXT), CAST(1.50 AS JSON)", "12|1.5|1.5|true|NULL|\"a\"|1.5"},
+		{"SELECT CAST(JSON '\"12\"' AS INTEGER)", "!cannot convert the JSON"},
+		{"SELECT CAST('{' AS JSON)", "!not JSON"},
+		{"SELECT CAST(x'00' AS JSON)", "!cannot hold a BLOB"},
+		{"SELECT json_array(x'00')", "!cannot hold a BLOB"},
+		{"SELECT json_object('a')", "!pairs"},
+		{"SELECT json_object(1, 2)", "!must be TEXT"},
+		{"SELECT json_set(doc, TRUE, 1) FROM j", "!a key or a number"},
+		{"SELECT json_type('{}')", "!must be JSON"},
+		{"SELECT 'x'->'y'", "!need JSON on the left"},
+		{"SELECT doc->TRUE FROM j", "!a key or a number on the right"},
+		{"SELECT id FROM j WHERE doc = '{}'", "!compare with JSON"},
+		{"SELECT id FROM j WHERE doc->'age' = 41", "!take a value out of JSON"},
+		{"INSERT INTO j VALUES (9, '{}')", "!write a document as JSON"},
+	})
+}
+
+type Address struct {
+	pub city str
+	pub zip  i64
+}
+
+type ValueRow struct {
+	pub id      Decimal
+	pub day     time.Date
+	pub u       uuid.UUID
+	pub doc     Address
+	pub price   *Decimal
+	pub missing *uuid.UUID
+}
+
+fn test_values_from_baf(t *testing.T) void {
+	db := memory(t, values_schema)
+	id := uuid.new_v4()
+	ok(t, db.write(tx => {
+		address := try to_json(Address{city: "Bern", zip: 3000})
+		try tx.exec("INSERT INTO v (id, day, u, doc) VALUES ($1, $2, $3, $4)", Decimal{units: 15, scale: 1}, time.Date{year: 2024, month: 5, day: 1}, id, address)
+		row := try query_one<ValueRow>(tx, "SELECT id, day, u, doc, price, CAST(NULL AS UUID) AS missing FROM v")
+		same(t, row.id.string(), "1.500")
+		same(t, row.day.string(), "2024-05-01")
+		t.assert(row.u.equal(id), "a UUID")
+		same(t, row.doc.city, "Bern")
+		same(t, row.doc.zip, 3000)
+		same(t, row.price.string(), "0.50")
+		t.assert(row.missing == nil, "NULL")
+
+		same(t, (try query_one<time.Date>(tx, "SELECT day FROM v WHERE u = $1", &id)).day, 1)
+		same(t, try query_one<str>(tx, "SELECT doc FROM v"), "{\"city\":\"Bern\",\"zip\":3000}")
+		same(t, (try query_one<uuid.UUID>(tx, "SELECT u FROM v")).string(), id.string())
+		numbers := try query_one<[]i64>(tx, "SELECT JSON '[1, 2, 3]'")
+		same(t, len(numbers), 3)
+		doc := try query_one<json.Value>(tx, "SELECT $1", Value.json(" { \"a\" : 1 } "))
+		same(t, try query_one<str>(tx, "SELECT $1", doc), "{\"a\":1}")
+		same(t, (try parse_decimal("-1.20")).string(), "-1.20")
+
+		_, err := query_one<[]i64>(tx, "SELECT JSON '{}'")
+		t.assert(err != nil && strings.contains(err.error(), "does not fit"), "another shape")
+		_, err = query_one<time.Date>(tx, "SELECT now()")
+		t.assert(err != nil, "not a date")
+		_, err = query_one<i64>(tx, "SELECT $1", Value.json("{"))
+		t.assert(err != nil && strings.contains(err.error(), "not JSON"), "a parameter that is not JSON")
+		_, err = query_one<i64>(tx, "SELECT $1", Value.date(1 << 40))
+		t.assert(err != nil, "a parameter that is no date")
+		_, err = query_one<i64>(tx, "SELECT $1", time.Date{year: 2024, month: 13, day: 1})
+		t.assert(err != nil, "a parameter that is no date")
+		return nil
+	}))
+}
+
+type Buffer struct {
+	out []u8
+}
+
+fn (b *Buffer) write(data []u8) (i64, error) {
+	b.out = append(b.out, ...data)
+	return len(data), nil
+}
+
+// Every way to find a row must agree with looking at all rows, and a dump must give
+// the same database again.
+fn test_values_in_keys(t *testing.T) void {
+	db := memory(t, values_schema)
+	ok(t, db.write(tx => {
+		for i := range 600 {
+			units := i * 7919 % 4001 - 2000
+			try tx.exec("INSERT INTO v VALUES ($1, $2, $3, $4, $5, $6)", Decimal{units: units, scale: i % 4}, Value.date(i % 40 - 20), uuid.new_v7(), try to_json(Address{city: "c", zip: i % 50}), Decimal{units: i * 31 % 1000 - 500, scale: 2}, Value.decimal(Decimal{units: i, scale: 1}))
+		}
+		for i := range 200 {
+			n := i * 37
+			low := Decimal{units: n * 13 % 1200 - 600, scale: n % 3 + 1}
+			high := Decimal{units: low.units + n, scale: low.scale}
+			day := Value.date(n % 50 - 25)
+			for _, c := range [][]str{
+				{"price > $1 AND price <= $2 AND ($3 IS NOT NULL)", "price + 0 > $1 AND price + 0 <= $2 AND ($3 IS NOT NULL)"},
+				{"price = $1 AND day >= $3 AND $2 IS NOT NULL", "price + 0 = $1 AND day + 0 >= $3 AND $2 IS NOT NULL"},
+				{"day = $3 AND id >= $1 AND id < $2", "day + 0 = $3 AND id + 0 >= $1 AND id + 0 < $2"},
+			} {
+				found := try query_all<str>(tx, "SELECT CAST(u AS TEXT) FROM v WHERE " + c[0] + " ORDER BY u", low, high, day)
+				all := try query_all<str>(tx, "SELECT CAST(u AS TEXT) FROM v WHERE " + c[1] + " ORDER BY u", low, high, day)
+				same(t, strings.join(found, " "), strings.join(all, " "))
+			}
+		}
+		same(t, len(try query_all<str>(tx, "SELECT doc FROM v WHERE price > 1.25 ORDER BY doc")), try query_one<i64>(tx, "SELECT count(*) FROM v WHERE price + 0 > 1.25"))
+		joined := try query_one<i64>(tx, "SELECT count(*) FROM v a JOIN v b ON a.doc = b.doc AND a.price = b.price")
+		same(t, joined, try query_one<i64>(tx, "SELECT sum(n * n) FROM (SELECT count(*) AS n FROM v GROUP BY doc, price) g"))
+		return nil
+	}))
+	same(t, len(db.integrity_check() catch []str{"?"}), 0)
+
+	script := &Buffer{}
+	ok(t, db.dump(script))
+	again := memory(t, "")
+	ok(t, again.write(tx => tx.exec_script(strings.replace(strings.replace(str(script.out), "BEGIN;", ""), "COMMIT;", ""))))
+	second := &Buffer{}
+	ok(t, again.dump(second))
+	t.assert(str(script.out) == str(second.out), "the same dump")
+	same(t, len(again.integrity_check() catch []str{"?"}), 0)
+}
+
+fn test_foreign_keys_of_values(t *testing.T) void {
+	db := memory(t, "CREATE TABLE a (id DECIMAL(6, 2) PRIMARY KEY); CREATE TABLE b (id INTEGER PRIMARY KEY, a DECIMAL(9, 2) REFERENCES a)")
+	expect(t, db, [][]str{
+		{"INSERT INTO a VALUES (1.5)", ""},
+		{"INSERT INTO b VALUES (1, 1.50), (2, NULL)", ""},
+		{"INSERT INTO b VALUES (3, 1.51)", "!not in a"},
+		{"CREATE TABLE c (id INTEGER PRIMARY KEY, a DECIMAL(9, 3) REFERENCES a)", "!another type"},
+	})
+}
+
+fn test_values_from_sqlite(t *testing.T) void {
+	db := memory(t, "")
+	dump := "CREATE TABLE a (id INTEGER PRIMARY KEY, price DECIMAL(10,2) DEFAULT 1.5, bad NUMERIC(4,1), day DATE, late DATE, u UUID, doc JSON, text JSON, n VARCHAR(20));\n" +
+		"INSERT INTO a VALUES(1,19.99,1.25,'2024-01-02','2024-01-02 10:00','f81d4fae-7dec-11d0-a765-00a0c91e6bf6','{\"b\":1, \"a\":2}','{oops','x');\n" +
+		"INSERT INTO a VALUES(2,5,2,NULL,NULL,NULL,NULL,NULL,NULL);\n"
+	notes := db.import_sqlite(dump) catch err {
+		t.error(err.error())
+		return
+	}
+	same(t, len(notes), 3)
+	expect(t, db, [][]str{
+		{"SELECT price, bad, day, late, u, doc, text FROM a WHERE id = 1", "19.99|1.25|2024-01-02|2024-01-02T10:00:00Z|f81d4fae-7dec-11d0-a765-00a0c91e6bf6|{\"a\":2,\"b\":1}|{oops"},
+		{"SELECT typeof(price), typeof(bad), typeof(day), typeof(late), typeof(u), typeof(doc), typeof(text) FROM a WHERE id = 1", "decimal|real|date|timestamp|uuid|json|text"},
+		{"INSERT INTO a (id) VALUES (3) RETURNING price", "1.50"},
+	})
+}

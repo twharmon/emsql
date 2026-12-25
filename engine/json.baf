@@ -1,0 +1,229 @@
+import (
+	"emsql/types"
+	"hint"
+	"strconv"
+	"strings"
+)
+
+// JsonPart is `doc -> step` or `doc ->> step`.
+type JsonPart struct {
+	doc     *Node
+	step    *Node
+	as_text bool
+}
+
+fn json_part_node(doc *Node, step *Node, as_text bool) (*Node, error) {
+	if !fits(doc.kind, .json) {
+		return nil, mismatch("-> and ->> need JSON on the left, not " + doc.kind.sql())
+	}
+	if !fits(step.kind, .text) && step.kind != .integer {
+		return nil, mismatch("-> and ->> need a key or a number on the right, not " + step.kind.sql())
+	}
+	kind := types.Type.json
+	if as_text {
+		kind = .text
+	}
+	return &Node{kind: kind, op: .json_part(&JsonPart{doc: doc, step: step, as_text: as_text})}, nil
+}
+
+fn json_doc(v types.Value, what str) (str, error) {
+	switch v {
+	case .json(doc):
+		return doc, nil
+	default:
+		return "", mismatch(what + " needs JSON, not " + v.type_of().sql() + literal_hint(.json))
+	}
+}
+
+fn json_step(v types.Value) (types.JsonStep, error) {
+	switch v {
+	case .text(s):
+		return .key(s), nil
+	case .integer(n):
+		return .item(n), nil
+	default:
+		return .item(0), mismatch("a part of a document is found by a TEXT or an INTEGER, not " + v.type_of().sql())
+	}
+}
+
+@hint.no_inline()
+fn eval_json_part(j *JsonPart, f *Frame) (types.Value, error) {
+	v := try eval(j.doc, f)
+	step := try eval(j.step, f)
+	if v.is_null() || step.is_null() {
+		return .null, nil
+	}
+	part, found := types.json_part(try json_doc(v, "->"), try json_step(step))
+	if !found {
+		return .null, nil
+	}
+	if j.as_text {
+		if part == "null" {
+			return .null, nil
+		}
+		return .text(types.json_text(part)), nil
+	}
+	return .json(part), nil
+}
+
+// Returns a value as JSON. What JSON has no type for becomes a string.
+fn json_of(v types.Value) (str, error) {
+	switch v {
+	case .null:
+		return "null", nil
+	case .json(doc):
+		return doc, nil
+	case .integer, .boolean:
+		return v.string(), nil
+	case .real, .decimal:
+		return types.normalize_json(v.string())
+	case .blob:
+		return "", mismatch("JSON cannot hold a BLOB; use hex()")
+	default:
+		return types.quote_json(v.string()), nil
+	}
+}
+
+fn cast_json(doc str, to types.Type, digits types.Digits) (types.Value, error) {
+	if to == .text {
+		return .text(doc), nil
+	}
+	switch types.json_kind(doc) {
+	case "null":
+		return .null, nil
+	case "number":
+		if to == .integer || to == .real || to == .decimal {
+			return cast_value(.text(doc), to, digits)
+		}
+	case "boolean":
+		if to == .boolean {
+			return .boolean(doc == "true"), nil
+		}
+	default:
+	}
+	shown := doc
+	if len(shown) > 40 {
+		shown = "the " + types.json_kind(doc)
+	}
+	return .null, mismatch("cannot convert the JSON " + shown + " to " + to.sql())
+}
+
+fn json_call_type(name str, func Func, args []*Node) (types.Type, error) {
+	need := (i i64, want types.Type) error => {
+		if !fits(args[i].kind, want) {
+			return mismatch("argument " + strconv.itoa(i + 1) + " of " + name + " must be " + want.sql() + ", not " + args[i].kind.sql())
+		}
+		return nil
+	}
+	steps := (last i64) error => {
+		for i := 1; i < last; i++ {
+			if args[i].kind != .integer && !fits(args[i].kind, .text) {
+				return mismatch("argument " + strconv.itoa(i + 1) + " of " + name + " must be a key or a number, not " + args[i].kind.sql())
+			}
+		}
+		return nil
+	}
+	switch func {
+	case .json_array:
+		return .json, nil
+	case .json_object:
+		if len(args) % 2 != 0 {
+			return .any, mismatch("json_object needs pairs of a key and a value")
+		}
+		for i := 0; i < len(args); i += 2 {
+			try need(i, .text)
+		}
+		return .json, nil
+	case .json_set:
+		try need(0, .json)
+		try steps(len(args) - 1)
+		return .json, nil
+	case .json_remove:
+		try need(0, .json)
+		try steps(len(args))
+		return .json, nil
+	case .json_length:
+		try need(0, .json)
+		return .integer, nil
+	default:
+		try need(0, .json)
+		return .text, nil
+	}
+}
+
+@hint.no_inline()
+fn eval_json_call(c *Call, f *Frame) (types.Value, error) {
+	args := make([]types.Value, len(c.args))
+	for i, a := range c.args {
+		args[i] = try eval(a, f)
+	}
+	switch c.func {
+	case .json_array:
+		parts := make([]str, len(args))
+		for i, v := range args {
+			parts[i] = try json_of(v)
+		}
+		return .json(try types.normalize_json("[" + strings.join(parts, ",") + "]")), nil
+	case .json_object:
+		parts := make([]str, len(args) / 2)
+		for i := range len(parts) {
+			parts[i] = types.quote_json(try text_of(args[i * 2], "a key of json_object")) + ":" + try json_of(args[i * 2 + 1])
+		}
+		return .json(try types.normalize_json("{" + strings.join(parts, ",") + "}")), nil
+	default:
+	}
+	name := c.func.name()
+	if args[0].is_null() {
+		return .null, nil
+	}
+	doc := try json_doc(args[0], name)
+	switch c.func {
+	case .json_type:
+		return .text(types.json_kind(doc)), nil
+	case .json_length:
+		return .integer(types.json_length(doc)), nil
+	default:
+	}
+	last := len(args)
+	value := ""
+	if c.func == .json_set {
+		last--
+		value = try json_of(args[last])
+	}
+	path := []types.JsonStep{}
+	for _, v := range args[1:last] {
+		if v.is_null() {
+			return .null, nil
+		}
+		path = append(path, try json_step(v))
+	}
+	return .json(try types.normalize_json(types.change_json(doc, path, value))), nil
+}
+
+// Adds an item for json_group_array, or a member with the key v for json_group_object.
+@hint.no_inline()
+fn (s *AggregateState) add_json(c *AggregateCall, v types.Value, f *Frame) error {
+	m := s.memory()
+	start := ""
+	if c.func == .json_object {
+		start = types.quote_json(try text_of(v, "json_group_object")) + ":"
+		v = try eval(c.separator, f)
+	}
+	if s.count > 1 {
+		m.text = append(m.text, ',')
+	}
+	m.text = append(append(m.text, ...start), ...(try json_of(v)))
+	return nil
+}
+
+@hint.no_inline()
+fn (s *AggregateState) json_result(is_array bool) (types.Value, error) {
+	text := ""
+	if s.more != nil {
+		text = str(s.more.text)
+	}
+	if is_array {
+		return .json(try types.normalize_json("[" + text + "]")), nil
+	}
+	return .json(try types.normalize_json("{" + text + "}")), nil
+}

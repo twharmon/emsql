@@ -1,0 +1,46 @@
+import (
+	"emsql/storage"
+	"emsql/types"
+	"strings"
+	"testing"
+)
+
+fn problems_with(v types.Value) ([]str, error) {
+	kind := types.type_sql(v.type_of(), types.Digits{total: 6, scale: 2})
+	db := try open_database("t.db", storage.Options{
+		page_size: 4096,
+		cache_bytes: 1 << 20,
+		checkpoint_pages: 1000,
+		max_wal_bytes: 1 << 28,
+		max_reader_age_ns: 60000000000,
+		write_timeout_ns: 10000000000,
+		vfs: storage.new_mem_vfs(),
+	})
+	x := try db.begin(true)
+	defer x.rollback()
+	_ = try x.execute(try x.prepare("CREATE TABLE d (id INTEGER PRIMARY KEY, a " + kind + ")"), nil)
+	table := x.schema.find("d")
+	row := []types.Value{.integer(1), v}
+	_ = try storage.add(x.tx, table.root, table.row_key(row), types.append_row(nil, row, table.is_key))
+	return x.integrity_check()
+}
+
+// Rows that got into the file in another way than through SQL.
+fn test_check_finds_damaged_values(t *testing.T) void {
+	good := []types.Value{.decimal(types.Decimal{units: 150, scale: 2}), .json("[1]")}
+	for _, v := range good {
+		problems, err := problems_with(v)
+		if err != nil {
+			t.error(err.error())
+		}
+		t.assert(err == nil && len(problems) == 0, v.sql() + strings.join(problems, "; "))
+	}
+	bad := []types.Value{.decimal(types.Decimal{units: 15, scale: 1}), .decimal(types.Decimal{units: 1000000, scale: 2}), .json("[1 ]"), .json("{")}
+	for _, v := range bad {
+		problems, err := problems_with(v)
+		if err != nil {
+			t.error(err.error())
+		}
+		t.assert(err == nil && len(problems) == 1 && strings.contains(problems[0], "column d.a holds a damaged"), v.sql() + strings.join(problems, "; "))
+	}
+}

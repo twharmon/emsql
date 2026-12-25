@@ -456,7 +456,7 @@ COMMIT;
 		try db.write(tx => {
 			same(t, try query_one<str>(tx, "SELECT name FROM u WHERE id = 2"), "line\ntwo")
 			same(t, (try query_one<time.Time>(tx, "SELECT at FROM u WHERE ok")).unix(), 1798124817)
-			same(t, try query_one<f64>(tx, "SELECT max(price) FROM u"), 2.0)
+			same(t, (try query_one<Decimal>(tx, "SELECT max(price) FROM u")).string(), "2.00")
 			same(t, try query_one<i64>(tx, "INSERT INTO u (name) VALUES ('new') RETURNING id"), 8)
 			same(t, try query_one<i64>(tx, "SELECT count(*) FROM nopk WHERE typeof(a) = 'text'"), 1)
 			try tx.exec("DELETE FROM u WHERE id = 1")

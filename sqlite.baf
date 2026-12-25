@@ -1,5 +1,6 @@
 import (
 	"emsql/dberr"
+	"emsql/engine"
 	"emsql/sql"
 	"emsql/types"
 	"strconv"
@@ -105,7 +106,7 @@ fn import_table(tx *Tx, in *Incoming, indexes []*sql.CreateIndex, notes []str) (
 		}
 	}
 	for i, c := range def.columns {
-		kind := best_type(c.kind, rows, i)
+		kind := best_type(c.kind, c.digits, rows, i)
 		if kind == .any {
 			// Keys need a type. INTEGER is a fair guess for a column without values.
 			is_key := false
@@ -123,13 +124,13 @@ fn import_table(tx *Tx, in *Incoming, indexes []*sql.CreateIndex, notes []str) (
 			def.columns[i].kind = kind
 		}
 		for _, row := range rows {
-			v, _ := from_sqlite(row[i], kind)
+			v, _ := from_sqlite(row[i], kind, c.digits)
 			row[i] = v
 		}
 		if d := c.default_to; d != nil {
 			switch *d {
 			case .literal(v):
-				fresh, ok := from_sqlite(v, kind)
+				fresh, ok := from_sqlite(v, kind, c.digits)
 				if ok {
 					e := sql.Expr.literal(fresh)
 					def.columns[i].default_to = &e
@@ -233,14 +234,18 @@ fn create_what_works(tx *Tx, def *sql.CreateTable, notes []str) ([]str, error) {
 }
 
 // Returns the declared type if all values fit it, or else the type that they have.
-fn best_type(declared types.Type, rows [][]Value, column i64) types.Type {
-	for _, kind := range []types.Type{declared, .integer, .real, .text, .blob} {
+fn best_type(declared types.Type, digits types.Digits, rows [][]Value, column i64) types.Type {
+	second := declared
+	if declared == .date {
+		second = .timestamp
+	}
+	for _, kind := range []types.Type{declared, second, .integer, .real, .text, .blob} {
 		fits := kind != .any
 		for _, row := range rows {
 			if !fits {
 				break
 			}
-			_, ok := from_sqlite(row[column], kind)
+			_, ok := from_sqlite(row[column], kind, digits)
 			fits = ok
 		}
 		if fits {
@@ -253,7 +258,7 @@ fn best_type(declared types.Type, rows [][]Value, column i64) types.Type {
 	return .any
 }
 
-fn from_sqlite(v Value, kind types.Type) (Value, bool) {
+fn from_sqlite(v Value, kind types.Type, digits types.Digits) (Value, bool) {
 	switch v {
 	case .integer(n):
 		if kind == .boolean {
@@ -267,10 +272,14 @@ fn from_sqlite(v Value, kind types.Type) (Value, bool) {
 			}
 			return .timestamp(ns), true
 		}
+		if kind == .date || kind == .uuid || kind == .json {
+			out, err := engine.cast_value(v, kind, digits)
+			return out, err == nil
+		}
 	default:
 	}
 	if v.is_null() || kind == .any {
 		return v, true
 	}
-	return types.coerce(v, kind)
+	return types.coerce(v, kind, digits)
 }

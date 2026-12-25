@@ -1,0 +1,242 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/storage"
+	"emsql/types"
+	"slices"
+	"strings"
+)
+
+// ALTER TABLE for columns and constraints that exist already. Every change checks the
+// rows that are there, so afterwards the table is as if it had always been defined
+// that way.
+
+fn (x *Txn) each_row(t *Table, f fn([]types.Value) error) error {
+	c := storage.new_cursor(x.tx, t.root)
+	try c.first()
+	for c.is_valid {
+		try f(try t.read(c.key(), try c.value()))
+		try c.next()
+	}
+	return nil
+}
+
+// Rows from before ADD COLUMN take a constant default from the definition. Before that
+// changes, this writes it into the rows that lack the column. Returns the root of the
+// table.
+fn (x *Txn) store_missing(t *Table, column i64) (u32, error) {
+	c := storage.new_cursor(x.tx, t.root)
+	try c.first()
+	for c.is_valid {
+		if types.row_columns(try c.value()) <= column {
+			return x.rewrite(t, t.is_key, row => {
+				return row, nil
+			})
+		}
+		try c.next()
+	}
+	return t.root, nil
+}
+
+fn (x *Txn) set_default(t *Table, def *sql.CreateTable, a *sql.AlterTable) error {
+	at := try t.need_column(a.column)
+	def.columns[at].default_to = a.value
+	_ = try make_table(def)
+	try x.save_table(t, def, try x.store_missing(t, at))
+	return x.changed_schema()
+}
+
+fn (x *Txn) set_not_null(t *Table, def *sql.CreateTable, a *sql.AlterTable) error {
+	at := try t.need_column(a.column)
+	if a.kind == .drop_not_null {
+		if has_column(t.primary_key, at) || at == t.identity {
+			return dberr.new(.schema, "column " + a.column + " is in the PRIMARY KEY or an identity column, so it cannot be NULL")
+		}
+		def.columns[at].not_null = false
+	} else {
+		def.columns[at].not_null = true
+		try x.each_row(t, row => {
+			if row[at].is_null() {
+				return column_error(.not_null, t, at, "has a row with NULL")
+			}
+			return nil
+		})
+	}
+	try x.save_table(t, def, t.root)
+	return x.changed_schema()
+}
+
+fn (x *Txn) add_constraint(t *Table, def *sql.CreateTable, addition *sql.CreateTable) error {
+	add_constraints(def, addition)
+	try x.name_constraints(def, len(t.def.uniques))
+	fresh := try make_table(def)
+	fresh.id = t.id
+	fresh.root = t.root
+	return x.save_checked(t, fresh, addition)
+}
+
+fn add_constraints(def *sql.CreateTable, addition *sql.CreateTable) void {
+	def.uniques = append(def.uniques, ...addition.uniques)
+	def.checks = append(def.checks, ...addition.checks)
+	def.foreign_keys = append(def.foreign_keys, ...addition.foreign_keys)
+}
+
+// Saves a table that got the constraints in addition, after checking its rows.
+fn (x *Txn) save_checked(t *Table, fresh *Table, addition *sql.CreateTable) error {
+	if len(addition.checks) > 0 || len(addition.columns) > 0 && addition.columns[0].not_null {
+		run := x.new_run(nil)
+		try x.each_row(fresh, row => run.check_row(fresh, row))
+	}
+	try x.save_table(t, fresh.def, fresh.root)
+	for _, u := range fresh.def.uniques[len(t.def.uniques):] {
+		try x.add_index(unique_index(t.name, u), fresh, true)
+	}
+	try x.changed_schema()
+	now := x.schema.find(t.name)
+	try check_foreign_keys(now)
+	return x.check_children(now.foreign_keys[len(t.foreign_keys):])
+}
+
+// Checks that all rows of the child tables have their parents.
+fn (x *Txn) check_children(keys []*ForeignKey) error {
+	for _, fk := range keys {
+		run := x.new_run(nil)
+		try x.each_row(fk.child, row => {
+			if !has_null(row, fk.columns) {
+				run.add_check(fk, pick(row, fk.columns))
+			}
+			return nil
+		})
+		try run.settle(x)
+	}
+	return nil
+}
+
+fn (x *Txn) drop_constraint(t *Table, def *sql.CreateTable, a *sql.AlterTable) error {
+	name := a.column
+	for _, index := range t.indexes {
+		if !index.is_constraint || !strings.equal_fold(index.name, name) {
+			continue
+		}
+		for _, fk := range t.referenced_by {
+			if fk.target == index {
+				return dberr.new(.schema, "foreign key " + fk.name + " of table " + fk.child.name + " needs constraint " + name)
+			}
+		}
+		try storage.drop_tree(x.tx, index.root)
+		try x.remove_object(index.id)
+	}
+	before := len(def.uniques) + len(def.checks) + len(def.foreign_keys)
+	def.uniques = slices.delete_func(def.uniques, u => strings.equal_fold(u.name, name))
+	def.checks = slices.delete_func(def.checks, c => strings.equal_fold(c.name, name))
+	def.foreign_keys = slices.delete_func(def.foreign_keys, k => strings.equal_fold(k.name, name))
+	if len(def.uniques) + len(def.checks) + len(def.foreign_keys) == before {
+		if a.if_exists {
+			return nil
+		}
+		return dberr.new(.schema, "table " + t.name + " has no constraint " + name)
+	}
+	try x.save_table(t, def, t.root)
+	return x.changed_schema()
+}
+
+// Changes the type of a column, and with it all rows, and the indexes that have it.
+fn (x *Txn) set_type(t *Table, def *sql.CreateTable, a *sql.AlterTable) error {
+	at := try t.need_column(a.column)
+	old := &t.columns[at]
+	if a.value == nil && old.kind == a.kind_after && old.digits == a.digits {
+		return nil
+	}
+	def.columns[at].kind = a.kind_after
+	def.columns[at].digits = a.digits
+	if old.default_to != nil && is_constant(old.default_to) {
+		v := cast_value(old.missing, a.kind_after, a.digits) catch err {
+			return dberr.new(.type_mismatch, "the DEFAULT of column " + old.name + " does not fit the new type; drop it first: " + err.error())
+		}
+		e := sql.Expr.literal(v)
+		def.columns[at].default_to = &e
+	}
+	fresh := try make_table(def)
+	fresh.id = t.id
+
+	run := x.new_run(nil)
+	var using *Node
+	if a.value != nil {
+		using = try bind_for_table(t, *a.value, "USING")
+		try check_assignable(using.kind, fresh, at)
+	}
+	fresh.root = try storage.create_tree(x.tx)
+	try x.each_row(t, row => {
+		v := row[at]
+		if using != nil {
+			v = try eval(using, &Frame{regs: row, run: run})
+		} else {
+			v = try change_value(v, old, &fresh.columns[at])
+		}
+		row[at] = try convert_for(v, fresh, at)
+		try run.check_row(fresh, row)
+		if !(try storage.add(x.tx, fresh.root, fresh.row_key(row), types.append_row(nil, row, fresh.is_key))) {
+			return unique_error(fresh, nil, row)
+		}
+		return nil
+	})
+	try storage.drop_tree(x.tx, t.root)
+	try x.save_table(t, def, fresh.root)
+
+	for _, i := range t.indexes {
+		is_changed := has_column(t.primary_key, at) || has_column(i.columns, at) || i.def.where != nil && uses_column(*i.def.where, old.name)
+		if !is_changed {
+			continue
+		}
+		index := try make_index(try copy_index_def(i), fresh)
+		index.id = i.id
+		index.is_constraint = i.is_constraint
+		index.root = try storage.create_tree(x.tx)
+		try x.fill_index(index)
+		try storage.drop_tree(x.tx, i.root)
+		try x.save_index(index, index.def)
+	}
+	try x.changed_schema()
+
+	now := x.schema.find(t.name)
+	keys := []*ForeignKey{}
+	for _, fk := range now.foreign_keys {
+		if has_column(fk.columns, at) {
+			keys = append(keys, fk)
+		}
+	}
+	try check_foreign_keys(now)
+	for _, other := range x.schema.tables {
+		try check_foreign_keys(other)
+	}
+	for _, fk := range now.referenced_by {
+		if has_column(fk.parent_columns, at) {
+			keys = append(keys, fk)
+		}
+	}
+	return x.check_children(keys)
+}
+
+// Converts a value to the new type of its column when the statement does not say how.
+// This is what CAST does, but nothing may get lost.
+fn change_value(v types.Value, old *ColumnInfo, fresh *ColumnInfo) (types.Value, error) {
+	out, fits := types.coerce(v, fresh.kind, fresh.digits)
+	if fits {
+		return out, nil
+	}
+	out = cast_value(v, fresh.kind, fresh.digits) catch err {
+		return .null, dberr.new(.type_mismatch, err.error() + "; say how to convert column " + old.name + " with USING")
+	}
+	// A number that has the new type without loss was found above.
+	is_same := fresh.kind != .decimal || !types.is_numeric(v.type_of())
+	if types.is_numeric(v.type_of()) && types.is_numeric(fresh.kind) {
+		is_same = is_same && types.compare(v, out) == 0
+	} else if v.type_of() == .timestamp && fresh.kind == .date {
+		is_same = types.compare(v, try cast_value(out, .timestamp, types.Digits{})) == 0
+	}
+	if !is_same {
+		target := types.type_sql(fresh.kind, fresh.digits)
+		return .null, dberr.new(.out_of_range, v.sql() + " in column " + old.name + " does not fit in " + target + " without loss; add USING CAST(" + old.name + " AS " + target + ") if that is fine")
+	}
+	return out, nil
+}

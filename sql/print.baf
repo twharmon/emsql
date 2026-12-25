@@ -111,7 +111,7 @@ pub fn print_expr(e Expr) str {
 		}
 		return out + " END"
 	case .cast(c):
-		return "CAST(" + print_expr(c.value) + " AS " + c.target.sql() + ")"
+		return "CAST(" + print_expr(c.value) + " AS " + types.type_sql(c.target, c.digits) + ")"
 	case .call(c):
 		if c.is_star {
 			return c.name + "(*)"
@@ -140,7 +140,7 @@ fn nulls_clause(not_distinct bool) str {
 pub fn print_create_table(t *CreateTable) str {
 	parts := []str{}
 	for _, c := range t.columns {
-		s := quote_name(c.name) + " " + c.kind.sql()
+		s := quote_name(c.name) + " " + types.type_sql(c.kind, c.digits)
 		if c.not_null {
 			s += " NOT NULL"
 		}

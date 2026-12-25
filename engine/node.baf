@@ -34,7 +34,9 @@ type Op enum {
 	scalar(*SubQuery)
 	like(*Like)
 	case_when(*Case)
-	cast(*Node)
+	cast(*CastTo)
+	to_decimal(*ToDecimal)
+	json_part(*JsonPart)
 	call(*Call)
 }
 
@@ -211,8 +213,13 @@ fn walk(n *Node, f fn(*Node) void) void {
 		walk(x, f)
 	case .invert(x):
 		walk(x, f)
-	case .cast(x):
-		walk(x, f)
+	case .cast(c):
+		walk(c.value, f)
+	case .to_decimal(c):
+		walk(c.value, f)
+	case .json_part(j):
+		walk(j.doc, f)
+		walk(j.step, f)
 	case .all_of(p):
 		walk(p.left, f)
 		walk(p.right, f)
@@ -266,7 +273,7 @@ fn is_constant(n *Node) bool {
 		case .slot, .outer, .param, .in_query, .exists, .scalar:
 			result = false
 		case .call(c):
-			if c.func == .now {
+			if c.func == .now || c.func == .today || c.func == .uuid {
 				result = false
 			}
 		default:
@@ -385,6 +392,8 @@ fn compute_other(n *Node, f *Frame) (types.Value, error) {
 			return subtract(0, i)
 		case .real(r):
 			return .real(-r), nil
+		case .decimal(d):
+			return .decimal(types.Decimal{units: -d.units, scale: d.scale}), nil
 		default:
 			return .null, mismatch("cannot negate " + v.type_of().sql())
 		}
@@ -407,8 +416,12 @@ fn compute_other(n *Node, f *Frame) (types.Value, error) {
 		return eval_scalar(q, f)
 	case .case_when(c):
 		return eval_case(c, f)
-	case .cast(x):
-		return cast_value(try eval(x, f), n.kind)
+	case .cast(c):
+		return cast_value(try eval(c.value, f), n.kind, c.digits)
+	case .to_decimal(c):
+		return eval_to_decimal(c, n.kind, f)
+	case .json_part(j):
+		return eval_json_part(j, f)
 	case .call(c):
 		return eval_call(c, f)
 	default:
@@ -598,11 +611,36 @@ fn need_boolean(v types.Value) error {
 	}
 }
 
+// Returns how to write a value of a type, for errors about a TEXT in its place.
+fn literal_hint(kind types.Type) str {
+	switch kind {
+	case .timestamp:
+		return "; write a timestamp as TIMESTAMP '2024-05-01 10:30:00'"
+	case .date:
+		return "; write a date as DATE '2024-05-01'"
+	case .uuid:
+		return "; write a UUID as UUID '...', or use CAST(... AS UUID)"
+	case .json:
+		return "; write a document as JSON '...', or use CAST(... AS JSON)"
+	default:
+		return ""
+	}
+}
+
 @hint.cold()
 fn not_comparable(a types.Type, b types.Type) error {
 	hint := ""
-	if a == .timestamp && b == .text || a == .text && b == .timestamp {
-		hint = "; write a timestamp as TIMESTAMP '2024-05-01 10:30:00'"
+	if a == .text {
+		hint = literal_hint(b)
+	}
+	if b == .text {
+		hint = literal_hint(a)
+	}
+	if a == .date && b == .timestamp || a == .timestamp && b == .date {
+		hint = "; use CAST(... AS DATE) or CAST(... AS TIMESTAMP)"
+	}
+	if a == .json || b == .json {
+		hint = "; take a value out of JSON with CAST(doc->>'key' AS INTEGER), or compare with JSON '...'"
 	}
 	if a == .boolean && b == .integer || a == .integer && b == .boolean {
 		hint = "; use TRUE and FALSE"
@@ -772,11 +810,66 @@ fn arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error
 		}
 	default:
 	}
+	return other_arithmetic(op, a, b)
+}
+
+@hint.no_inline()
+fn other_arithmetic(op sql.BinaryOp, a types.Value, b types.Value) (types.Value, error) {
+	switch a {
+	case .integer(x):
+		switch b {
+		case .decimal(y):
+			return decimal_arithmetic(op, try whole_decimal(x), y)
+		case .date(y):
+			if op == .add {
+				return as_date(try add(x, y))
+			}
+		default:
+		}
+	case .real:
+		if b.type_of() == .decimal {
+			return .null, mixes_real()
+		}
+	case .decimal(x):
+		switch b {
+		case .decimal(y):
+			return decimal_arithmetic(op, x, y)
+		case .integer(y):
+			return decimal_arithmetic(op, x, try whole_decimal(y))
+		case .real:
+			return .null, mixes_real()
+		default:
+		}
+	case .date(x):
+		switch b {
+		case .integer(y):
+			if op == .add {
+				return as_date(try add(x, y))
+			}
+			if op == .sub {
+				return as_date(try subtract(x, y))
+			}
+		case .date(y):
+			if op == .sub {
+				return subtract(x, y)
+			}
+		default:
+		}
+	default:
+	}
 	return .null, bad_operands(op, a.type_of(), b.type_of())
 }
 
 fn bad_operands(op sql.BinaryOp, a types.Type, b types.Type) error {
 	return mismatch("cannot compute " + a.sql() + " " + op.sql() + " " + b.sql())
+}
+
+fn as_date(v types.Value) (types.Value, error) {
+	n := integer_of(v)
+	if !types.is_day(n) {
+		return .null, dberr.new(.out_of_range, "the date is outside 0001-01-01 to 9999-12-31")
+	}
+	return .date(n), nil
 }
 
 fn as_timestamp(v types.Value) types.Value {

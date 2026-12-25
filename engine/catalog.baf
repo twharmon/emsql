@@ -16,6 +16,7 @@ const entry_sequence i64 = 2
 pub type ColumnInfo struct {
 	pub name     str
 	pub kind     types.Type
+	pub digits   types.Digits // for DECIMAL
 	pub not_null bool
 	pub identity sql.Identity
 	default_to   *Node // nil without DEFAULT
@@ -240,7 +241,9 @@ fn (fk *ForeignKey) resolve(s *Schema) void {
 	}
 	fk.target = target
 	for i, c := range fk.columns {
-		if fk.child.columns[c].kind != fk.parent.columns[fk.parent_columns[i]].kind {
+		child := &fk.child.columns[c]
+		parent := &fk.parent.columns[fk.parent_columns[i]]
+		if child.kind != parent.kind || child.digits.scale != parent.digits.scale {
 			fk.problem = what + "a column of another type"
 		}
 	}
@@ -308,7 +311,7 @@ fn make_table(def *sql.CreateTable) (*Table, error) {
 		if t.column(c.name) >= 0 {
 			return nil, dberr.new(.schema, "table " + t.name + " has two columns named " + c.name)
 		}
-		info := ColumnInfo{name: c.name, kind: c.kind, not_null: c.not_null, identity: c.identity}
+		info := ColumnInfo{name: c.name, kind: c.kind, digits: c.digits, not_null: c.not_null, identity: c.identity}
 		if c.identity != .none {
 			if c.kind != .integer {
 				return nil, dberr.new(.schema, "the identity column " + c.name + " must be INTEGER")

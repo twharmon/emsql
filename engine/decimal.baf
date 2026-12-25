@@ -1,0 +1,283 @@
+import (
+	"emsql/dberr"
+	"emsql/sql"
+	"emsql/types"
+	"hint"
+	"math"
+)
+
+// How numbers of other types meet DECIMAL.
+//
+// 19.99 is a REAL, which is only close to 19.99. Next to a DECIMAL, constants and
+// parameters become the DECIMAL that people read when they see them. A REAL column has
+// no such meaning, so the query must say what it wants with a CAST.
+
+type ToDecimal struct {
+	value     *Node
+	// For arithmetic, where the result must be exact. Comparisons can also work with
+	// a REAL that has no DECIMAL, such as 1e300.
+	is_strict bool
+}
+
+type CastTo struct {
+	value  *Node
+	digits types.Digits
+}
+
+// Whether an expression reads no row: it has only constants, parameters and functions.
+fn is_rowless(n *Node) bool {
+	result := true
+	walk(n, x => {
+		switch x.op {
+		case .slot, .outer, .in_query, .exists, .scalar:
+			result = false
+		default:
+		}
+	})
+	return result
+}
+
+@hint.cold()
+fn mixes_real() error {
+	return mismatch("REAL is not exact, so it does not mix with DECIMAL; convert one of them, such as CAST(x AS REAL) or CAST(x AS DECIMAL(10, 2))")
+}
+
+@hint.cold()
+fn not_exact(v types.Value) error {
+	return mismatch("the REAL " + v.sql() + " has no exact DECIMAL; write a constant as DECIMAL '0.25', or use CAST(x AS DECIMAL(10, 2))")
+}
+
+// Prepares a value that meets a DECIMAL.
+fn to_decimal(n *Node, is_strict bool) (*Node, error) {
+	if n.kind != .real && n.kind != .any {
+		return n, nil
+	}
+	if !is_rowless(n) {
+		if n.kind == .real {
+			return nil, mixes_real()
+		}
+		return n, nil
+	}
+	if is_constant(n) {
+		v := try as_decimal(try eval(n, &Frame{run: &Run{}}), is_strict)
+		switch v {
+		case .real(r):
+			if math.abs(r) < 1e18 {
+				return nil, not_exact(v)
+			}
+		default:
+		}
+		return constant(v), nil
+	}
+	kind := types.Type.any
+	if is_strict {
+		kind = .decimal
+	}
+	return &Node{kind: kind, op: .to_decimal(&ToDecimal{value: n, is_strict: is_strict})}, nil
+}
+
+fn as_decimal(v types.Value, is_strict bool) (types.Value, error) {
+	switch v {
+	case .null, .integer, .decimal:
+		return v, nil
+	case .real(r):
+		d, ok := types.real_to_decimal(r)
+		if ok {
+			return .decimal(d), nil
+		}
+		if is_strict {
+			return .null, not_exact(v)
+		}
+		return v, nil
+	default:
+		if is_strict {
+			return .null, mismatch("cannot compute DECIMAL with " + v.type_of().sql())
+		}
+		return v, nil
+	}
+}
+
+fn has_decimal(nodes []*Node) bool {
+	for _, n := range nodes {
+		if n != nil && n.kind == .decimal {
+			return true
+		}
+	}
+	return false
+}
+
+// Prepares values that meet each other, if one of them is a DECIMAL.
+fn meet_decimals(nodes []*Node) error {
+	if !has_decimal(nodes) {
+		return nil
+	}
+	for i, n := range nodes {
+		if n != nil {
+			nodes[i] = try to_decimal(n, false)
+		}
+	}
+	return nil
+}
+
+// Prepares the results that CASE, COALESCE and the like choose from. If one is a
+// DECIMAL, all numbers become one.
+fn choose_decimals(nodes []*Node) error {
+	if !has_decimal(nodes) {
+		return nil
+	}
+	for i, n := range nodes {
+		if n == nil {
+			continue
+		}
+		if n.kind == .integer {
+			nodes[i] = &Node{kind: .decimal, op: .to_decimal(&ToDecimal{value: n})}
+		} else {
+			nodes[i] = try to_decimal(n, true)
+		}
+	}
+	return nil
+}
+
+@hint.no_inline()
+fn eval_to_decimal(c *ToDecimal, kind types.Type, f *Frame) (types.Value, error) {
+	v := try as_decimal(try eval(c.value, f), c.is_strict)
+	if kind != .decimal {
+		return v, nil
+	}
+	switch v {
+	case .integer(n):
+		return .decimal(try whole_decimal(n)), nil
+	default:
+		return v, nil
+	}
+}
+
+fn whole_decimal(n i64) (types.Decimal, error) {
+	if n <= -1000000000000000000 || n >= 1000000000000000000 {
+		return types.Decimal{}, types.too_many_digits("the integer")
+	}
+	return types.Decimal{units: n}, nil
+}
+
+@hint.no_inline()
+fn (s *AggregateState) add_decimal(d types.Decimal) error {
+	m := s.memory()
+	if !s.is_exact {
+		m.exact = types.Decimal{}
+		s.is_exact = true
+	}
+	m.exact = try types.add_decimals(m.exact, d, false)
+	return nil
+}
+
+@hint.no_inline()
+fn (s *AggregateState) decimal_result(is_average bool) (types.Value, error) {
+	if s.has_real || s.is_lossy {
+		return .null, mixes_real()
+	}
+	sum := try types.add_decimals(s.more.exact, try whole_decimal(s.whole), false)
+	if is_average {
+		return decimal_arithmetic(.div, sum, types.Decimal{units: s.count})
+	}
+	return .decimal(sum), nil
+}
+
+@hint.no_inline()
+fn decimal_arithmetic(op sql.BinaryOp, a types.Decimal, b types.Decimal) (types.Value, error) {
+	switch op {
+	case .add:
+		return .decimal(try types.add_decimals(a, b, false)), nil
+	case .sub:
+		return .decimal(try types.add_decimals(a, b, true)), nil
+	case .mul:
+		return .decimal(try types.multiply_decimals(a, b)), nil
+	case .div:
+		if b.units == 0 {
+			return .null, division_by_zero()
+		}
+		return .decimal(try types.divide_decimals(a, b)), nil
+	default:
+		if b.units == 0 {
+			return .null, division_by_zero()
+		}
+		return .decimal(try types.decimal_rest(a, b)), nil
+	}
+}
+
+// Rounds to a number of digits after the point, which may be negative.
+fn round_decimal(d types.Decimal, digits i64) (types.Value, error) {
+	if digits >= d.scale {
+		return .decimal(d), nil
+	}
+	if digits < 0 {
+		digits = 0
+	}
+	out, _, is_ok := d.rescale(digits)
+	if !is_ok {
+		return .null, types.too_many_digits("the rounded number")
+	}
+	return .decimal(out), nil
+}
+
+// Converts a number for CAST(... AS DECIMAL(p, s)), which rounds.
+fn cast_decimal(v types.Value, digits types.Digits) (types.Value, error) {
+	d := types.Decimal{}
+	is_ok := true
+	switch v {
+	case .integer(n):
+		d.units = n
+	case .real(r):
+		d, is_ok = types.round_real(r, digits.scale)
+	case .decimal(x):
+		d = x
+	case .text(s):
+		d = try types.parse_decimal(s)
+	default:
+		return .null, cast_error(v, .decimal)
+	}
+	if is_ok {
+		d, _, is_ok = d.rescale(digits.scale)
+	}
+	out, fits := types.coerce(.decimal(d), .decimal, digits)
+	if !is_ok || !fits {
+		return .null, dberr.new(.out_of_range, v.sql() + " does not fit in " + types.type_sql(.decimal, digits))
+	}
+	return out, nil
+}
+
+// Like convert_bound, for the columns that hold DECIMAL.
+@hint.no_inline()
+fn decimal_bound(v types.Value, digits types.Digits) (types.Value, bool, error) {
+	d := types.Decimal{}
+	is_ok := true
+	is_negative := false
+	switch v {
+	case .integer(n):
+		d.units = n
+		is_negative = n < 0
+	case .decimal(x):
+		d = x
+		is_negative = x.units < 0
+	case .real(r):
+		is_negative = r < 0.0
+		if math.abs(r) >= 1e18 {
+			is_ok = false
+		} else {
+			d, is_ok = types.round_real(r, digits.scale)
+		}
+	default:
+		return v, false, not_comparable(.decimal, v.type_of())
+	}
+	if is_ok {
+		d, _, is_ok = d.rescale(digits.scale)
+	}
+	if !is_ok {
+		// Beyond all values of the column.
+		d = types.Decimal{units: 1000000000000000000, scale: digits.scale}
+		if is_negative {
+			d.units = -d.units
+		}
+		return .decimal(d), false, nil
+	}
+	return .decimal(d), types.compare(.decimal(d), v) == 0, nil
+}

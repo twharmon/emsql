@@ -45,6 +45,14 @@ import (
 // Value is any SQL value.
 pub type Value = types.Value
 
+// Decimal is an exact number, such as `Decimal{units: 1999, scale: 2}` for 19.99.
+pub type Decimal = types.Decimal
+
+// Reads a number such as `19.99`.
+pub fn parse_decimal(text str) (Decimal, error) {
+	return types.parse_decimal(text)
+}
+
 // SyncMode says when commits wait for the disk.
 pub type SyncMode = storage.SyncMode
 

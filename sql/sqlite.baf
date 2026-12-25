@@ -302,6 +302,12 @@ fn sqlite_type(declared str) types.Type {
 		return .any
 	case has("BOOL"):
 		return .boolean
+	case declared == "DATE":
+		return .date
+	case declared == "UUID" || declared == "GUID":
+		return .uuid
+	case declared == "JSON" || declared == "JSONB":
+		return .json
 	case has("DATE") || has("TIMESTAMP"):
 		return .timestamp
 	case has("INT"):
@@ -471,11 +477,23 @@ fn (p *Parser) sqlite_column(t *CreateTable, notes []str) ([]str, error) {
 		}
 		declared += word
 		p.at++
-		if p.symbol("(") {
-			p.skip_group()
+		if p.is_symbol("(") {
+			start := p.at
+			digits, err := p.digits()
+			if err != nil {
+				// Something like VARCHAR(255) or BLOB(1 MB).
+				p.at = start + 1
+				p.skip_group()
+			}
+			c.digits = digits
 		}
 	}
 	c.kind = sqlite_type(declared)
+	if c.kind == .real && c.digits.total > 0 && (strings.contains(declared, "DEC") || strings.contains(declared, "NUM")) {
+		c.kind = .decimal
+	} else {
+		c.digits = types.Digits{}
+	}
 	for {
 		name := ""
 		if p.word("CONSTRAINT") {

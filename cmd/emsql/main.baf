@@ -263,7 +263,7 @@ fn json_value(v emsql.Value) str {
 	switch v {
 	case .null:
 		return "null"
-	case .integer, .real, .boolean:
+	case .integer, .real, .boolean, .decimal, .json:
 		return v.string()
 	case .blob(b):
 		return json_text(hex.encode_to_string(b))

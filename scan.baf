@@ -1,10 +1,13 @@
 import (
+	"hint"
 	"emsql/dberr"
 	"emsql/engine"
 	"emsql/types"
 	"iter"
+	"encoding/json"
 	"strconv"
 	"time"
+	"uuid"
 )
 
 // Column names the result column of a struct field. Attach it with `@emsql.col`.
@@ -92,6 +95,29 @@ fn check_value(v Value, at i64, name str) (Value, error) {
 		if f == 0.0 {
 			return .real(0.0), nil
 		}
+	case .decimal, .date, .json:
+		return check_other(v, at, name)
+	default:
+	}
+	return v, nil
+}
+
+@hint.no_inline()
+fn check_other(v Value, at i64, name str) (Value, error) {
+	switch v {
+	case .decimal(d):
+		if d.scale < 0 || d.scale > types.max_digits || d.units <= -1000000000000000000 || d.units >= 1000000000000000000 {
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + " is a Decimal with more than 18 digits")
+		}
+	case .date(days):
+		if !types.is_day(days) {
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + " is outside the range of DATE")
+		}
+	case .json(doc):
+		normal := types.normalize_json(doc) catch err {
+			return .null, dberr.new(.type_mismatch, "parameter " + param_name(at, name) + " is " + err.error())
+		}
+		return .json(normal), nil
 	default:
 	}
 	return v, nil
@@ -125,6 +151,17 @@ fn to_value(a any, at i64, name str) (Value, error) {
 		return .timestamp(ns), nil
 	case Value:
 		return check_value(types.own(v), at, name)
+	case Decimal:
+		return check_value(.decimal(v), at, name)
+	case time.Date:
+		days := types.days_of(v) catch err {
+			return .null, dberr.new(.out_of_range, "parameter " + param_name(at, name) + ": " + err.error())
+		}
+		return .date(days), nil
+	case uuid.UUID:
+		return .uuid(v), nil
+	case json.Value:
+		return check_value(try to_json(v), at, name)
 	case i32:
 		return .integer(i64(v)), nil
 	case i16:
@@ -154,6 +191,14 @@ fn to_value(a any, at i64, name str) (Value, error) {
 		return from_pointer(v, at, name)
 	case *time.Time:
 		return from_pointer(v, at, name)
+	case *Decimal:
+		return from_pointer(v, at, name)
+	case *time.Date:
+		return from_pointer(v, at, name)
+	case *uuid.UUID:
+		return from_pointer(v, at, name)
+	case *json.Value:
+		return from_pointer(v, at, name)
 	case *i32:
 		return from_pointer(v, at, name)
 	case *u32:
@@ -163,8 +208,17 @@ fn to_value(a any, at i64, name str) (Value, error) {
 	case NamedArg:
 		return .null, dberr.new(.misuse, "the statement has no named parameters")
 	default:
-		return .null, dberr.new(.type_mismatch, "parameter " + param_name(at, name) + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, a pointer to one, or emsql.Value")
+		return .null, dberr.new(.type_mismatch, "parameter " + param_name(at, name) + " has a type that SQL does not know; use an integer, float, bool, str, []u8, time.Time, time.Date, uuid.UUID, emsql.Decimal, a pointer to one, or emsql.Value; emsql.to_json turns other types into JSON")
 	}
+}
+
+// Returns v as a JSON value, for a parameter. It works for everything that
+// `json.marshal` can write.
+pub fn to_json<T>(v T) (Value, error) {
+	text := json.marshal_string(&v) catch err {
+		return .null, dberr.new(.type_mismatch, "a value cannot be written as JSON: " + err.error())
+	}
+	return .json(try types.normalize_json(text)), nil
 }
 
 fn from_pointer<T>(p *T, at i64, name str) (Value, error) {
@@ -200,6 +254,9 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 			comptime if is_same<T, str>() {
 				switch v {
 				case .text(s):
+					*dst = s
+					return nil
+				case .json(s):
 					*dst = s
 					return nil
 				default:
@@ -260,7 +317,7 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 										return scan_error(v, column, "[]u8")
 									}
 								} else {
-									return dberr.new(.type_mismatch, "column " + column + " cannot be read into a field of this type")
+									return scan_other(dst, v, column)
 								}
 							}
 						}
@@ -271,7 +328,52 @@ fn scan_value<T>(dst *T, v Value, column str) error {
 	}
 }
 
-// Reads rows into values of type T.
+// Reads the types of columns that are structs in Baf, and JSON into any type that
+// fits it.
+fn scan_other<T>(dst *T, v Value, column str) error {
+	comptime if is_same<T, Decimal>() {
+		switch v {
+		case .decimal(d):
+			*dst = d
+			return nil
+		case .integer(n):
+			if n > -1000000000000000000 && n < 1000000000000000000 {
+				*dst = Decimal{units: n}
+				return nil
+			}
+		default:
+		}
+		return scan_error(v, column, "emsql.Decimal")
+	} else comptime if is_same<T, time.Date>() {
+		switch v {
+		case .date(days):
+			*dst = types.date_of(days)
+			return nil
+		default:
+			return scan_error(v, column, "time.Date")
+		}
+	} else comptime if is_same<T, uuid.UUID>() {
+		switch v {
+		case .uuid(id):
+			*dst = id
+			return nil
+		default:
+			return scan_error(v, column, "uuid.UUID")
+		}
+	} else {
+		switch v {
+		case .json(doc):
+			json.unmarshal_string(doc, dst) catch err {
+				return &dberr.Error{code: .type_mismatch, message: "the JSON in column " + column + " does not fit: " + err.error(), column: column}
+			}
+			return nil
+		default:
+			return dberr.new(.type_mismatch, "column " + column + " is " + v.type_of().sql() + ", which cannot be read into a field of this type")
+		}
+	}
+}
+
+// Reads rows into values of type T. One column fills the structs that stand for one value.
 type Scanner<T> struct {
 	columns []str
 	places  []i64 // for each field its result column, or -1
@@ -279,7 +381,7 @@ type Scanner<T> struct {
 
 fn new_scanner<T>(rows *engine.Rows) (Scanner<T>, error) {
 	s := Scanner<T>{columns: rows.names}
-	comptime if is_struct<T>() && !is_same<T, time.Time>() {
+	comptime if is_struct<T>() && !is_same<T, time.Time>() && !is_same<T, Decimal>() && !is_same<T, time.Date>() && !is_same<T, uuid.UUID>() && !is_same<T, json.Value>() {
 		comptime for f := range fields_of<T>() {
 			name := f.name
 			comptime if f.has_attr<Column>() {
@@ -303,7 +405,7 @@ fn new_scanner<T>(rows *engine.Rows) (Scanner<T>, error) {
 }
 
 fn (s *Scanner<T>) scan(dst *T, row []Value) error {
-	comptime if is_struct<T>() && !is_same<T, time.Time>() {
+	comptime if is_struct<T>() && !is_same<T, time.Time>() && !is_same<T, Decimal>() && !is_same<T, time.Date>() && !is_same<T, uuid.UUID>() && !is_same<T, json.Value>() {
 		i := 0
 		comptime for f := range fields_of<T>() {
 			if s.places[i] >= 0 {
@@ -320,8 +422,9 @@ fn (s *Scanner<T>) scan(dst *T, row []Value) error {
 // Returns the rows of a statement as values of type T: a struct whose fields are
 // found by name (see `col`), or one plain value for results with one column.
 //
-// Fields can be integers, floats, bool, str, []u8, time.Time and Value, and
-// pointers to them for columns that can be NULL.
+// Fields can be integers, floats, bool, str, []u8, time.Time, time.Date, uuid.UUID,
+// Decimal and Value, and pointers to them for columns that can be NULL. A JSON column
+// also fills fields of other types, as `json.unmarshal` does.
 pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 	return yield => {
 		rows := try tx.start(statement, args)

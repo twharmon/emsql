@@ -2,6 +2,7 @@ import (
 	"emsql/types"
 	"strings"
 	"testing"
+	"uuid"
 )
 
 const sort_rows i64 = 700
@@ -82,6 +83,9 @@ fn test_sort_prefix_agrees_with_compare(t *testing.T) void {
 		.timestamp(min), .timestamp(-1), .timestamp(0), .timestamp(7), .timestamp(8), .timestamp(9223372036854775807),
 		.text(""), .text("\0"), .text("\0\0"), .text("a"), .text("a\0"), .text("ab"), .text("abcdefgh"), .text("abcdefgh\0"), .text("abcdefgi"), .text("\xff"),
 		.blob([]u8("")), .blob([]u8{0}), .blob([]u8{255, 255, 255, 255, 255, 255, 255, 255, 255}), .blob([]u8{255}),
+		.decimal(Decimal{units: -5, scale: 18}), .decimal(Decimal{units: 5, scale: 1}), .decimal(Decimal{units: 50, scale: 2}),
+		.decimal(Decimal{units: 900719925474099301, scale: 2}), .decimal(Decimal{units: 900719925474099, scale: 0}), .decimal(Decimal{units: 999999999999999999, scale: 0}),
+		.date(-719162), .date(-1), .date(0), .date(20000), .uuid(uuid.max), .uuid(uuid.UUID{}), .json("1"), .json("\"a\""), .json("[]"), .json("{}"),
 	}
 	for _, a := range values {
 		for _, b := range values {

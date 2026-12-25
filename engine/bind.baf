@@ -32,7 +32,7 @@ type GroupKey struct {
 }
 
 type Aggregate enum {
-	count_rows, count, sum, avg, min, max, group_concat
+	count_rows, count, sum, avg, min, max, group_concat, json_array, json_object
 }
 
 type AggregateCall struct {
@@ -68,13 +68,13 @@ type CteScope struct {
 }
 
 type Binder struct {
-	schema      *Schema
-	caches      i64
-	ctes        *CteScope
+	schema     *Schema
+	caches     i64
+	ctes       *CteScope
 	// For expressions in definitions: what they are, to refuse subqueries and parameters.
-	definition  str
+	definition str
 	// For the VALUES of an INSERT: the columns that can hold values of any type.
-	any_columns []bool
+	targets    []types.Type
 }
 
 const max_sources i64 = 60
@@ -246,6 +246,10 @@ fn find_aggregate(c *sql.Call) (Aggregate, bool) {
 		return .max, true
 	case "group_concat", "string_agg":
 		return .group_concat, true
+	case "json_group_array":
+		return .json_array, true
+	case "json_group_object":
+		return .json_object, true
 	default:
 		return .count, false
 	}
@@ -275,11 +279,11 @@ fn (b *Binder) aggregate(s *Scope, c *sql.Call, func Aggregate) (*Node, error) {
 	kind := types.Type.integer
 	if func != .count_rows {
 		want := 1
-		if func == .group_concat && len(c.args) == 2 {
+		if func == .group_concat && len(c.args) == 2 || func == .json_object {
 			want = 2
 		}
 		if len(c.args) != want || c.is_star {
-			return nil, dberr.new(.schema, c.name + " needs one argument")
+			return nil, dberr.new(.schema, c.name + " needs " + plural(want, "argument"))
 		}
 		s.in_aggregate = true
 		call.arg = b.expr(s, c.args[0]) catch err {
@@ -291,7 +295,7 @@ fn (b *Binder) aggregate(s *Scope, c *sql.Call, func Aggregate) (*Node, error) {
 				s.in_aggregate = false
 				return nil, err
 			}
-			if !is_constant(call.separator) || !fits(call.separator.kind, .text) {
+			if func == .group_concat && (!is_constant(call.separator) || !fits(call.separator.kind, .text)) {
 				return nil, dberr.new(.schema, "the separator of " + c.name + " must be a constant TEXT")
 			}
 		}
@@ -299,11 +303,11 @@ fn (b *Binder) aggregate(s *Scope, c *sql.Call, func Aggregate) (*Node, error) {
 		arg := call.arg.kind
 		switch func {
 		case .sum, .avg:
-			if !fits(arg, .real) {
+			if !types.is_numeric(arg) && arg != .any && arg != .null {
 				return nil, mismatch(c.name + " needs numbers, not " + arg.sql())
 			}
 			kind = arg
-			if func == .avg {
+			if func == .avg && arg != .decimal && arg != .any {
 				kind = .real
 			}
 		case .min, .max:
@@ -313,6 +317,13 @@ fn (b *Binder) aggregate(s *Scope, c *sql.Call, func Aggregate) (*Node, error) {
 				return nil, mismatch(c.name + " needs TEXT, not " + arg.sql() + "; use CAST(... AS TEXT)")
 			}
 			kind = .text
+		case .json_object:
+			if !fits(arg, .text) {
+				return nil, mismatch(c.name + " needs TEXT for its keys, not " + arg.sql())
+			}
+			kind = .json
+		case .json_array:
+			kind = .json
 		default:
 		}
 	}
@@ -378,7 +389,7 @@ fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
 			return &Node{kind: .boolean, op: .invert(try b.condition(s, u.value))}, nil
 		}
 		n := try b.expr(s, u.value)
-		if !fits(n.kind, .real) && n.kind != .any {
+		if !types.is_numeric(n.kind) && n.kind != .any && n.kind != .null {
 			return nil, mismatch("cannot negate " + n.kind.sql())
 		}
 		return &Node{kind: n.kind, op: .negate(n)}, nil
@@ -397,20 +408,32 @@ fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
 		return both, nil
 	case .in_list(x):
 		l := &InList{value: try b.expr(s, x.value), is_negated: x.is_negated}
+		nodes := []*Node{l.value}
 		for _, item := range x.items {
-			n := try b.expr(s, item)
+			nodes = append(nodes, try b.expr(s, item))
+		}
+		try meet_decimals(nodes)
+		l.value = nodes[0]
+		l.items = nodes[1:]
+		for _, n := range l.items {
 			if !types.are_comparable(l.value.kind, n.kind) {
 				return nil, not_comparable(l.value.kind, n.kind)
 			}
-			l.items = append(l.items, n)
 		}
 		return &Node{kind: .boolean, op: .in_list(l)}, nil
 	case .in_query(x):
 		v := try b.expr(s, x.value)
 		q := try b.subquery(s, x.query)
 		try one_column(q.plan)
-		if !types.are_comparable(v.kind, q.plan.columns[0].kind) {
-			return nil, not_comparable(v.kind, q.plan.columns[0].kind)
+		kind := q.plan.columns[0].kind
+		if kind == .decimal {
+			v = try to_decimal(v, false)
+		}
+		if !types.are_comparable(v.kind, kind) {
+			return nil, not_comparable(v.kind, kind)
+		}
+		if v.kind == .decimal && kind == .real {
+			return nil, mixes_real()
 		}
 		q.value = v
 		q.is_negated = x.is_negated
@@ -436,7 +459,7 @@ fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
 	case .case_when(x):
 		return b.case_when(s, x)
 	case .cast(x):
-		return &Node{kind: x.target, op: .cast(try b.expr(s, x.value))}, nil
+		return &Node{kind: x.target, op: .cast(&CastTo{value: try b.expr(s, x.value), digits: x.digits})}, nil
 	case .call(c):
 		aggregate, is_aggregate := find_aggregate(c)
 		if is_aggregate {
@@ -452,12 +475,20 @@ fn (b *Binder) expr(s *Scope, e sql.Expr) (*Node, error) {
 		for i, a := range c.args {
 			args[i] = try b.expr(s, a)
 		}
+		switch f.func {
+		case .coalesce, .greatest, .least:
+			try choose_decimals(args)
+		case .nullif:
+			try meet_decimals(args)
+		default:
+		}
 		kind := try call_type(c.name, f.func, args)
 		return &Node{kind: kind, op: .call(&Call{func: f.func, args: args})}, nil
 	}
 }
 
 fn compare_nodes(op sql.BinaryOp, left *Node, right *Node) (*Node, error) {
+	left, right = try meet(left, right, false)
 	if !types.are_comparable(left.kind, right.kind) {
 		return nil, not_comparable(left.kind, right.kind)
 	}
@@ -478,6 +509,7 @@ fn (b *Binder) binary(s *Scope, x *sql.Binary) (*Node, error) {
 	case .eq, .ne, .lt, .le, .gt, .ge:
 		return compare_nodes(x.op, left, right)
 	case .is_same, .is_different:
+		left, right = try meet(left, right, false)
 		if !types.are_comparable(left.kind, right.kind) {
 			return nil, not_comparable(left.kind, right.kind)
 		}
@@ -489,10 +521,23 @@ fn (b *Binder) binary(s *Scope, x *sql.Binary) (*Node, error) {
 			}
 		}
 		return &Node{kind: .text, op: .concat(&Pair{left: left, right: right})}, nil
+	case .json_part, .json_text:
+		return json_part_node(left, right, x.op == .json_text)
 	default:
 	}
+	left, right = try meet(left, right, true)
 	kind := try arithmetic_type(x.op, left.kind, right.kind)
 	return &Node{kind: kind, op: .arith(&Compute{op: x.op, left: left, right: right})}, nil
+}
+
+// Prepares both sides if one is a DECIMAL.
+fn meet(left *Node, right *Node, is_strict bool) (*Node, *Node, error) {
+	if left.kind == .decimal && right.kind != .decimal {
+		right = try to_decimal(right, is_strict)
+	} else if right.kind == .decimal && left.kind != .decimal {
+		left = try to_decimal(left, is_strict)
+	}
+	return left, right, nil
 }
 
 fn arithmetic_type(op sql.BinaryOp, a types.Type, b types.Type) (types.Type, error) {
@@ -509,6 +554,15 @@ fn arithmetic_type(op sql.BinaryOp, a types.Type, b types.Type) (types.Type, err
 		if a == .real || b == .real {
 			return .real, nil
 		}
+		if a == .decimal || b == .decimal {
+			return .decimal, nil
+		}
+		return .integer, nil
+	}
+	if a == .date && b == .integer && (op == .add || op == .sub) || a == .integer && b == .date && op == .add {
+		return .date, nil
+	}
+	if a == .date && b == .date && op == .sub {
 		return .integer, nil
 	}
 	if a == .timestamp && b == .integer && (op == .add || op == .sub) || a == .integer && b == .timestamp && op == .add {
@@ -525,24 +579,35 @@ fn (b *Binder) case_when(s *Scope, x *sql.Case) (*Node, error) {
 	if x.operand != nil {
 		c.operand = try b.expr(s, *x.operand)
 	}
-	kind := types.Type.null
+	tests := []*Node{c.operand}
+	results := []*Node{}
 	for _, w := range x.whens {
-		var test *Node
 		if c.operand != nil {
-			test = try b.expr(s, w.test)
-			if !types.are_comparable(c.operand.kind, test.kind) {
-				return nil, not_comparable(c.operand.kind, test.kind)
-			}
+			tests = append(tests, try b.expr(s, w.test))
 		} else {
-			test = try b.condition(s, w.test)
+			tests = append(tests, try b.condition(s, w.test))
 		}
-		result := try b.expr(s, w.result)
-		kind = try common_type(kind, result.kind, "CASE")
-		c.whens = append(c.whens, When{test: test, result: result})
+		results = append(results, try b.expr(s, w.result))
 	}
 	if x.otherwise != nil {
-		c.otherwise = try b.expr(s, *x.otherwise)
-		kind = try common_type(kind, c.otherwise.kind, "CASE")
+		results = append(results, try b.expr(s, *x.otherwise))
+	}
+	try meet_decimals(tests)
+	try choose_decimals(results)
+	c.operand = tests[0]
+	kind := types.Type.null
+	for _, r := range results {
+		kind = try common_type(kind, r.kind, "CASE")
+	}
+	for i := range len(x.whens) {
+		test := tests[i + 1]
+		if c.operand != nil && !types.are_comparable(c.operand.kind, test.kind) {
+			return nil, not_comparable(c.operand.kind, test.kind)
+		}
+		c.whens = append(c.whens, When{test: test, result: results[i]})
+	}
+	if x.otherwise != nil {
+		c.otherwise = results[len(results) - 1]
 	}
 	return &Node{kind: kind, op: .case_when(c)}, nil
 }
@@ -598,8 +663,15 @@ fn node_text(n *Node, base i64) str {
 			out += node_text(item, base) + ","
 		}
 		return out
-	case .cast(x):
-		return "CAST " + n.kind.sql() + " " + node_text(x, base)
+	case .cast(c):
+		return "CAST " + types.type_sql(n.kind, c.digits) + " " + node_text(c.value, base)
+	case .to_decimal(c):
+		return "DECIMAL " + node_text(c.value, base)
+	case .json_part(j):
+		if j.as_text {
+			return two("->>", j.doc, j.step)
+		}
+		return two("->", j.doc, j.step)
 	case .like(l):
 		out := two("LIKE", l.value, l.pattern) + node_text(l.escape, base)
 		if l.any_case {
@@ -943,8 +1015,8 @@ fn (b *Binder) core(c *sql.Core, order []sql.OrderTerm, has_limit bool, outer *S
 
 fn (b *Binder) values(c *sql.Core, order []sql.OrderTerm, s *Scope) (*CorePlan, []OutputColumn, bool, error) {
 	core := &CorePlan{}
-	any_columns := b.any_columns
-	b.any_columns = nil
+	targets := b.targets
+	b.targets = nil
 	columns := []OutputColumn{}
 	for i := range len(c.values[0]) {
 		columns = append(columns, OutputColumn{name: "column" + strconv.itoa(i + 1), kind: .null})
@@ -953,13 +1025,26 @@ fn (b *Binder) values(c *sql.Core, order []sql.OrderTerm, s *Scope) (*CorePlan, 
 		nodes := make([]*Node, len(row))
 		for i, e := range row {
 			nodes[i] = try b.expr(s, e)
-			if i < len(any_columns) && any_columns[i] {
-				columns[i].kind = .any
-			} else {
-				columns[i].kind = try common_type(columns[i].kind, nodes[i].kind, "VALUES")
+			if i < len(targets) && targets[i] == .decimal && nodes[i].kind == .real {
+				nodes[i] = try to_decimal(nodes[i], true)
 			}
 		}
 		core.values = append(core.values, nodes)
+	}
+	column := make([]*Node, len(core.values))
+	for i := range len(columns) {
+		if i < len(targets) && targets[i] == .any {
+			columns[i].kind = .any
+			continue
+		}
+		for j, nodes := range core.values {
+			column[j] = nodes[i]
+		}
+		try choose_decimals(column)
+		for j, nodes := range core.values {
+			nodes[i] = column[j]
+			columns[i].kind = try common_type(columns[i].kind, nodes[i].kind, "VALUES")
+		}
 	}
 	for _, term := range order {
 		key := sort_key(term)

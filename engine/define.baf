@@ -24,39 +24,57 @@ fn (x *Txn) new_id() u32 {
 }
 
 fn check_new_name(name str) error {
-	if strings.has_prefix(strings.to_lower(name), "emsql_") {
+	// Scripts from dump create the table of migrations.
+	if strings.has_prefix(strings.to_lower(name), "emsql_") && name != "emsql_migrations" {
 		return dberr.new(.schema, "names that start with emsql_ are reserved")
 	}
 	return nil
 }
 
 // Gives every constraint a name that is unique in its table, and in the
-// database for those that become indexes.
-fn (x *Txn) name_constraints(def *sql.CreateTable) error {
+// database for those that become indexes. The first old_uniques have their index already.
+fn (x *Txn) name_constraints(def *sql.CreateTable, old_uniques i64) error {
 	used := make(map[str]bool)
-	claim := (given str, base str, is_index bool) (str, error) => {
+	is_taken := (name str, is_index bool) => (used[strings.to_lower(name)] or false) || is_index && (x.schema.indexes[strings.to_lower(name)] or nil) != nil
+	claim := (name str, is_index bool) error => {
+		if name == "" {
+			return nil
+		}
+		if is_taken(name, is_index) {
+			return dberr.new(.schema, "there is already a constraint or index named " + name)
+		}
+		used[strings.to_lower(name)] = true
+		return nil
+	}
+	for i, u := range def.uniques {
+		try claim(u.name, i >= old_uniques)
+	}
+	for _, fk := range def.foreign_keys {
+		try claim(fk.name, false)
+	}
+	for _, c := range def.checks {
+		try claim(c.name, false)
+	}
+
+	choose := (given str, base str, is_index bool) str => {
 		if given != "" {
-			if (used[strings.to_lower(given)] or false) || is_index && (x.schema.indexes[strings.to_lower(given)] or nil) != nil {
-				return "", dberr.new(.schema, "there is already a constraint or index named " + given)
-			}
-			used[strings.to_lower(given)] = true
-			return given, nil
+			return given
 		}
 		name := base
-		for n := 1; (used[strings.to_lower(name)] or false) || is_index && (x.schema.indexes[strings.to_lower(name)] or nil) != nil; n++ {
+		for n := 1; is_taken(name, is_index); n++ {
 			name = base + strconv.itoa(n)
 		}
 		used[strings.to_lower(name)] = true
-		return name, nil
+		return name
 	}
 	for i, u := range def.uniques {
-		def.uniques[i].name = try claim(u.name, def.name + "_" + strings.join(u.columns, "_") + "_key", true)
+		def.uniques[i].name = choose(u.name, def.name + "_" + strings.join(u.columns, "_") + "_key", true)
 	}
 	for i, fk := range def.foreign_keys {
-		def.foreign_keys[i].name = try claim(fk.name, def.name + "_" + strings.join(fk.columns, "_") + "_fkey", false)
+		def.foreign_keys[i].name = choose(fk.name, def.name + "_" + strings.join(fk.columns, "_") + "_fkey", false)
 	}
 	for i, c := range def.checks {
-		def.checks[i].name = try claim(c.name, def.name + "_check", false)
+		def.checks[i].name = choose(c.name, def.name + "_check", false)
 	}
 	return nil
 }
@@ -79,7 +97,7 @@ fn (x *Txn) create_table(def *sql.CreateTable) error {
 	fresh.foreign_keys = append([]sql.ForeignKey{}, ...def.foreign_keys)
 	fresh.checks = append([]sql.CheckDef{}, ...def.checks)
 	fresh.if_not_exists = false
-	try x.name_constraints(fresh)
+	try x.name_constraints(fresh, 0)
 	t := try make_table(fresh)
 	root := try storage.create_tree(x.tx)
 	try save_object(x.tx, ObjectRow{id: x.new_id(), is_table: true, name: t.name, root: root, text: sql.print_create_table(fresh)})
@@ -300,6 +318,16 @@ fn (x *Txn) alter_table(a *sql.AlterTable) error {
 		return x.drop_column(t, def, a.column)
 	case .add_column:
 		return x.add_column(t, def, a.addition)
+	case .add_constraint:
+		return x.add_constraint(t, def, a.addition)
+	case .drop_constraint:
+		return x.drop_constraint(t, def, a)
+	case .set_type:
+		return x.set_type(t, def, a)
+	case .set_default, .drop_default:
+		return x.set_default(t, def, a)
+	case .set_not_null, .drop_not_null:
+		return x.set_not_null(t, def, a)
 	case .restart_identity:
 		at := try t.need_column(a.column)
 		if at != t.identity {
@@ -484,61 +512,23 @@ fn (x *Txn) add_column(t *Table, def *sql.CreateTable, addition *sql.CreateTable
 		return dberr.new(.unsupported, "ADD COLUMN cannot add an identity column")
 	}
 	def.columns = append(def.columns, column)
-	def.checks = append(def.checks, ...addition.checks)
-	def.foreign_keys = append(def.foreign_keys, ...addition.foreign_keys)
-	for _, u := range addition.uniques {
-		// Constraints that have names already keep them, so only new ones are looked up.
-		def.uniques = append(def.uniques, u)
-	}
-	try x.name_new_constraints(def, len(t.def.uniques))
+	add_constraints(def, addition)
+	try x.name_constraints(def, len(t.def.uniques))
 
 	fresh := try make_table(def)
 	fresh.id = t.id
 	fresh.root = t.root
 	at := len(t.columns)
-	run := x.new_run(nil)
 	info := fresh.columns[at]
 	if info.default_to != nil && !is_constant(info.default_to) {
-		v := try convert_for(try eval(info.default_to, &Frame{run: run}), fresh, at)
+		run := x.new_run(nil)
 		fresh.root = try x.rewrite(t, fresh.is_key, row => {
+			// uuid() gives each row its own value.
+			v := try convert_for(try eval(info.default_to, &Frame{run: run}), fresh, at)
 			return append(append([]types.Value{}, ...row), v), nil
 		})
 	}
-	// Existing rows must meet the constraints of the new column.
-	if info.not_null || len(addition.checks) > 0 || len(addition.foreign_keys) > 0 {
-		c := storage.new_cursor(x.tx, fresh.root)
-		try c.first()
-		for c.is_valid {
-			try run.check_row(fresh, try fresh.read(c.key(), try c.value()))
-			try c.next()
-		}
-	}
-	try x.save_table(t, def, fresh.root)
-	for _, u := range def.uniques[len(t.def.uniques):] {
-		try x.add_index(unique_index(t.name, u), fresh, true)
-	}
-	try x.changed_schema()
-	now := x.schema.find(t.name)
-	try check_foreign_keys(now)
-	if len(addition.foreign_keys) > 0 {
-		c := storage.new_cursor(x.tx, now.root)
-		try c.first()
-		check := x.new_run(nil)
-		if c.is_valid {
-			check.note_child(now, try now.read(c.key(), try c.value()), nil)
-		}
-		return check.settle(x)
-	}
-	return nil
-}
-
-// Like name_constraints, for a table whose first uniques already have indexes.
-fn (x *Txn) name_new_constraints(def *sql.CreateTable, old_uniques i64) error {
-	old := def.uniques[:old_uniques]
-	def.uniques = append([]sql.UniqueDef{}, ...def.uniques[old_uniques:])
-	try x.name_constraints(def)
-	def.uniques = append(append([]sql.UniqueDef{}, ...old), ...def.uniques)
-	return nil
+	return x.save_checked(t, fresh, addition)
 }
 
 // Rewrites the database without free space. Trees are copied in order, so
@@ -626,6 +616,8 @@ fn (x *Txn) check_table(t *Table, report *storage.Report) error {
 			kind := t.columns[i].kind
 			if !v.is_null() && kind != .any && v.type_of() != kind {
 				report.add("column " + t.name + "." + t.columns[i].name + " holds " + v.type_of().sql())
+			} else if !types.is_normal(v, kind, t.columns[i].digits) {
+				report.add("column " + t.name + "." + t.columns[i].name + " holds a damaged " + v.type_of().sql())
 			}
 		}
 		run.check_row(t, row) catch err {

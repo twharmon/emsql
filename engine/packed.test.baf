@@ -2,6 +2,7 @@ import (
 	"emsql/types"
 	"strings"
 	"testing"
+	"uuid"
 )
 
 // Compares a table with a map, with keys of all lengths, many of them there already.
@@ -52,12 +53,12 @@ fn test_packed_rows(t *testing.T) void {
 		if i == 1500 {
 			text = strings.repeat("y", 300000)
 		}
-		row := []types.Value{.integer(i * i * (1 - i % 2 * 2)), .text(text), .null, .boolean(i % 3 == 0), .real(f64(i) / 8.0), .blob([]u8(text)), .timestamp(-i)}
+		row := []types.Value{.integer(i * i * (1 - i % 2 * 2)), .text(text), .null, .boolean(i % 3 == 0), .real(f64(i) / 8.0), .blob([]u8(text)), .timestamp(-i), .decimal(types.Decimal{units: i * i, scale: i % 19}), .date(-i), .uuid(uuid.max), .json("\"" + text + "\"")}
 		rows = append(rows, row)
 		places = append(places, p.add(row))
 		t.assert(i == 0 || places[i] > places[i - 1], "later rows have larger places")
 	}
-	out := make([]types.Value, 7)
+	out := make([]types.Value, 11)
 	for i, row := range rows {
 		p.read(places[i], out)
 		for j, v := range row {

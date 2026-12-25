@@ -43,6 +43,8 @@ pub type BinaryOp enum {
 	is_same // IS NOT DISTINCT FROM
 	is_different // IS DISTINCT FROM
 	add, sub, mul, div, mod, concat
+	json_part // ->
+	json_text // ->>
 }
 
 pub fn (op BinaryOp) sql() str {
@@ -79,6 +81,10 @@ pub fn (op BinaryOp) sql() str {
 		return "%"
 	case .concat:
 		return "||"
+	case .json_part:
+		return "->"
+	case .json_text:
+		return "->>"
 	}
 }
 
@@ -135,6 +141,7 @@ pub type Case struct {
 pub type Cast struct {
 	pub value  Expr
 	pub target types.Type
+	pub digits types.Digits
 }
 
 pub type Call struct {
@@ -250,6 +257,7 @@ pub type Identity enum {
 pub type ColumnDef struct {
 	pub name       str
 	pub kind       types.Type
+	pub digits     types.Digits // for DECIMAL
 	pub not_null   bool
 	pub default_to *Expr
 	pub identity   Identity
@@ -319,17 +327,24 @@ pub type Drop struct {
 
 pub type AlterKind enum {
 	add_column, drop_column, rename_column, rename_table, restart_identity
+	add_constraint, drop_constraint, set_type, set_default, drop_default, set_not_null, drop_not_null
 }
 
 pub type AlterTable struct {
-	pub table    str
-	pub kind     AlterKind
-	pub column   str
-	pub new_name str
+	pub table      str
+	pub kind       AlterKind
+	// Or the constraint to drop.
+	pub column     str
+	pub new_name   str
 	// The next value of an identity column.
-	pub number   i64
-	// For ADD COLUMN: a table definition with the one column and its constraints.
-	pub addition *CreateTable
+	pub number     i64
+	// For ADD: a table definition with the one column, if any, and the constraints.
+	pub addition   *CreateTable
+	pub kind_after types.Type
+	pub digits     types.Digits
+	// The new default, or how to convert the values to the new type.
+	pub value      *Expr
+	pub if_exists  bool
 }
 
 pub type Statement enum {

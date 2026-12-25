@@ -1,0 +1,455 @@
+import (
+	"emsql/dberr"
+	"math"
+	"strconv"
+	"strings"
+	"unsafe"
+)
+
+// Decimal is an exact number: units / 10^scale. It has at most 18 digits.
+pub type Decimal struct {
+	pub units i64
+	// Digits after the point, from 0 to 18.
+	pub scale i64
+}
+
+pub const max_digits i64 = 18
+
+// Digits says how many digits the numbers of a DECIMAL column can have.
+pub type Digits struct {
+	// All digits, from 1 to 18, or 0 for other types.
+	pub total i64
+	// Those after the point.
+	pub scale i64
+}
+
+const powers [19]u64 = [19]u64{
+	1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000, 10000000000,
+	100000000000, 1000000000000, 10000000000000, 100000000000000, 1000000000000000,
+	10000000000000000, 100000000000000000, 1000000000000000000,
+}
+
+const units_end u64 = 1000000000000000000
+
+fn magnitude(n i64) u64 {
+	if n < 0 {
+		return u64(0) - u64(n)
+	}
+	return u64(n)
+}
+
+fn with_sign(m u64, is_negative bool) i64 {
+	if is_negative {
+		return i64(u64(0) - m)
+	}
+	return i64(m)
+}
+
+pub fn too_many_digits(what str) error {
+	return dberr.new(.out_of_range, what + " has more than 18 digits, which DECIMAL cannot hold; use round() to drop some")
+}
+
+pub fn (d Decimal) string() str {
+	digits := strconv.format_u64(magnitude(d.units), 10)
+	if d.scale > 0 {
+		if len(digits) <= d.scale {
+			digits = strings.repeat("0", d.scale - len(digits) + 1) + digits
+		}
+		at := len(digits) - d.scale
+		digits = digits[:at] + "." + digits[at:]
+	}
+	if d.units < 0 {
+		return "-" + digits
+	}
+	return digits
+}
+
+// Reads a number such as `-12.50` or `1.5e3`. It keeps zeros at the end, so that
+// `12.50` has two digits after the point.
+pub fn parse_decimal(text str) (Decimal, error) {
+	s := strings.trim_space(text)
+	bad := (why str) => dberr.new(.type_mismatch, "not a DECIMAL: " + quote_text(text) + why)
+	i := 0
+	is_negative := false
+	if i < len(s) && (s[i] == '-' || s[i] == '+') {
+		is_negative = s[i] == '-'
+		i++
+	}
+	units := u64(0)
+	scale := 0
+	digits := 0
+	zeros := 0 // at the end, not in units yet
+	has_point := false
+	for i < len(s) && (s[i] >= '0' && s[i] <= '9' || s[i] == '.' && !has_point) {
+		if s[i] == '.' {
+			has_point = true
+			i++
+			continue
+		}
+		digits++
+		if has_point {
+			scale++
+		}
+		if s[i] == '0' && units != 0 {
+			zeros++
+		} else if s[i] != '0' {
+			for ; zeros > 0; zeros-- {
+				if units >= units_end / 10 {
+					return Decimal{}, bad(" has more than 18 digits")
+				}
+				units *= 10
+			}
+			if units >= units_end / 10 {
+				return Decimal{}, bad(" has more than 18 digits")
+			}
+			units = units * 10 + u64(s[i] - '0')
+		}
+		i++
+	}
+	if digits == 0 {
+		return Decimal{}, bad("")
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		exponent := strconv.parse_i64(strings.trim_prefix(s[i + 1:], "+"), 10) catch {
+			return Decimal{}, bad("")
+		}
+		if exponent > 100000 || exponent < -100000 {
+			return Decimal{}, bad(" is out of range")
+		}
+		scale -= exponent
+		i = len(s)
+	}
+	if i < len(s) {
+		return Decimal{}, bad("")
+	}
+	// Now the number is units * 10^zeros / 10^scale.
+	for zeros > 0 && (scale > max_digits || units >= units_end / 10) {
+		zeros--
+		scale--
+	}
+	for ; zeros > 0; zeros-- {
+		if units >= units_end / 10 {
+			break
+		}
+		units *= 10
+	}
+	scale -= zeros
+	if units == 0 {
+		if scale < 0 {
+			scale = 0
+		}
+		if scale > max_digits {
+			scale = max_digits
+		}
+		return Decimal{scale: scale}, nil
+	}
+	for ; scale < 0; scale++ {
+		if units >= units_end / 10 {
+			return Decimal{}, bad(" has more than 18 digits")
+		}
+		units *= 10
+	}
+	if scale > max_digits {
+		return Decimal{}, bad(" has more than 18 digits after the point")
+	}
+	return Decimal{units: with_sign(units, is_negative), scale: scale}, nil
+}
+
+// Changes the number of digits after the point, and rounds half away from zero.
+// Returns whether the result is exact, and whether it fits in 18 digits.
+pub fn (d Decimal) rescale(scale i64) (Decimal, bool, bool) {
+	m := magnitude(d.units)
+	if m == 0 {
+		return Decimal{scale: scale}, true, true
+	}
+	if scale >= d.scale {
+		by := scale - d.scale
+		if m > (units_end - 1) / powers[by] {
+			return d, false, false
+		}
+		return Decimal{units: with_sign(m * powers[by], d.units < 0), scale: scale}, true, true
+	}
+	by := powers[d.scale - scale]
+	whole := m / by
+	rest := m % by
+	if rest >= by - rest {
+		whole++
+	}
+	return Decimal{units: with_sign(whole, d.units < 0), scale: scale}, rest == 0, whole < units_end
+}
+
+// Returns the same number without zeros at the end.
+pub fn (d Decimal) trim() Decimal {
+	for d.scale > 0 && d.units % 10 == 0 {
+		d.units /= 10
+		d.scale--
+	}
+	return d
+}
+
+// Returns the REAL that is closest.
+pub fn (d Decimal) real() f64 {
+	m := magnitude(d.units)
+	if m < 9007199254740992 {
+		// Both numbers are exact, so the division rounds correctly.
+		return f64(d.units) / f64(powers[d.scale])
+	}
+	return strconv.parse_f64(d.string()) catch 0.0
+}
+
+// Returns the DECIMAL that people read when they see r, so 0.1 is exactly 0.1. There
+// is none if r is too large or too small, or if it needs more than the 15 digits that
+// a REAL can be trusted with, as 0.1 + 0.2 does.
+pub fn real_to_decimal(r f64) (Decimal, bool) {
+	d := parse_decimal(strconv.format_f64(r, 'e', -1)) catch {
+		return Decimal{}, false
+	}
+	m := magnitude(d.units)
+	for m >= 1000000000000000 && m % 10 == 0 {
+		m /= 10
+	}
+	return d, m < 1000000000000000
+}
+
+// Converts r for `CAST(r AS DECIMAL(..., scale))`, from the shortest text of r.
+pub fn round_real(r f64, scale i64) (Decimal, bool) {
+	text := strconv.format_f64(r, 'e', -1)
+	at := strings.index_byte(text, 'e')
+	exponent := strconv.parse_i64(strings.trim_prefix(text[at + 1:], "+"), 10) catch 0
+	d := parse_decimal(text[:at]) catch {
+		return Decimal{}, false
+	}
+	// r is d.units / 10^places.
+	places := d.scale - exponent
+	m := magnitude(d.units)
+	for ; places < 0 && m < units_end; places++ {
+		m *= 10
+	}
+	if m >= units_end && r != 0.0 {
+		return Decimal{}, false
+	}
+	if places > scale + 18 {
+		return Decimal{scale: scale}, true
+	}
+	if places > scale {
+		by := powers[places - scale]
+		rest := m % by
+		m /= by
+		if rest >= by - rest {
+			m++
+		}
+		places = scale
+	}
+	out, _, is_ok := Decimal{units: with_sign(m, r < 0.0), scale: places}.rescale(scale)
+	return out, is_ok
+}
+
+// ---- Numbers of 128 bits ----
+
+type Wide struct {
+	high u64
+	low  u64
+}
+
+fn wide_product(a u64, b u64) Wide {
+	return Wide{high: math.mul_high(a, b), low: a * b}
+}
+
+fn order_wide(a Wide, b Wide) i64 {
+	if a.high != b.high {
+		return order(a.high, b.high)
+	}
+	return order(a.low, b.low)
+}
+
+// Returns a / 10 and the rest.
+fn (a Wide) tenth() (Wide, u64) {
+	high := a.high / 10
+	rest := a.high % 10
+	upper := rest << 32 | a.low >> 32
+	rest = upper % 10
+	lower := rest << 32 | a.low & 0xffffffff
+	return Wide{high: high, low: (upper / 10) << 32 | lower / 10}, lower % 10
+}
+
+// ---- Arithmetic ----
+
+pub fn compare_decimals(a Decimal, b Decimal) i64 {
+	if a.scale == b.scale {
+		return order(a.units, b.units)
+	}
+	if (a.units < 0) != (b.units < 0) {
+		return order(a.units, b.units)
+	}
+	x := Wide{low: magnitude(a.units)}
+	y := Wide{low: magnitude(b.units)}
+	if a.scale < b.scale {
+		x = wide_product(x.low, powers[b.scale - a.scale])
+	} else {
+		y = wide_product(y.low, powers[a.scale - b.scale])
+	}
+	if a.units < 0 {
+		return order_wide(y, x)
+	}
+	return order_wide(x, y)
+}
+
+// Orders the exact values, without rounding any of them.
+pub fn compare_decimal_real(d Decimal, r f64) i64 {
+	by := i64(powers[d.scale])
+	whole := d.units / by
+	if c := compare_integer_real(whole, math.trunc(r)); c != 0 {
+		return c
+	}
+	rest := d.units % by
+	part := r - math.trunc(r)
+	if rest == 0 || part == 0.0 || (rest < 0) != (part < 0.0) {
+		return order(f64(rest), part)
+	}
+	// Compares rest / by with m / 2^places.
+	bits := unsafe.bit_cast<u64, f64>(math.abs(part))
+	places := 1075 - i64(bits >> 52)
+	m := bits & 0x000fffffffffffff
+	if bits >> 52 == 0 {
+		places = 1074
+	} else {
+		m = m | 0x0010000000000000
+	}
+	c := 1
+	left := magnitude(rest)
+	if places - i64(math.leading_zeros(left)) < 64 {
+		// left * 2^places fits in 128 bits.
+		x := Wide{low: left}
+		if places >= 64 {
+			x = Wide{high: left << u64(places - 64)}
+		} else {
+			x = Wide{high: left >> u64(64 - places), low: left << u64(places)}
+		}
+		c = order_wide(x, wide_product(m, u64(by)))
+	}
+	if rest < 0 {
+		return -c
+	}
+	return c
+}
+
+// Returns a + b, or a - b.
+pub fn add_decimals(a Decimal, b Decimal, is_minus bool) (Decimal, error) {
+	what := "the sum"
+	if is_minus {
+		b.units = -b.units
+		what = "the difference"
+	}
+	scale := a.scale
+	if b.scale > scale {
+		scale = b.scale
+	}
+	if a.scale == b.scale && magnitude(a.units + b.units) < units_end {
+		return Decimal{units: a.units + b.units, scale: scale}, nil
+	}
+	for ; scale >= 0; scale-- {
+		// Without zeros at the end, there may be room for the sum.
+		if a.scale > scale {
+			if a.units % 10 != 0 {
+				break
+			}
+			a = Decimal{units: a.units / 10, scale: scale}
+		}
+		if b.scale > scale {
+			if b.units % 10 != 0 {
+				break
+			}
+			b = Decimal{units: b.units / 10, scale: scale}
+		}
+		// If the sum and one side are below 10^18, the other side is below twice that.
+		x := wide_product(magnitude(a.units), powers[scale - a.scale])
+		y := wide_product(magnitude(b.units), powers[scale - b.scale])
+		if x.high == 0 && y.high == 0 && x.low < 2 * units_end && y.low < 2 * units_end {
+			sum := with_sign(x.low, a.units < 0) + with_sign(y.low, b.units < 0)
+			if magnitude(sum) < units_end {
+				return Decimal{units: sum, scale: scale}, nil
+			}
+			if sum % 10 == 0 && scale > 0 {
+				return Decimal{units: sum / 10, scale: scale - 1}, nil
+			}
+		}
+	}
+	return Decimal{}, too_many_digits(what)
+}
+
+pub fn multiply_decimals(a Decimal, b Decimal) (Decimal, error) {
+	p := wide_product(magnitude(a.units), magnitude(b.units))
+	scale := a.scale + b.scale
+	for scale > max_digits || p.high != 0 || p.low >= units_end {
+		smaller, rest := p.tenth()
+		if rest != 0 || scale == 0 {
+			return Decimal{}, too_many_digits("the product")
+		}
+		p = smaller
+		scale--
+	}
+	return Decimal{units: with_sign(p.low, (a.units < 0) != (b.units < 0)), scale: scale}, nil
+}
+
+// Returns a / b, which is not 0, with at least 6 digits after the point if there is
+// room for them. This is the only operation that rounds, half away from zero.
+pub fn divide_decimals(a Decimal, b Decimal) (Decimal, error) {
+	least := a.scale
+	if b.scale > least {
+		least = b.scale
+	}
+	want := least
+	if want < 6 {
+		want = 6
+	}
+	by := magnitude(b.units)
+	q := magnitude(a.units) / by
+	rest := magnitude(a.units) % by
+	scale := a.scale - b.scale
+	for scale < want {
+		digit := rest * 10 / by
+		if q > (units_end - 1 - digit) / 10 {
+			break
+		}
+		q = q * 10 + digit
+		rest = rest * 10 % by
+		scale++
+	}
+	if rest >= by - rest {
+		q++
+	}
+	if scale < 0 || scale < least && rest != 0 || q >= units_end {
+		return Decimal{}, too_many_digits("the quotient")
+	}
+	return Decimal{units: with_sign(q, (a.units < 0) != (b.units < 0)), scale: scale}, nil
+}
+
+// Returns the rest of a / b, which is not 0, with the sign of a.
+pub fn decimal_rest(a Decimal, b Decimal) (Decimal, error) {
+	a = a.trim()
+	b = b.trim()
+	scale := a.scale
+	if b.scale > scale {
+		scale = b.scale
+	}
+	x, _, x_ok := a.rescale(scale)
+	y, _, y_ok := b.rescale(scale)
+	if !x_ok || !y_ok {
+		return Decimal{}, too_many_digits("an operand of %")
+	}
+	return Decimal{units: x.units % y.units, scale: scale}, nil
+}
+
+// Rounds to the integer below or above.
+pub fn (d Decimal) floor(is_up bool) Decimal {
+	by := i64(powers[d.scale])
+	whole := d.units / by
+	rest := d.units % by
+	if is_up && rest > 0 {
+		whole++
+	}
+	if !is_up && rest < 0 {
+		whole--
+	}
+	return Decimal{units: whole}
+}

@@ -1,0 +1,83 @@
+import (
+	"strings"
+	"testing"
+)
+
+fn test_json_has_one_form(t *testing.T) void {
+	for _, c := range [][]str{
+		{" { \"b\" : 1 , \"a\" : [ true , null , { } , [ ] ] } ", "{\"a\":[true,null,{},[]],\"b\":1}"},
+		{"{\"aa\":1,\"a\":2,\"\":3}", "{\"\":3,\"a\":2,\"aa\":1}"},
+		{"\"\\u0041\\/\\u00e9\\ud83d\\ude00\\n\\u0001\\\"\"", "\"A/é😀\\n\\u0001\\\"\""},
+		{"1.50", "1.5"},
+		{"-0", "0"},
+		{"-0.0e5", "0"},
+		{"100", "100"},
+		{"1e2", "100"},
+		{"1E+21", "1e21"},
+		{"123e18", "123000000000000000000"},
+		{"0.000001", "0.000001"},
+		{"0.00000012", "1.2e-7"},
+		{"12345678901234567890.123456789", "12345678901234567890.123456789"},
+		{"[1, 2", "!expected , or ]"},
+		{"", "!a value is missing"},
+		{"nul", "!a value is missing"},
+		{"01", "!starts with 0"},
+		{"1.", "!no digits after the point"},
+		{"-", "!has no digits"},
+		{"1e", "!exponent"},
+		{"1e1000000", "!out of range"},
+		{"\"a", "!not closed"},
+		{"\"a\nb\"", "!control character"},
+		{"\"\\x\"", "!unknown character"},
+		{"\"\\ud800\"", "!half of a character"},
+		{"\"\\ud800\\u0041\"", "!half of a character"},
+		{"\"\\u12\"", "!four hexadecimal digits"},
+		{"{\"a\":1,\"b\":2,\"a\":3}", "!\"a\" appears twice"},
+		{"{a:1}", "!a key in quotes"},
+		{"{\"a\" 1}", "!expected :"},
+		{"[1,]", "!a value is missing"},
+		{"1 2", "!something follows"},
+		{strings.repeat("[", 201), "!nested too deeply"},
+	} {
+		got, err := normalize_json(c[0])
+		if strings.has_prefix(c[1], "!") {
+			t.assert(err != nil && strings.contains(err.error(), c[1][1:]), c[0])
+			continue
+		}
+		t.assert(err == nil, c[0])
+		t.equal(got, c[1], c[0])
+		again, _ := normalize_json(got)
+		t.equal(again, got, "the normal form stays as it is")
+	}
+}
+
+fn test_json_text(t *testing.T) void {
+	for _, s := range []str{"", "a", "a\"b\\c\n\r\t\x08\x0c\x01é", "\\"} {
+		t.equal(json_text(quote_json(s)), s, "a string")
+	}
+	t.equal(json_text("[1]"), "[1]", "not a string")
+}
+
+// Documents are checked when they are stored, but a file can be damaged.
+fn test_damaged_json(t *testing.T) void {
+	doc := "{\"a\":[1,\"x\\\"\\u0001\",{\"b\":null}],\"c\":{\"d\":-1.5e30}}"
+	for i := range len(doc) + 1 {
+		texts := []str{doc[:i], doc[i:]}
+		for _, c := range "\"\\{}[],:" {
+			texts = append(texts, doc[:i] + str([]u8{c}) + doc[i:])
+		}
+		// Any result is fine, but no panic.
+		for _, text := range texts {
+			_ = json_kind(text)
+			_ = json_length(text)
+			_ = json_text(text)
+			for _, step := range []JsonStep{.key("a"), .key("c"), .key("zz"), .item(0), .item(-1)} {
+				_, _ = json_part(text, step)
+				if text != "" {
+					_ = change_json(text, []JsonStep{step}, "1")
+					_ = change_json(text, []JsonStep{step, .item(1)}, "")
+				}
+			}
+		}
+	}
+}

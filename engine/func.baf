@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"uuid"
 )
 
 type Func enum {
@@ -15,6 +16,12 @@ type Func enum {
 	greatest
 	hex
 	instr
+	json_array
+	json_length
+	json_object
+	json_remove
+	json_set
+	json_type
 	least
 	length
 	lower
@@ -25,9 +32,11 @@ type Func enum {
 	round
 	rtrim
 	substr
+	today
 	trim
 	type_of
 	upper
+	uuid
 }
 
 type Signature struct {
@@ -52,6 +61,18 @@ fn find_function(name str) (Signature, bool) {
 		return Signature{func: .hex, min_args: 1, max_args: 1}, true
 	case "instr":
 		return Signature{func: .instr, min_args: 2, max_args: 2}, true
+	case "json_array":
+		return Signature{func: .json_array, min_args: 0, max_args: -1}, true
+	case "json_length":
+		return Signature{func: .json_length, min_args: 1, max_args: 1}, true
+	case "json_object":
+		return Signature{func: .json_object, min_args: 0, max_args: -1}, true
+	case "json_remove":
+		return Signature{func: .json_remove, min_args: 2, max_args: -1}, true
+	case "json_set":
+		return Signature{func: .json_set, min_args: 3, max_args: -1}, true
+	case "json_type":
+		return Signature{func: .json_type, min_args: 1, max_args: 1}, true
 	case "least":
 		return Signature{func: .least, min_args: 1, max_args: -1}, true
 	case "length":
@@ -72,12 +93,16 @@ fn find_function(name str) (Signature, bool) {
 		return Signature{func: .rtrim, min_args: 1, max_args: 2}, true
 	case "substr", "substring":
 		return Signature{func: .substr, min_args: 2, max_args: 3}, true
+	case "today":
+		return Signature{func: .today, min_args: 0, max_args: 0}, true
 	case "trim":
 		return Signature{func: .trim, min_args: 1, max_args: 2}, true
 	case "typeof":
 		return Signature{func: .type_of, min_args: 1, max_args: 1}, true
 	case "upper":
 		return Signature{func: .upper, min_args: 1, max_args: 1}, true
+	case "uuid":
+		return Signature{func: .uuid, min_args: 0, max_args: 0}, true
 	default:
 		return Signature{}, false
 	}
@@ -90,6 +115,12 @@ fn call_type(name str, func Func, args []*Node) (types.Type, error) {
 	switch func {
 	case .now:
 		return .timestamp, nil
+	case .today:
+		return .date, nil
+	case .uuid:
+		return .uuid, nil
+	case .json_array, .json_length, .json_object, .json_remove, .json_set, .json_type:
+		return json_call_type(name, func, args)
 	case .type_of:
 		return .text, nil
 	case .coalesce, .greatest, .least:
@@ -114,6 +145,9 @@ fn call_type(name str, func Func, args []*Node) (types.Type, error) {
 		}
 		if len(args) > 1 && !fits(args[1].kind, .integer) {
 			return .any, wrong(1, "INTEGER")
+		}
+		if args[0].kind == .decimal || args[0].kind == .any {
+			return args[0].kind, nil
 		}
 		return .real, nil
 	case .length:
@@ -155,7 +189,7 @@ fn call_type(name str, func Func, args []*Node) (types.Type, error) {
 
 // Whether an expression of type a can be stored in a column of type b.
 fn fits(a types.Type, b types.Type) bool {
-	return a == b || a == .any || a == .null || b == .any || a == .integer && b == .real
+	return a == b || a == .any || a == .null || b == .any || (a == .integer || a == .real) && (b == .real || b == .decimal)
 }
 
 // Returns the type that values of both types have in a UNION, CASE or COALESCE.
@@ -170,6 +204,9 @@ fn common_type(a types.Type, b types.Type, what str) (types.Type, error) {
 		return .any, nil
 	}
 	if types.is_numeric(a) && types.is_numeric(b) {
+		if (a == .decimal || b == .decimal) && (a == .real || b == .real) {
+			return .any, mixes_real()
+		}
 		// Values keep their own type, so nothing is rounded.
 		return .any, nil
 	}
@@ -192,6 +229,13 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 			f.run.now = time.now().unix_nano()
 		}
 		return .timestamp(f.run.now), nil
+	case .today:
+		now := try eval_call(&Call{func: .now}, f)
+		return cast_value(now, .date, types.Digits{})
+	case .uuid:
+		return .uuid(uuid.new_v7()), nil
+	case .json_array, .json_length, .json_object, .json_remove, .json_set, .json_type:
+		return eval_json_call(c, f)
 	case .coalesce:
 		for _, a := range c.args {
 			v := try eval(a, f)
@@ -249,12 +293,26 @@ fn eval_call(c *Call, f *Frame) (types.Value, error) {
 				return .real(-r), nil
 			}
 			return args[0], nil
+		case .decimal(d):
+			if d.units < 0 {
+				d.units = -d.units
+			}
+			return .decimal(d), nil
 		default:
 			return .null, mismatch("abs needs a number, not " + args[0].type_of().sql())
 		}
 	case .round, .ceil, .floor:
 		r := 0.0
 		switch args[0] {
+		case .decimal(d):
+			if c.func != .round {
+				return .decimal(d.floor(c.func == .ceil)), nil
+			}
+			digits := 0
+			if len(args) > 1 {
+				digits = try integer_arg(args[1], name)
+			}
+			return round_decimal(d, digits)
 		case .integer(n):
 			r = f64(n)
 		case .real(x):
@@ -440,13 +498,32 @@ fn matches_like(s str, p str, escape str, any_case bool) bool {
 	return j == len(p)
 }
 
+const day_ns i64 = 86400000000000
+
 fn cast_error(v types.Value, to types.Type) error {
 	return mismatch("cannot convert " + v.sql() + " to " + to.sql())
 }
 
-fn cast_value(v types.Value, to types.Type) (types.Value, error) {
-	if v.is_null() || v.type_of() == to || to == .any {
+// Converts a value as CAST does.
+pub fn cast_value(v types.Value, to types.Type, digits types.Digits) (types.Value, error) {
+	if v.is_null() || v.type_of() == to && to != .decimal || to == .any {
 		return v, nil
+	}
+	switch v {
+	case .json(doc):
+		return cast_json(doc, to, digits)
+	default:
+	}
+	if to == .decimal {
+		return cast_decimal(v, digits)
+	}
+	if to == .json {
+		switch v {
+		case .text(s):
+			return .json(try types.normalize_json(s)), nil
+		default:
+			return .json(try json_of(v)), nil
+		}
 	}
 	if to == .text {
 		switch v {
@@ -466,6 +543,8 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 			return .real(f64(n)), nil
 		case .timestamp:
 			return .timestamp(n), nil
+		case .date:
+			return as_date(v)
 		case .boolean:
 			if n == 0 || n == 1 {
 				return .boolean(n == 1), nil
@@ -490,6 +569,40 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 		if to == .integer {
 			return .integer(n), nil
 		}
+		if to == .date {
+			days := n / day_ns
+			if n % day_ns < 0 {
+				days--
+			}
+			return .date(days), nil
+		}
+	case .date(n):
+		if to == .integer {
+			return .integer(n), nil
+		}
+		if to == .timestamp {
+			if n > 106751 || n < -106751 {
+				return .null, dberr.new(.out_of_range, v.sql() + " is outside the range of TIMESTAMP")
+			}
+			return .timestamp(n * day_ns), nil
+		}
+	case .decimal(d):
+		if to == .integer {
+			return .integer(d.floor(d.units < 0).units), nil
+		}
+		if to == .real {
+			return .real(d.real()), nil
+		}
+	case .uuid(id):
+		if to == .blob {
+			return .blob(append([]u8{}, ...id.bytes[:])), nil
+		}
+	case .blob(b):
+		if to == .uuid && len(b) == 16 {
+			var id uuid.UUID
+			copy(id.bytes[:], b)
+			return .uuid(id), nil
+		}
 	case .text(s):
 		t := strings.trim_space(s)
 		switch to {
@@ -512,6 +625,10 @@ fn cast_value(v types.Value, to types.Type) (types.Value, error) {
 			}
 		case .timestamp:
 			return .timestamp(try types.parse_timestamp(s)), nil
+		case .date:
+			return .date(try types.parse_date(s)), nil
+		case .uuid:
+			return .uuid(try types.parse_uuid(s)), nil
 		case .blob:
 			return .blob([]u8(s)), nil
 		default:
