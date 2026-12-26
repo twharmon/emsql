@@ -153,6 +153,40 @@ fn convert_bound(v types.Value, kind types.Type, digits types.Digits) (types.Val
 // one is, the conditions are checked again on each row.
 fn (s *LevelState) open_ranges() error {
 	a := &s.level.access
+	if a.is_point && len(a.equal) == 1 && !a.null_ok[0] {
+		t := s.level.source.table
+		if t.columns[t.primary_key[0]].kind == .integer {
+			switch a.equal[0].op {
+			case .slot(slot_at):
+				switch s.x.frame.regs[slot_at] {
+				case .integer(k):
+					s.point = types.append_key(s.point[:0], .integer(k))
+					s.has_point = true
+					s.is_exact = true
+					return nil
+				case .null:
+					s.has_point = false
+					s.is_exact = true
+					return nil
+				default:
+				}
+			case .param(idx):
+				switch s.x.frame.run.params[idx] {
+				case .integer(k):
+					s.point = types.append_key(s.point[:0], .integer(k))
+					s.has_point = true
+					s.is_exact = true
+					return nil
+				case .null:
+					s.has_point = false
+					s.is_exact = true
+					return nil
+				default:
+				}
+			default:
+			}
+		}
+	}
 	if len(a.branches) > 0 {
 		if s.union == nil {
 			s.union = &UnionState{}
@@ -1086,6 +1120,9 @@ fn (s *LevelState) next() (bool, error) {
 			}
 		}
 		if try all_true(filters, f) {
+			if l.access.is_point && (!l.is_left || s.matched) {
+				s.is_done = true
+			}
 			return true, nil
 		}
 	}
@@ -1106,6 +1143,9 @@ type CoreRun struct {
 	reads_table   bool // whether all there is to do is to read a part of one table
 	// Groups that were not returned yet.
 	groups        *Groups
+	single_groups Groups
+	single_states [2]AggregateState
+	single_blocks [1][]AggregateState
 	group_keys    []types.Value // memory for the keys of one group
 	at            i64
 	seen          *RowSet // for DISTINCT
@@ -1218,6 +1258,9 @@ fn (x *CoreRun) reset() void {
 	x.at = 0
 	x.next_values = 0
 	x.groups = nil
+	x.single_groups = {}
+	x.single_states = {}
+	x.single_blocks[0] = nil
 	x.group_keys = nil
 	x.seen = nil
 	x.sorter = nil
@@ -1266,6 +1309,9 @@ fn (x *CoreRun) advance() (bool, error) {
 	for x.depth >= 0 {
 		if try x.levels[x.depth].next() {
 			if x.depth == len(x.levels) - 1 {
+				if x.levels[x.depth].is_done {
+					x.depth--
+				}
 				return true, nil
 			}
 			x.depth++
@@ -1388,7 +1434,9 @@ fn (x *CoreRun) next_group() (bool, error) {
 		return false, nil
 	}
 	states := x.groups.states(x.at)
-	x.groups.keys.read(x.groups.places[x.at], x.group_keys)
+	if len(g.keys) > 0 {
+		x.groups.keys.read(x.groups.places[x.at], x.group_keys)
+	}
 	x.at++
 	for i, k := range g.keys {
 		x.frame.regs[k.slot] = x.group_keys[i]
@@ -1399,17 +1447,85 @@ fn (x *CoreRun) next_group() (bool, error) {
 	return true, nil
 }
 
+type IntSlot struct {
+	key i64
+	at  u32 // group index + 1, or 0 if empty
+}
+
+// Fast open-addressing hash table for single-column INTEGER GROUP BY keys.
+type IntGroupTable struct {
+	slots   []IntSlot
+	count   i64
+	null_at i64
+}
+
+fn (t *IntGroupTable) add_null(next i64) (i64, bool) {
+	if t.null_at >= 0 {
+		return t.null_at, false
+	}
+	t.null_at = next
+	return next, true
+}
+
+fn (t *IntGroupTable) add(key i64, next i64) (i64, bool) {
+	if len(t.slots) == 0 {
+		t.slots = make([]IntSlot, 16)
+	}
+	mask := len(t.slots) - 1
+	i := i64(u64(key) * 0x9e3779b97f4a7c15 >> 40) & mask
+	for {
+		s := &t.slots[i]
+		if s.at == 0 {
+			s.key = key
+			s.at = u32(next + 1)
+			t.count++
+			if t.count * 4 > len(t.slots) * 3 {
+				t.grow()
+			}
+			return next, true
+		}
+		if s.key == key {
+			return i64(s.at) - 1, false
+		}
+		i = (i + 1) & mask
+	}
+}
+
+fn (t *IntGroupTable) grow() void {
+	old := t.slots
+	t.slots = make([]IntSlot, 2 * len(old))
+	mask := len(t.slots) - 1
+	for _, s := range old {
+		if s.at == 0 {
+			continue
+		}
+		i := i64(u64(s.key) * 0x9e3779b97f4a7c15 >> 40) & mask
+		for t.slots[i].at != 0 {
+			i = (i + 1) & mask
+		}
+		t.slots[i] = s
+	}
+}
+
 fn (x *CoreRun) build_groups() error {
 	p := x.plan
 	g := p.grouping
-	x.groups = &Groups{calls: len(g.calls)}
-	by_key := KeyTable{}
 	var states []AggregateState
 	if !p.is_grouped {
-		states = make([]AggregateState, len(g.calls))
-		x.groups.blocks = [][]AggregateState{states}
-		x.groups.places = []u64{x.groups.keys.add(nil)}
-		x.groups.size = 1
+		if len(g.calls) <= len(x.single_states) {
+			for i := range len(g.calls) {
+				x.single_states[i] = {}
+			}
+			states = x.single_states[:len(g.calls)]
+			x.single_blocks[0] = states
+			x.single_groups = Groups{calls: len(g.calls), size: 1, blocks: x.single_blocks[:]}
+			x.groups = &x.single_groups
+		} else {
+			states = make([]AggregateState, len(g.calls))
+			x.groups = &Groups{calls: len(g.calls), size: 1, blocks: [][]AggregateState{states}}
+		}
+	} else {
+		x.groups = &Groups{calls: len(g.calls)}
 	}
 	can_count := p.count_only
 	if !can_count && p.guarded_count {
@@ -1455,9 +1571,41 @@ fn (x *CoreRun) build_groups() error {
 		x.depth = 0
 		x.reads_table = l.access.is_scan()
 	}
+	if p.is_grouped && len(g.keys) == 1 && g.keys[0].node.kind == .integer {
+		int_table := IntGroupTable{null_at: -1}
+		values := make([]types.Value, 1)
+		x.group_keys = values
+		key_node := g.keys[0].node
+		for try x.advance() {
+			v := try eval(key_node, x.frame)
+			var at i64
+			var is_new bool
+			switch v {
+			case .integer(k):
+				at, is_new = int_table.add(k, x.groups.size)
+			case .null:
+				at, is_new = int_table.add_null(x.groups.size)
+			default:
+				return mismatch("expected INTEGER group key")
+			}
+			if is_new {
+				values[0] = v
+				x.groups.add(values)
+			}
+			states = x.groups.states(at)
+			for i, c := range g.calls {
+				try states[i].add(c, x.frame)
+			}
+		}
+		return nil
+	}
+	by_key := KeyTable{}
 	key := []u8{}
-	values := make([]types.Value, len(g.keys))
-	x.group_keys = values
+	var values []types.Value
+	if len(g.keys) > 0 {
+		values = make([]types.Value, len(g.keys))
+		x.group_keys = values
+	}
 	for {
 		if !(try x.advance()) {
 			break
@@ -1647,7 +1795,16 @@ fn limit_value(n *Node, run *Run, outer *Frame, what str) (i64, error) {
 	if n == nil {
 		return -1, nil
 	}
-	v := try eval(n, &Frame{outer: outer, run: run})
+	var v types.Value
+	switch n.op {
+	case .constant(c):
+		v = c
+	case .param(i):
+		v = run.params[i]
+	default:
+		run.frame = Frame{outer: outer, run: run}
+		v = try eval(n, &run.frame)
+	}
 	switch v {
 	case .null:
 		return -1, nil
@@ -1829,25 +1986,26 @@ fn (x *SelectRun) last_distinct() i64 {
 // nothing to look at. With a limit, it holds only a little more than the first
 // keep rows.
 type Sorter struct {
-	order  []SortKey
-	at     []i64 // where the value of each key is
-	width  i64 // columns of a row, without the sort keys that follow them
-	keep   i64 // or -1
-	next   []types.Value // the next row, with the sort keys that are not columns
+	order     []SortKey
+	at        []i64 // where the value of each key is
+	width     i64 // columns of a row, without the sort keys that follow them
+	keep      i64 // or -1
+	next      []types.Value // the next row, with the sort keys that are not columns
 	// The values in the order they are packed: the sort keys come first.
-	packed []i64
-	key_at []i64 // where each key is in packed
-	data   Packed
+	packed    []i64
+	key_at    []i64 // where each key is in packed
+	exact_int []bool // whether key i is guaranteed INTEGER (or NULL), so 64-bit XOR prefix is exact
+	data      Packed
 	// With a limit, the rows so far. Without one, this is made when all rows are
 	// there and their number is known, as growing it would take twice the memory.
-	rows   []SortEntry
-	count  i64
+	rows      []SortEntry
+	count     i64
 	// The expressions of the keys, if a row can be dropped before the rest of it is
 	// computed, or else nil.
-	keys   []*Node
+	keys      []*Node
 	// The last row that is worth keeping, once there are enough.
-	worst  []types.Value
-	limit  u64 // its prefix
+	worst     []types.Value
+	limit     u64 // its prefix
 }
 
 type SortEntry struct {
@@ -1873,6 +2031,7 @@ fn new_sorter(order []SortKey, width i64, keep i64) *Sorter {
 			s.packed = append(s.packed, column)
 		}
 		s.key_at = append(s.key_at, at)
+		s.exact_int = append(s.exact_int, k.node != nil && k.node.kind == .integer)
 	}
 	for i := range width {
 		if !has_column(s.packed, i) {
@@ -1924,6 +2083,31 @@ fn (s *Sorter) is_late(f *Frame) (bool, error) {
 		return false, nil
 	}
 	for i, n := range s.keys {
+		if at := slot_of(n); at >= 0 {
+			// Avoid copying Value right after RowReader wrote it (see BAF_PROBLEMS.md).
+			switch f.regs[at] {
+			case .integer(x):
+				switch s.worst[s.at[i]] {
+				case .integer(y):
+					if x != y {
+						return (x > y) != s.order[i].descending, nil
+					}
+					continue
+				default:
+				}
+			case .text(x):
+				switch s.worst[s.at[i]] {
+				case .text(y):
+					c := strings.compare(x, y)
+					if c != 0 {
+						return (c > 0) != s.order[i].descending, nil
+					}
+					continue
+				default:
+				}
+			default:
+			}
+		}
 		c := s.compare_values(try eval(n, f), s.worst[s.at[i]], i)
 		if c != 0 {
 			return c > 0, nil
@@ -1961,8 +2145,9 @@ fn (s *Sorter) add() void {
 	}
 }
 
-// Sorts the rows after the last one was added.
-fn (s *Sorter) finish() void {
+// Sorts the rows after the last one was added. When want_high < len(rows), only
+// indices in [want_low, want_high) need exact final ordering.
+fn (s *Sorter) finish(want_low i64, want_high i64) void {
 	if s.keep < 0 {
 		s.rows = make([]SortEntry, 0, s.count)
 		for n, block := range s.data.blocks {
@@ -1978,7 +2163,13 @@ fn (s *Sorter) finish() void {
 			}
 		}
 	}
-	s.sort_by(s.rows, 0)
+	if want_high < 0 || want_high > len(s.rows) {
+		want_high = len(s.rows)
+	}
+	if want_low < 0 {
+		want_low = 0
+	}
+	s.sort_by_range(s.rows, 0, want_low, want_high)
 }
 
 fn (s *Sorter) is_before_worst(prefix u64) bool {
@@ -2049,6 +2240,17 @@ fn (s *Sorter) prefix(v types.Value, key i64) u64 {
 		}
 		return 0xffffffffffffffff
 	}
+	if s.exact_int[key] {
+		switch v {
+		case .integer(n):
+			bits := u64(n) ^ 0x8000000000000000
+			if k.descending {
+				return bits ^ 0xffffffffffffffff
+			}
+			return bits
+		default:
+		}
+	}
 	if k.descending {
 		return types.sort_prefix(v) ^ 0xffffffffffffffff
 	}
@@ -2058,19 +2260,34 @@ fn (s *Sorter) prefix(v types.Value, key i64) u64 {
 // Sorts rows that are equal in the keys before this one, and have its prefix.
 // Going key by key, most comparisons need only the prefix, and not the row,
 // which is likely not in the cache of the processor.
-fn (s *Sorter) sort_by(rows []SortEntry, key i64) void {
-	sort_entries(rows)
+fn (s *Sorter) sort_by_range(rows []SortEntry, key i64, want_low i64, want_high i64) void {
+	if want_low >= want_high || want_high <= 0 || want_low >= len(rows) {
+		return
+	}
+	sort_entries_range(rows, want_low, want_high)
+	exact := s.exact_int[key]
 	for start := 0; start < len(rows); {
+		p := rows[start].prefix
 		end := start + 1
-		is_same := true
-		for end < len(rows) && rows[end].prefix == rows[start].prefix {
-			is_same = is_same && s.compare_key(rows[start], rows[end], key) == 0
+		for end < len(rows) && rows[end].prefix == p {
 			end++
 		}
 		same := rows[start:end]
+		run_start := start
 		start = end
-		if len(same) == 1 {
+		if len(same) == 1 || end <= want_low || run_start >= want_high {
 			continue
+		}
+		is_same := exact && p != 0 && p != 0xffffffffffffffff
+		if !is_same {
+			is_same = true
+			first_val := s.key_of(same[0], key)
+			for i := 1; i < len(same); i++ {
+				if s.compare_values(first_val, s.key_of(same[i], key), key) != 0 {
+					is_same = false
+					break
+				}
+			}
 		}
 		if !is_same {
 			slices.sort_stable_func(same, (a, b SortEntry) => s.compare_from(a, b, key))
@@ -2078,7 +2295,15 @@ fn (s *Sorter) sort_by(rows []SortEntry, key i64) void {
 			for i := range len(same) {
 				same[i].prefix = s.prefix(s.key_of(same[i], key + 1), key + 1)
 			}
-			s.sort_by(same, key + 1)
+			lo := want_low - run_start
+			if lo < 0 {
+				lo = 0
+			}
+			hi := want_high - run_start
+			if hi > len(same) {
+				hi = len(same)
+			}
+			s.sort_by_range(same, key + 1, lo, hi)
 		}
 	}
 }
@@ -2146,6 +2371,14 @@ fn (x *SelectRun) sort(order []SortKey) error {
 		}
 		s.add()
 	}
-	s.finish()
+	want_low := i64(0)
+	want_high := i64(-1)
+	if x.left >= 0 {
+		want_low = x.skip
+		if x.skip <= 9223372036854775807 - x.left {
+			want_high = x.skip + x.left
+		}
+	}
+	s.finish(want_low, want_high)
 	return nil
 }

@@ -133,7 +133,8 @@ checkpoint, which happens every 1000 pages and on closing. Every page and every 
 checked when it is read. So is the layout of the page: a damaged file gives `err_corrupt`, and does not stop the program. The next `open` recovers after a crash.
 
 After a large transaction the log is as large as its changes. The next time it starts over, it is cut to twice the size at
-which a checkpoint happens.
+which a checkpoint happens. With `sync: .normal`, checkpoints run beside commits, and the log is usually up to four times
+that size, and cut to six times.
 
 So a database that is open for writing is two files. Closing it removes the log and leaves one. After a crash the log stays
 and may hold commits that `app.emsql` does not have yet, so keep the two together until the next `open`. To copy a database

@@ -74,11 +74,11 @@ fn (p *Pager) read_wal_header() (WalHeader, error) {
 }
 
 fn (p *Pager) frame_checksum(chain u32, head []u8, page []u8) u32 {
-	var b [24]u8
-	put_u32(b[:], 0, chain)
+	b := p.frame_crc_buf[:]
+	put_u32(b, 0, chain)
 	copy(b[4:], head[:16])
-	put_u32(b[:], 20, get_u32(page, 0))
-	return crc32.checksum(b[:], p.crc)
+	put_u32(b, 20, get_u32(page, 0))
+	return crc32.checksum(b, p.crc)
 }
 
 // Rebuilds the index from the frames up to the last complete commit.
@@ -192,15 +192,22 @@ fn (p *Pager) restart_wal() void {
 
 fn (p *Pager) write_wal_header() error {
 	size := try p.wal.size()
-	var b [wal_header]u8
-	copy(b[:], wal_magic)
-	put_u32(b[:], 8, u32(p.page_size))
-	put_u32(b[:], 12, p.write_state().meta.page_count)
-	put_u64(b[:], 16, p.db_id)
-	put_u64(b[:], 24, p.salt)
-	put_u32(b[:], 32, crc32.checksum(b[:32], p.crc))
-	try p.wal.write_at(b[:], 0)
-	most := p.frame_offset(1) + 2 * p.opts.checkpoint_pages * (p.page_size + frame_header)
+	b := p.wal_head_buf[:]
+	for i := range len(b) {
+		b[i] = 0
+	}
+	copy(b, wal_magic)
+	put_u32(b, 8, u32(p.page_size))
+	put_u32(b, 12, p.write_state().meta.page_count)
+	put_u64(b, 16, p.db_id)
+	put_u64(b, 24, p.salt)
+	put_u32(b, 32, crc32.checksum(b[:32], p.crc))
+	try p.wal.write_at(b, 0)
+	usual := i64(2)
+	if p.opts.sync == .normal {
+		usual += most_checkpoints_behind
+	}
+	most := p.frame_offset(1) + usual * p.opts.checkpoint_pages * (p.page_size + frame_header)
 	// In full sync, every header is durable before frames follow. In normal sync,
 	// only creating the file or truncating an oversized log needs a sync here.
 	if p.opts.sync == .full || p.opts.sync == .normal && (size == 0 || size > most) {
@@ -223,6 +230,17 @@ fn (p *Pager) write_wal_header() error {
 }
 
 fn (p *Pager) maybe_checkpoint_locked(frames u32, backfilled u32) void {
+	if p.opts.sync == .normal {
+		if i64(frames - backfilled) >= p.opts.checkpoint_pages && (p.last_checkpoint_try == 0 || i64(frames - p.last_checkpoint_try) >= p.opts.checkpoint_pages || !p.has_readers()) {
+			// A checkpoint waits for the disk twice, which a commit does not. So it runs
+			// after the commit has released the gate.
+			if p.aside.start() {
+				p.last_checkpoint_try = frames
+				p.wants_checkpoint = true
+			}
+		}
+		return
+	}
 	should_checkpoint := false
 	if i64(frames - backfilled) >= p.opts.checkpoint_pages {
 		should_checkpoint = p.last_checkpoint_try == 0 || i64(frames - p.last_checkpoint_try) >= p.opts.checkpoint_pages || !p.has_readers()
@@ -292,7 +310,11 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) (*task.Chann
 	}
 	need := batch * step
 	if len(p.wal_buf) < need {
-		p.wal_buf = make([]u8, need)
+		alloc := need
+		if total > 1 {
+			alloc = write_batch * step
+		}
+		p.wal_buf = make([]u8, alloc)
 	}
 	buf := p.wal_buf[:need]
 	for start := 0; start < total; start += batch {

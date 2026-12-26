@@ -1,0 +1,424 @@
+import (
+	"atomic"
+	"errors"
+	"fmt"
+	"github.com/twharmon/emsql/dberr"
+	"github.com/twharmon/emsql/storage"
+	"github.com/twharmon/emsql/storage/simfs"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+// With SyncMode.normal, checkpoints run beside commits. These tests hold them up
+// while they sync the database file, where most of the time goes.
+
+// SlowVfs calls before_sync before each sync of the database file, but not of its log.
+type SlowVfs struct {
+	inner       storage.Vfs
+	before_sync fn() void
+}
+
+fn (v *SlowVfs) open(path str, mode storage.OpenMode) (storage.File, error) {
+	f := try v.inner.open(path, mode)
+	if strings.has_suffix(path, "-wal") {
+		return f, nil
+	}
+	return &SlowFile{inner: f, vfs: v}, nil
+}
+
+fn (v *SlowVfs) exists(path str) bool {
+	return v.inner.exists(path)
+}
+
+fn (v *SlowVfs) remove(path str) error {
+	return v.inner.remove(path)
+}
+
+fn (v *SlowVfs) sync_parent(path str) error {
+	return v.inner.sync_parent(path)
+}
+
+type SlowFile struct {
+	inner storage.File
+	vfs   *SlowVfs
+}
+
+fn (f *SlowFile) read_at(buf []u8, offset i64) (i64, error) {
+	return f.inner.read_at(buf, offset)
+}
+
+fn (f *SlowFile) write_at(data []u8, offset i64) error {
+	return f.inner.write_at(data, offset)
+}
+
+fn (f *SlowFile) size() (i64, error) {
+	return f.inner.size()
+}
+
+fn (f *SlowFile) truncate(size i64) error {
+	return f.inner.truncate(size)
+}
+
+fn (f *SlowFile) datasync() error {
+	f.vfs.before_sync()
+	return f.inner.datasync()
+}
+
+fn (f *SlowFile) try_lock(exclusive bool) (bool, error) {
+	return f.inner.try_lock(exclusive)
+}
+
+fn (f *SlowFile) close() error {
+	return f.inner.close()
+}
+
+fn normal_options(vfs storage.Vfs, checkpoint_pages i64) storage.Options {
+	opts := options(vfs)
+	opts.sync = .normal
+	opts.checkpoint_pages = checkpoint_pages
+	return opts
+}
+
+const hot_keys i64 = 40
+
+fn commit_key(n i64) []u8 {
+	return []u8(fmt.sprintf("commit %06d", n))
+}
+
+fn hot_key(n i64) []u8 {
+	return []u8(fmt.sprintf("hot %02d", n % hot_keys))
+}
+
+// Makes one commit, which has the number after the latest one: it adds a key, and
+// changes one that others change too.
+fn commit_next(p *storage.Pager, root u32) (i64, error) {
+	tx := try p.begin_write()
+	defer tx.rollback()
+	last, found := try storage.get(tx, root, []u8("last"))
+	n := 1
+	if found {
+		n = (try strconv.parse_i64(str(last), 10)) + 1
+	}
+	number := []u8(strconv.itoa(n))
+	try storage.put(tx, root, []u8("last"), number)
+	try storage.put(tx, root, commit_key(n), []u8(strings.repeat("x", n * 37 % 900)))
+	try storage.put(tx, root, hot_key(n), number)
+	try tx.commit()
+	return n, nil
+}
+
+// Checks that the database is what the first commits made, and returns how many of them.
+fn check_commits(p *storage.Pager, root u32) (i64, error) {
+	rd := try p.begin_read()
+	defer rd.rollback()
+	try check(rd, []u32{root})
+	last, found := try storage.get(rd, root, []u8("last"))
+	n := 0
+	if found {
+		n = try strconv.parse_i64(str(last), 10)
+	}
+	for i := 1; i <= n + 1; i++ {
+		v, is_there := try storage.get(rd, root, commit_key(i))
+		if is_there != (i <= n) || is_there && len(v) != i * 37 % 900 {
+			return n, errors.new(fmt.sprintf("commit %d of %d is wrong", i, n))
+		}
+	}
+	for i := n; i > 0 && i > n - hot_keys; i-- {
+		v, _ := try storage.get(rd, root, hot_key(i))
+		if str(v) != strconv.itoa(i) {
+			return n, errors.new(fmt.sprintf("a page is as after commit %s instead of %d", str(v), i))
+		}
+	}
+	return n, nil
+}
+
+fn wait_for(flag *atomic.Bool) error {
+	// By the clock, since a canceled task does not sleep.
+	deadline := time.monotonic_now() + 10 * time.second
+	for time.monotonic_now() < deadline {
+		if flag.load() {
+			return nil
+		}
+		time.sleep(time.microseconds(500))
+	}
+	return errors.new("waited too long")
+}
+
+// Hold stops the sync of the database file from when it is armed until it is let go.
+type Hold struct {
+	is_armed   atomic.Bool
+	is_reached atomic.Bool
+	is_over    atomic.Bool
+}
+
+fn (h *Hold) stop() void {
+	if h.is_armed.load() && !h.is_reached.load() {
+		h.is_reached.store(true)
+		wait_for(&h.is_over) catch {
+			panic("nobody let the checkpoint go on")
+		}
+	}
+}
+
+// Commits until one of them starts a checkpoint, and so waits in Hold.stop.
+fn commit_until_held(p *storage.Pager, root u32, h *Hold) error {
+	h.is_armed.store(true)
+	for !h.is_reached.load() {
+		_ = try commit_next(p, root)
+	}
+	return nil
+}
+
+fn commits_during_a_checkpoint() error {
+	fs := simfs.create(11)
+	hold := &Hold{}
+	opts := normal_options(&SlowVfs{inner: fs, before_sync: () => hold.stop()}, 30)
+	p := try storage.open("n", opts)
+	root := try new_tree(p)
+	try task.scope(s => {
+		s.spawn(() => commit_until_held(p, root, hold))
+		s.spawn(() error => {
+			defer hold.is_over.store(true)
+			try wait_for(&hold.is_reached)
+			// Enough that further checkpoints would start.
+			for range 100 {
+				_ = try commit_next(p, root)
+			}
+			if p.stats().backfilled != 0 {
+				return errors.new("pages count as copied before they are durable")
+			}
+			held := try check_commits(p, root)
+
+			// Without power now, some of the pages were copied, and the log has everything.
+			after := try storage.open("n", normal_options(fs.crash(), 30))
+			kept := try check_commits(after, root)
+			if kept > held {
+				return errors.new("there are more commits than were made")
+			}
+			return after.close()
+		})
+		return nil
+	})
+	if p.stats().backfilled == 0 {
+		return errors.new("the checkpoint did not count")
+	}
+	n := try check_commits(p, root)
+	try p.close()
+	p = try storage.open("n", opts)
+	if try check_commits(p, root) != n {
+		return errors.new("closing lost commits")
+	}
+	return p.close()
+}
+
+fn test_commits_go_on_during_a_checkpoint(t *testing.T) void {
+	commits_during_a_checkpoint() catch err {
+		t.error(err.error())
+	}
+}
+
+fn close_during_a_checkpoint() error {
+	hold := &Hold{}
+	opts := normal_options(&SlowVfs{inner: storage.new_mem_vfs(), before_sync: () => hold.stop()}, 30)
+	opts.write_timeout_ns = 20000000
+	p := try storage.open("z", opts)
+	root := try new_tree(p)
+	try task.scope(s => {
+		s.spawn(() => commit_until_held(p, root, hold))
+		s.spawn(() error => {
+			defer hold.is_over.store(true)
+			try wait_for(&hold.is_reached)
+			_, early := p.checkpoint()
+			if !errors.is(early, dberr.err_timeout()) {
+				return errors.new("expected checkpoint to wait for the one that runs")
+			}
+			if !errors.is(p.close(), dberr.err_timeout()) {
+				return errors.new("expected close to wait for the checkpoint")
+			}
+			// Neither keeps others from writing.
+			_ = try commit_next(p, root)
+			return nil
+		})
+		return nil
+	})
+	n := try check_commits(p, root)
+	if !(try p.checkpoint()) {
+		return errors.new("the checkpoint is incomplete without readers")
+	}
+	try p.close()
+	p = try storage.open("z", opts)
+	if try check_commits(p, root) != n {
+		return errors.new("closing lost commits")
+	}
+	return p.close()
+}
+
+fn test_close_waits_for_a_checkpoint(t *testing.T) void {
+	close_during_a_checkpoint() catch err {
+		t.error(err.error())
+	}
+}
+
+fn canceled_checkpoint() error {
+	hold := &Hold{}
+	p := try storage.open("q", normal_options(&SlowVfs{inner: storage.new_mem_vfs(), before_sync: () => hold.stop()}, 30))
+	root := try new_tree(p)
+	var ended atomic.Bool
+	var writer *storage.Tx
+	try task.scope(outer => {
+		outer.spawn(() error => {
+			// Ends while the checkpoint waits, so that this task is canceled when it wants the gate.
+			_ = task.with_timeout(time.milliseconds(30), s => commit_until_held(p, root, hold))
+			ended.store(true)
+			return nil
+		})
+		try wait_for(&hold.is_reached)
+		writer = try p.begin_write()
+		time.sleep(time.milliseconds(60))
+		hold.is_over.store(true)
+		try wait_for(&ended)
+		writer.rollback()
+		return nil
+	})
+	// Later checkpoints work.
+	for range 200 {
+		_ = try commit_next(p, root)
+	}
+	if p.stats().wal_pages > 200 {
+		return errors.new("the log no longer starts over")
+	}
+	_ = try check_commits(p, root)
+	return p.close()
+}
+
+fn test_a_canceled_checkpoint_does_no_harm(t *testing.T) void {
+	canceled_checkpoint() catch err {
+		t.error(err.error())
+	}
+}
+
+// Several tasks write while others read, until the power goes at some operation.
+// Returns whether it did.
+fn lose_power_once(seed u64, fail_at i64) (bool, error) {
+	fs := simfs.create(seed)
+	slow := &SlowVfs{inner: fs, before_sync: () => time.sleep(time.microseconds(100))}
+	opts := normal_options(slow, 12)
+	opts.cache_bytes = 1
+	p := try storage.open("m", opts)
+	root := try new_tree(p)
+	for range 5 {
+		_ = try commit_next(p, root)
+	}
+	// What was copied is durable, unlike the latest commits.
+	_ = try p.checkpoint()
+	fs.fail_at = fs.ops + fail_at
+	var writers atomic.I64
+	writers.store(4)
+	var problem atomic.Pointer<str>
+	try task.scope(s => {
+		for range 4 {
+			s.spawn(() => {
+				defer writers.add(-1)
+				for range 40 {
+					_, err := commit_next(p, root)
+					if err != nil {
+						break
+					}
+				}
+				return nil
+			})
+		}
+		s.spawn(() => {
+			for writers.load() > 0 {
+				_, err := check_commits(p, root)
+				// Reads fail as well once the power is gone.
+				if err != nil && fs.ops < fs.fail_at {
+					what := err.error()
+					problem.store(&what)
+				}
+			}
+			return nil
+		})
+		return nil
+	})
+	if what := problem.load(); what != nil {
+		return false, errors.new("before the power loss: " + *what)
+	}
+	is_lost := fs.ops >= fs.fail_at
+	after := try storage.open("m", normal_options(fs.crash(), 12))
+	kept := try check_commits(after, root)
+	if kept < 5 {
+		return is_lost, errors.new("lost commits that a checkpoint had made durable")
+	}
+	for range 30 {
+		_ = try commit_next(after, root)
+	}
+	if try check_commits(after, root) != kept + 30 {
+		return is_lost, errors.new("commits after the power loss are missing")
+	}
+	return is_lost, after.close()
+}
+
+fn test_power_loss_with_checkpoints_beside_commits(t *testing.T) void {
+	var lost atomic.I64
+	task.scope(s => {
+		for part := range 8 {
+			s.spawn(() => {
+				for i := range 40 {
+					fail_at := 1 + part + i * 8
+					is_lost := lose_power_once(u64(7000 + part * 100 + i), fail_at) catch err {
+						return errors.new(fmt.sprintf("power lost at step %d: %s", fail_at, err.error()))
+					}
+					if is_lost {
+						_ = lost.add(1)
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+	t.assert(lost.load() > 100, "only " + strconv.itoa(lost.load()) + " runs lost their power")
+}
+
+fn steady_writers() error {
+	p := try storage.open("w", normal_options(&SlowVfs{
+		inner: storage.new_mem_vfs(), before_sync: () => time.sleep(time.microseconds(300)),
+	}, 50))
+	root := try new_tree(p)
+	var most atomic.I64
+	try task.scope(s => {
+		for range 4 {
+			s.spawn(() => {
+				for range 400 {
+					_ = try commit_next(p, root)
+					pages := p.stats().wal_pages
+					if pages > most.load() {
+						most.store(pages)
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if try check_commits(p, root) != 1600 {
+		return errors.new("commits are missing")
+	}
+	// Four times checkpoint_pages, and what is written during one more checkpoint.
+	if most.load() > 1500 {
+		return errors.new("the log grew to " + strconv.itoa(most.load()) + " pages")
+	}
+	return p.close()
+}
+
+fn test_the_log_starts_over_under_steady_writes(t *testing.T) void {
+	steady_writers() catch err {
+		t.error(err.error())
+	}
+}

@@ -1,7 +1,9 @@
 //! Writes to a database until it is killed, and says which commits were acknowledged.
 //! tests/probes/crash.py uses it.
 //!
-//!     crash write <file>    prints the number of each commit once it is done
+//!     crash write <file> [normal]
+//!                           prints the number of each commit once it is done, with SyncMode.normal
+//!                           if asked for: that is enough when only the process ends
 //!     crash verify <file>   prints the last commit, and how many problems there are
 
 import (
@@ -62,7 +64,11 @@ fn write_batch(tx *emsql.Tx, batch i64) error {
 fn main() error {
 	args := os.args()
 	// Few pages, so that the log starts over often.
-	db := try emsql.open_with(args[2], emsql.Options{checkpoint_pages: 20})
+	options := emsql.Options{checkpoint_pages: 20}
+	if len(args) > 3 && args[3] == "normal" {
+		options.sync = .normal
+	}
+	db := try emsql.open_with(args[2], options)
 	if args[1] == "verify" {
 		try verify(db)
 		return db.close()

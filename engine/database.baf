@@ -16,7 +16,14 @@ pub type Database struct {
 	prepared map[str]*Prepared
 	// What transactions leave for later ones. Each looks in a few places: those
 	// that write in the last, and the others starting from one likely to be free.
-	kept     [lanes + 1]*Kept
+	kept     [lanes + 1]KeptSlot
+}
+
+// KeptSlot puts each lane in its own 64-byte cache line to avoid false sharing
+// between concurrent readers taking and returning Kept.
+type KeptSlot struct {
+	kept *Kept
+	_    [7]u64
 }
 
 const lanes i64 = 64
@@ -70,7 +77,7 @@ pub fn open_database(path str, opts storage.Options) (*Database, error) {
 pub fn (db *Database) close() error {
 	try db.pager.close()
 	for i := range len(db.kept) {
-		atomic.store(&db.kept[i], nil, atomic.relaxed)
+		atomic.store(&db.kept[i].kept, nil, atomic.relaxed)
 	}
 	db.mu.lock()
 	db.prepared = nil
@@ -156,7 +163,7 @@ pub fn (db *Database) begin_into(x *Txn, is_write bool) error {
 
 fn (db *Database) take_kept(tx *storage.Tx) *Kept {
 	if tx.is_writable {
-		if k := atomic.swap(&db.kept[lanes], nil, atomic.acquire); k != nil {
+		if k := atomic.swap(&db.kept[lanes].kept, nil, atomic.acquire); k != nil {
 			return k
 		}
 		return &Kept{}
@@ -164,7 +171,7 @@ fn (db *Database) take_kept(tx *storage.Tx) *Kept {
 	start := tx.lane(lanes)
 	for i := range 4 {
 		slot := (start + i) & (lanes - 1)
-		if k := atomic.swap(&db.kept[slot], nil, atomic.acquire); k != nil {
+		if k := atomic.swap(&db.kept[slot].kept, nil, atomic.acquire); k != nil {
 			return k
 		}
 	}
@@ -173,17 +180,17 @@ fn (db *Database) take_kept(tx *storage.Tx) *Kept {
 
 fn (db *Database) put_kept(tx *storage.Tx, k *Kept) void {
 	if tx.is_writable {
-		atomic.store(&db.kept[lanes], k, atomic.release)
+		atomic.store(&db.kept[lanes].kept, k, atomic.release)
 		return
 	}
 	start := tx.lane(lanes)
 	for i := range 4 {
 		slot := (start + i) & (lanes - 1)
-		if atomic.compare_and_swap(&db.kept[slot], nil, k, atomic.release, atomic.relaxed) {
+		if atomic.compare_and_swap(&db.kept[slot].kept, nil, k, atomic.release, atomic.relaxed) {
 			return
 		}
 	}
-	atomic.store(&db.kept[start], k, atomic.release)
+	atomic.store(&db.kept[start].kept, k, atomic.release)
 }
 
 pub fn (x *Txn) rollback() void {
@@ -215,6 +222,9 @@ fn (x *Txn) leave_kept() void {
 		k.params[i] = .null
 	}
 	for _, r := range k.runs {
+		if r.tx == nil {
+			continue
+		}
 		r.set_tx(nil)
 		for i := range len(r.out_row) {
 			r.out_row[i] = .null
@@ -298,8 +308,8 @@ fn (x *Txn) check_deferred() error {
 			continue
 		}
 		for _, fk := range t.foreign_keys {
-			if fk.name == c.fk.name && len(fk.columns) == len(c.values) {
-				try run.verify_key(KeyCheck{fk: fk, values: c.values})
+			if fk.name == c.fk.name && len(fk.columns) == c.len() {
+				try run.verify_key(KeyCheck{fk: fk, has_one: c.has_one, one: c.one, values: c.values})
 			}
 		}
 	}
@@ -370,8 +380,16 @@ pub fn (x *Txn) give_back(r *Run) void {
 	r.schema = nil
 	r.now = 0
 	r.has_sequence = false
-	if r.checks != nil || r.checked != nil || r.actions != nil {
-		r.checks = nil
+	if len(r.checks) > 0 {
+		for i := range len(r.checks) {
+			r.checks[i] = {}
+		}
+		r.checks = r.checks[:0]
+		if cap(r.checks) > 32 {
+			r.checks = nil
+		}
+	}
+	if r.checked != nil || r.actions != nil {
 		r.checked = nil
 		r.actions = nil
 	}
@@ -581,9 +599,9 @@ pub fn (x *Txn) execute_one(p *Prepared, run *Run, params []types.Value, out *Ro
 	return x.execute_run(p, run, params, out, true, false, true)
 }
 
-// Like execute, borrowing Kept.rows if available.
-pub fn (x *Txn) execute_borrowed(p *Prepared, params []types.Value, out *Rows, is_borrowed bool) error {
-	err := x.execute_run(p, nil, params, out, false, is_borrowed, false)
+// Like execute, borrowing Kept.rows if available, with an optional cached Run.
+pub fn (x *Txn) execute_borrowed(p *Prepared, run *Run, params []types.Value, out *Rows, is_borrowed bool) error {
+	err := x.execute_run(p, run, params, out, false, is_borrowed, false)
 	if err != nil && is_borrowed && x.kept != nil {
 		x.kept.rows_busy = false
 		out.is_borrowed = false

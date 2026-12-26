@@ -6,6 +6,16 @@ const few_entries i64 = 24
 // are in. Goes from the highest bits that differ to the lowest, a few at a time: first
 // it counts how many entries each part gets, and then moves them there.
 fn sort_entries(rows []SortEntry) void {
+	sort_entries_range(rows, 0, len(rows))
+}
+
+// Like sort_entries, but only guarantees exact ordering for entries in [want_low, want_high).
+// Entries before want_low are <= all entries in [want_low, want_high), and entries from
+// want_high on are >= all entries in [want_low, want_high).
+fn sort_entries_range(rows []SortEntry, want_low i64, want_high i64) void {
+	if want_low >= want_high || want_high <= 0 || want_low >= len(rows) {
+		return
+	}
 	if len(rows) <= few_entries {
 		insert_entries(rows)
 		return
@@ -28,6 +38,9 @@ fn sort_entries(rows []SortEntry) void {
 	differ := prefixes
 	if by_place {
 		differ = places
+		// Keep the whole equal-prefix run in place order so tie-breaking stays stable.
+		want_low = 0
+		want_high = len(rows)
 	}
 	// Many parts are not worth it for few entries.
 	bits := u64(8)
@@ -71,10 +84,19 @@ fn sort_entries(rows []SortEntry) void {
 	}
 	start := 0
 	for i := range parts {
-		if ends[i] - start > 1 {
-			sort_entries(rows[start:ends[i]])
+		end := ends[i]
+		if end - start > 1 && end > want_low && start < want_high {
+			lo := want_low - start
+			if lo < 0 {
+				lo = 0
+			}
+			hi := want_high - start
+			if hi > end - start {
+				hi = end - start
+			}
+			sort_entries_range(rows[start:end], lo, hi)
 		}
-		start = ends[i]
+		start = end
 	}
 }
 

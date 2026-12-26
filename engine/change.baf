@@ -266,6 +266,15 @@ fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Exp
 			}
 		}
 		p.can_direct = p.is_single && !p.changes_pk && len(p.affected_indexes) == 0 && len(p.core.filters) == 0 && len(p.core.levels[0].other_filters) == 0 && len(t.checks) == 0
+	} else {
+		can_direct := len(p.core.levels) == 1 && p.core.levels[0].access.is_point && len(p.core.filters) == 0 && len(p.core.levels[0].other_filters) == 0 && len(returning) == 0 && len(t.referenced_by) == 0
+		for _, index := range t.indexes {
+			if index.where != nil {
+				can_direct = false
+				break
+			}
+		}
+		p.can_direct = can_direct
 	}
 	nodes, columns := try b.returning(t, alias, returning)
 	p.returning = nodes
@@ -483,7 +492,7 @@ fn (r *Run) update_rows_with(t *Table, changes []RowChange, indexes []*Index, ch
 					continue
 				}
 				before := r.entry_key(index, c.old, r.row_key(t, c.old))
-				if (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
+				if index.where != nil && (try index.covers_row(r, c.row)) && bytes.compare(before, entry_key(index, c.row, t.row_key(c.row))) == 0 {
 					continue
 				}
 				_ = try storage.remove(r.tx, index.root, before)
@@ -504,12 +513,14 @@ fn (r *Run) update_rows_with(t *Table, changes []RowChange, indexes []*Index, ch
 				continue
 			}
 			entry := r.entry_key(index, c.row, new_key)
-			_, is_there := try storage.get(r.tx, index.root, entry)
-			if is_there {
-				continue
-			}
-			if index.is_unique && (try r.find_same(t, index, c.row)) != nil {
-				return unique_error(t, index, c.row)
+			if index.is_unique || index.where != nil {
+				_, is_there := try storage.get(r.tx, index.root, entry)
+				if is_there {
+					continue
+				}
+				if index.is_unique && (try r.find_same(t, index, c.row)) != nil {
+					return unique_error(t, index, c.row)
+				}
 			}
 			try storage.put(r.tx, index.root, entry, nil)
 		}
@@ -555,10 +566,30 @@ fn (r *Run) delete_by_key(t *Table, x *CoreRun, out *Rows) error {
 	}
 	// One tree after the other, so that its pages stay in the cache of the processor.
 	step := len(t.indexes) + 1
+	row_count := len(ends) / step
+	var order []i64
 	for tree := range step {
 		root := t.root
 		if tree > 0 {
 			root = t.indexes[tree - 1].root
+		}
+		if tree > 0 && row_count > 64 {
+			if len(order) < row_count {
+				order = make([]i64, row_count)
+			}
+			for j := range row_count {
+				order[j] = j * step + tree
+			}
+			slices.sort_func(order[:row_count], (a, b i64) => {
+				as := ends[a - 1]
+				bs := ends[b - 1]
+				return bytes.compare(keys[as:ends[a]], keys[bs:ends[b]])
+			})
+			for j := range row_count {
+				i := order[j]
+				_ = try storage.remove(r.tx, root, keys[ends[i - 1]:ends[i]])
+			}
+			continue
 		}
 		for i := tree; i < len(ends); i += step {
 			start := 0
@@ -578,9 +609,10 @@ fn (r *Run) delete_by_key(t *Table, x *CoreRun, out *Rows) error {
 
 // A key that must have a parent, unless no child refers to it any more.
 type KeyCheck struct {
-	fk     *ForeignKey
-	values []types.Value
-	text   str
+	fk      *ForeignKey
+	has_one bool
+	one     types.Value
+	values  []types.Value
 }
 
 // What happens to the children of a parent whose key went away or changed.
@@ -607,14 +639,84 @@ fn same_values(a []types.Value, b []types.Value) bool {
 	return true
 }
 
-fn (r *Run) add_check(fk *ForeignKey, values []types.Value) void {
-	text := strconv.itoa(i64(fk.child.id)) + "/" + fk.name + "/" + row_text(values)
-	if r.checked == nil {
-		r.checked = make(map[str]bool)
+fn (c *KeyCheck) len() i64 {
+	if c.has_one {
+		return 1
 	}
+	return len(c.values)
+}
+
+fn (c *KeyCheck) at(i i64) types.Value {
+	if c.has_one {
+		return c.one
+	}
+	return c.values[i]
+}
+
+fn (c *KeyCheck) slice() []types.Value {
+	if c.has_one {
+		return []types.Value{c.one}
+	}
+	return c.values
+}
+
+fn check_key_text(fk *ForeignKey, c *KeyCheck) str {
+	if c.has_one {
+		return strconv.itoa(i64(fk.child.id)) + "/" + fk.name + "/" + str(types.append_group_key(make([]u8, 0, 12), c.one))
+	}
+	return strconv.itoa(i64(fk.child.id)) + "/" + fk.name + "/" + row_text(c.values)
+}
+
+fn (r *Run) add_check_one(fk *ForeignKey, v types.Value) void {
+	if r.checked == nil {
+		for i := range len(r.checks) {
+			c := &r.checks[i]
+			if c.fk == fk && c.has_one && types.compare(c.one, v) == 0 {
+				return
+			}
+		}
+		if len(r.checks) < 4 {
+			r.checks = append(r.checks, KeyCheck{fk: fk, has_one: true, one: v})
+			return
+		}
+		r.checked = make(map[str]bool)
+		for i := range len(r.checks) {
+			r.checked[check_key_text(r.checks[i].fk, &r.checks[i])] = true
+		}
+	}
+	c := KeyCheck{fk: fk, has_one: true, one: v}
+	text := check_key_text(fk, &c)
 	if !(r.checked[text] or false) {
 		r.checked[text] = true
-		r.checks = append(r.checks, KeyCheck{fk: fk, values: values, text: text})
+		r.checks = append(r.checks, c)
+	}
+}
+
+fn (r *Run) add_check(fk *ForeignKey, values []types.Value) void {
+	if len(values) == 1 {
+		r.add_check_one(fk, values[0])
+		return
+	}
+	if r.checked == nil {
+		for i := range len(r.checks) {
+			c := &r.checks[i]
+			if c.fk == fk && !c.has_one && same_values(c.values, values) {
+				return
+			}
+		}
+		if len(r.checks) < 4 {
+			r.checks = append(r.checks, KeyCheck{fk: fk, values: values})
+			return
+		}
+		r.checked = make(map[str]bool)
+		for i := range len(r.checks) {
+			r.checked[check_key_text(r.checks[i].fk, &r.checks[i])] = true
+		}
+	}
+	text := strconv.itoa(i64(fk.child.id)) + "/" + fk.name + "/" + row_text(values)
+	if !(r.checked[text] or false) {
+		r.checked[text] = true
+		r.checks = append(r.checks, KeyCheck{fk: fk, values: values})
 	}
 }
 
@@ -624,9 +726,13 @@ fn (r *Run) note_child(t *Table, row []types.Value, old []types.Value) void {
 		if has_null(row, fk.columns) {
 			continue
 		}
-		values := pick(row, fk.columns)
-		if old == nil || !same_values(values, pick(old, fk.columns)) {
-			r.add_check(fk, values)
+		if old != nil && is_same_in(old, row, fk.columns) {
+			continue
+		}
+		if len(fk.columns) == 1 {
+			r.add_check_one(fk, row[fk.columns[0]])
+		} else {
+			r.add_check(fk, pick(row, fk.columns))
 		}
 	}
 }
@@ -637,20 +743,23 @@ fn (r *Run) note_parent(t *Table, old []types.Value, row []types.Value) void {
 		if has_null(old, fk.parent_columns) {
 			continue
 		}
-		values := pick(old, fk.parent_columns)
 		action := fk.def.on_delete
-		var fresh []types.Value
 		if row != nil {
-			fresh = pick(row, fk.parent_columns)
-			if same_values(values, fresh) {
+			if is_same_in(old, row, fk.parent_columns) {
 				continue
 			}
 			action = fk.def.on_update
 		}
 		if action == .cascade || action == .set_null {
-			r.actions = append(r.actions, KeyAction{fk: fk, old: values, fresh: fresh})
+			var fresh []types.Value
+			if row != nil {
+				fresh = pick(row, fk.parent_columns)
+			}
+			r.actions = append(r.actions, KeyAction{fk: fk, old: pick(old, fk.parent_columns), fresh: fresh})
+		} else if len(fk.parent_columns) == 1 {
+			r.add_check_one(fk, old[fk.parent_columns[0]])
 		} else {
-			r.add_check(fk, values)
+			r.add_check(fk, pick(old, fk.parent_columns))
 		}
 	}
 }
@@ -732,19 +841,27 @@ fn (r *Run) find_children(fk *ForeignKey, keys map[str][]types.Value, only_one b
 	return out, nil
 }
 
-fn (r *Run) has_parent(fk *ForeignKey, values []types.Value) (bool, error) {
+fn (r *Run) has_parent(fk *ForeignKey, c *KeyCheck) (bool, error) {
 	columns := fk.parent.primary_key
 	if fk.target != nil {
 		columns = fk.target.columns
 	}
-	key := []u8{}
-	for _, c := range columns {
-		for i, p := range fk.parent_columns {
-			if p == c {
-				key = types.append_key(key, values[i])
+	if cap(r.entry) < 32 {
+		r.entry = make([]u8, 0, 32)
+	}
+	key := r.entry[:0]
+	if c.has_one {
+		key = types.append_key(key, c.one)
+	} else {
+		for _, col := range columns {
+			for i, p := range fk.parent_columns {
+				if p == col {
+					key = types.append_key(key, c.values[i])
+				}
 			}
 		}
 	}
+	r.entry = key
 	if fk.target != nil {
 		return (try r.find_entry(fk.target, key)) != nil, nil
 	}
@@ -757,15 +874,16 @@ fn (r *Run) verify_key(c KeyCheck) error {
 	if fk.problem != "" {
 		return dberr.new(.schema, fk.problem)
 	}
-	if try r.has_parent(fk, c.values) {
+	if try r.has_parent(fk, &c) {
 		return nil
 	}
-	children := try r.find_children(fk, map[str][]types.Value{row_text(c.values): c.values}, true)
+	vals := c.slice()
+	children := try r.find_children(fk, map[str][]types.Value{row_text(vals): vals}, true)
 	if len(children) == 0 {
 		return nil
 	}
 	values := ""
-	for i, v := range c.values {
+	for i, v := range vals {
 		if i > 0 {
 			values += ", "
 		}
@@ -826,7 +944,10 @@ fn (r *Run) settle(txn *Txn) error {
 			try r.verify_key(c)
 		}
 	}
-	r.checks = nil
+	for i := range len(r.checks) {
+		r.checks[i] = {}
+	}
+	r.checks = r.checks[:0]
 	r.checked = nil
 	return nil
 }
@@ -1062,9 +1183,57 @@ fn (r *Run) direct_update(p *ChangePlan, out *Rows) error {
 	return nil
 }
 
+fn (r *Run) direct_delete(p *ChangePlan, out *Rows) error {
+	t := p.table
+	if cap(r.key) < 32 {
+		r.key = make([]u8, 0, 32)
+	}
+	r.frame = Frame{run: r}
+	key, ok := try encode_point(r.key, t, &p.core.levels[0].access, &r.frame)
+	r.key = key
+	if !ok {
+		return nil
+	}
+	if len(t.indexes) == 0 {
+		if try storage.remove(r.tx, t.root, key) {
+			out.affected = 1
+		}
+		return nil
+	}
+	b, found := try storage.get(r.tx, t.root, key)
+	if !found {
+		return nil
+	}
+	if len(r.row) != len(t.columns) {
+		r.row = make([]types.Value, len(t.columns))
+	}
+	if r.reader == nil {
+		wanted := make([]bool, len(t.columns))
+		for _, index := range t.indexes {
+			for _, c := range index.columns {
+				wanted[c] = true
+			}
+		}
+		r.reader = types.new_row_reader(t.primary_key, t.is_key, wanted, r.row)
+	}
+	n := try r.reader.read_single(key, b)
+	if hint.unlikely(n < len(t.columns)) {
+		try t.fill_missing(n, r.row)
+	}
+	_ = try storage.remove(r.tx, t.root, key)
+	for _, index := range t.indexes {
+		_ = try storage.remove(r.tx, index.root, r.entry_key(index, r.row, key))
+	}
+	out.affected = 1
+	return nil
+}
+
 fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	t := p.table
 	if p.can_direct {
+		if p.is_delete {
+			return r.direct_delete(p, out)
+		}
 		return r.direct_update(p, out)
 	}
 	if p.is_delete && len(p.core.levels[0].filters) == 0 && len(p.core.filters) == 0 && len(p.returning) == 0 && len(t.referenced_by) == 0 {

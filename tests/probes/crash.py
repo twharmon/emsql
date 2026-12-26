@@ -10,8 +10,9 @@ def run(seed, tools):
     r = random.Random(seed)
     path, before = tools.path(f"crash{seed}.db"), tools.path(f"crash{seed}-before.db")
     remove(path, before)
+    mode = ["normal"] if seed % 2 else []
     for kill in range(1, KILLS + 1):
-        writer = subprocess.Popen([tools.crash, "write", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        writer = subprocess.Popen([tools.crash, "write", path, *mode], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         time.sleep(0.01 + r.random() * 0.4)
         writer.kill()
         out, err = writer.communicate()

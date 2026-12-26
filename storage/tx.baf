@@ -33,9 +33,10 @@ pub type Tx struct {
 // Changes is what only a write transaction needs. It is apart from Tx, so that
 // read transactions need less memory.
 type Changes struct {
-	// Small transactions (up to 8 dirty pages) stay inline without allocating a table.
-	small_dirty [8]Recent
-	small_objs  [8]Dirty
+	// Small transactions (up to 16 dirty pages) stay inline without allocating a table.
+	small_nos   [16]u32
+	small_ptrs  [16]*Dirty
+	small_objs  [16]Dirty
 	small_count i64
 	small_used  i64
 	// Larger transactions use direct chunks of 256 pages for O(1) lookup without hashing,
@@ -60,6 +61,9 @@ type Changes struct {
 	// Rightmost leaf of a tree for O(1) ascending inserts. Cleared on any structural change.
 	append_root u32
 	append_leaf u32
+	// Last leaf of a tree for fast sequential removes without full descent.
+	del_root    u32
+	del_leaf    u32
 	cell        []u8
 	scratch     []u8 // a page
 	both        []u8 // two pages
@@ -75,11 +79,6 @@ type Upper struct {
 }
 
 const max_upper i64 = 64
-
-type Recent struct {
-	no   u32
-	page *Dirty
-}
 
 type DirtyChunk struct {
 	pages [dirty_chunk]*Dirty
@@ -213,6 +212,7 @@ pub fn (p *Pager) begin_write_into(tx *Tx) error {
 	ch.is_alone = false
 	ch.path_root = 0
 	ch.append_root = 0
+	ch.del_root = 0
 	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: ch}
 	tx.take_snapshot()
 	tx.changes.saved_meta = tx.meta
@@ -271,7 +271,8 @@ fn (tx *Tx) finish() void {
 
 fn (c *Changes) reset_for_reuse() void {
 	for i := range c.small_count {
-		c.small_dirty[i] = {}
+		c.small_nos[i] = 0
+		c.small_ptrs[i] = nil
 	}
 	for i := range c.small_used {
 		c.small_objs[i] = {}
@@ -292,10 +293,16 @@ fn (c *Changes) reset_for_reuse() void {
 	if cap(c.saved) > 1 << 16 {
 		c.saved = nil
 	}
-	c.spare = nil
+	if len(c.spare) > 16 {
+		for i := 16; i < len(c.spare); i++ {
+			c.spare[i] = nil
+		}
+		c.spare = c.spare[:16]
+	}
 	c.path = c.path[:0]
 	c.path_root = 0
 	c.append_root = 0
+	c.del_root = 0
 	c.path_key = c.path_key[:0]
 	c.cells = nil
 	c.scratch = nil
@@ -326,16 +333,24 @@ pub fn (tx *Tx) commit() error {
 	pages := p.commit_pages[:0]
 	if c.chunks == nil && c.dirty_map == nil {
 		for i := range c.small_count {
-			no := c.small_dirty[i].no
+			no := c.small_nos[i]
 			if no <= tx.meta.page_count {
+				d := c.small_ptrs[i]
+				// Insertion sort directly into numbers/pages (<= 16 entries).
+				pos := len(numbers)
 				numbers = append(numbers, no)
+				pages = append(pages, d.data)
+				for pos > 0 && numbers[pos - 1] > no {
+					numbers[pos] = numbers[pos - 1]
+					pages[pos] = pages[pos - 1]
+					pos--
+				}
+				numbers[pos] = no
+				pages[pos] = d.data
 			}
 		}
-		slices.sort(numbers)
-		for _, no := range numbers {
-			d := tx.find_dirty(no)
-			seal_page(p.crc, d.data, no)
-			pages = append(pages, d.data)
+		for i, no := range numbers {
+			seal_page(p.crc, pages[i], no)
 		}
 	} else {
 		for ci, blk := range c.chunks {
@@ -397,6 +412,22 @@ pub fn (tx *Tx) commit() error {
 	for i := range len(pages) {
 		pages[i] = nil
 	}
+	if p.wants_checkpoint {
+		p.wants_checkpoint = false
+		s := p.state.load()
+		target := p.checkpoint_target(s, i64(s.frames) * (p.page_size + frame_header) > p.opts.max_wal_bytes, time.monotonic_now())
+		if target > s.backfilled {
+			// Later commits only append to these, and nothing shortens them before
+			// the checkpoint is over. Pin versions <= target so copy_aside hits cache.
+			frame_pages := p.frame_pages
+			frame_ends := p.frame_ends
+			atomic.store(&p.cache.aside_target, target, atomic.release)
+			p.gate.release()
+			p.checkpoint_aside(s, target, frame_pages, frame_ends)
+			return err
+		}
+		p.aside.finish()
+	}
 	p.gate.release()
 	return err
 }
@@ -433,6 +464,7 @@ pub fn (tx *Tx) begin_statement() void {
 // Reverts all changes since `begin_statement`.
 pub fn (tx *Tx) undo_statement() void {
 	tx.changes.append_root = 0
+	tx.changes.del_root = 0
 	for i := len(tx.changes.undo) - 1; i >= 0; i-- {
 		u := tx.changes.undo[i]
 		if u.prev == nil {
@@ -506,6 +538,9 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	if no == tx.changes.append_leaf {
 		tx.changes.append_root = 0
 	}
+	if no == tx.changes.del_leaf {
+		tx.changes.del_root = 0
+	}
 	d := tx.find_dirty(no)
 	if d != nil {
 		if d.statement != tx.changes.statement {
@@ -516,8 +551,7 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 	}
 	// Others may be reading the committed page.
 	old := try tx.get(no)
-	page := make([]u8, len(old))
-	copy(page, old)
+	page := tx.copy_page(old)
 	tx.set_dirty(no, nil, page)
 	if tx.changes.dirty_count == 1 {
 		tx.changes.is_alone = !tx.pager.has_readers()
@@ -531,8 +565,11 @@ fn (tx *Tx) get_mut(no u32) ([]u8, error) {
 // Returns a page that the transaction has changed before, for a small change of
 // cell idx, or nil if the page has to be copied first or lacks the room.
 fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
-	d := tx.find_dirty(no)
-	if d == nil || get_u16(d.data, 12) - page_header - cell_count(d.data) * 2 < room {
+	return tx.prepare_cell_undo(no, tx.find_dirty(no), kind, idx, room, -1)
+}
+
+fn (tx *Tx) prepare_cell_undo(no u32, d *Dirty, kind CellChangeKind, idx i64, room i64, known_size i64) []u8 {
+	if d == nil || room > 0 && get_u16(d.data, 12) - page_header - cell_count(d.data) * 2 < room {
 		return nil
 	}
 	tx.changes.path_root = 0
@@ -552,7 +589,11 @@ fn (tx *Tx) get_for_cell(no u32, kind CellChangeKind, idx i64, room i64) []u8 {
 		}
 		if kind == .overwritten {
 			change.saved = len(tx.changes.saved)
-			change.size = cell_size(d.data, change.at)
+			if known_size >= 0 {
+				change.size = known_size
+			} else {
+				change.size = cell_size(d.data, change.at)
+			}
 			tx.changes.saved = append(tx.changes.saved, ...d.data[change.at:change.at + change.size])
 		}
 		tx.changes.undo = append(tx.changes.undo, Undo{no: no, prev: d, small: change})
@@ -612,25 +653,29 @@ fn (tx *Tx) put_dirty(no u32, d *Dirty) void {
 	c := tx.changes
 	if c.chunks == nil && c.dirty_map == nil {
 		for i := range c.small_count {
-			if c.small_dirty[i].no == no {
-				c.small_dirty[i].page = d
+			if c.small_nos[i] == no {
+				c.small_ptrs[i] = d
 				return
 			}
 		}
-		if c.small_count < len(c.small_dirty) {
-			c.small_dirty[c.small_count] = Recent{no: no, page: d}
+		if c.small_count < len(c.small_nos) {
+			c.small_nos[c.small_count] = no
+			c.small_ptrs[c.small_count] = d
 			c.small_count++
 			c.dirty_count++
 			return
 		}
 		// Promote inline entries to chunked table.
 		c.chunks = make([]*DirtyChunk, 4)
-		prev := c.small_dirty
+		prev_nos := c.small_nos
+		prev_ptrs := c.small_ptrs
 		count := c.small_count
 		c.small_count = 0
 		c.dirty_count = 0
 		for i := range count {
-			tx.put_dirty(prev[i].no, prev[i].page)
+			c.small_nos[i] = 0
+			c.small_ptrs[i] = nil
+			tx.put_dirty(prev_nos[i], prev_ptrs[i])
 		}
 	}
 	chunk := i64(no >> dirty_shift)
@@ -672,10 +717,12 @@ fn (tx *Tx) del_dirty(no u32) void {
 	c := tx.changes
 	if c.chunks == nil && c.dirty_map == nil {
 		for i := range c.small_count {
-			if c.small_dirty[i].no == no {
+			if c.small_nos[i] == no {
 				c.small_count--
-				c.small_dirty[i] = c.small_dirty[c.small_count]
-				c.small_dirty[c.small_count] = {}
+				c.small_nos[i] = c.small_nos[c.small_count]
+				c.small_ptrs[i] = c.small_ptrs[c.small_count]
+				c.small_nos[c.small_count] = 0
+				c.small_ptrs[c.small_count] = nil
 				c.dirty_count--
 				return
 			}
@@ -704,8 +751,8 @@ fn (tx *Tx) find_dirty(no u32) *Dirty {
 	c := tx.changes
 	if c.chunks == nil && c.dirty_map == nil {
 		for i := range c.small_count {
-			if c.small_dirty[i].no == no {
-				return c.small_dirty[i].page
+			if c.small_nos[i] == no {
+				return c.small_ptrs[i]
 			}
 		}
 		return nil
@@ -728,6 +775,9 @@ fn (tx *Tx) forget(no u32) void {
 	tx.changes.path_root = 0
 	if no == tx.changes.append_leaf {
 		tx.changes.append_root = 0
+	}
+	if no == tx.changes.del_leaf {
+		tx.changes.del_root = 0
 	}
 	if tx.upper != nil {
 		tx.upper[i64(no) & (max_upper - 1)] = {}
@@ -776,6 +826,7 @@ fn (tx *Tx) alloc(kind u8) (u32, []u8, error) {
 
 fn (tx *Tx) free(no u32) error {
 	tx.changes.append_root = 0
+	tx.changes.del_root = 0
 	d := tx.find_dirty(no)
 	head := tx.meta.free_head
 	tx.meta.free_count++

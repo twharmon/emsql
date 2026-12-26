@@ -328,6 +328,21 @@ fn eval_compare(c *Compute, f *Frame) (types.Value, error) {
 	if at := slot_of(c.left); at >= 0 {
 		switch f.regs[at] {
 		case .integer(x):
+			switch c.right.op {
+			case .constant(cv):
+				switch cv {
+				case .integer(y):
+					return .boolean(decide(c.op, order(x, y))), nil
+				default:
+				}
+			case .param(idx):
+				switch f.run.params[idx] {
+				case .integer(y):
+					return .boolean(decide(c.op, order(x, y))), nil
+				default:
+				}
+			default:
+			}
 			b := try eval(c.right, f)
 			switch b {
 			case .integer(y):
@@ -339,6 +354,19 @@ fn eval_compare(c *Compute, f *Frame) (types.Value, error) {
 		}
 	}
 	a := try eval(c.left, f)
+	switch a {
+	case .integer(x):
+		switch c.right.op {
+		case .constant(cv):
+			switch cv {
+			case .integer(y):
+				return .boolean(decide(c.op, order(x, y))), nil
+			default:
+			}
+		default:
+		}
+	default:
+	}
 	b := try eval(c.right, f)
 	return compare_values(c.op, a, b)
 }
@@ -349,6 +377,21 @@ fn eval_arith(c *Compute, f *Frame) (types.Value, error) {
 	if at := slot_of(c.left); at >= 0 {
 		switch f.regs[at] {
 		case .integer(x):
+			switch c.right.op {
+			case .constant(cv):
+				switch cv {
+				case .integer(y):
+					return integer_arithmetic(c.op, x, y)
+				default:
+				}
+			case .param(idx):
+				switch f.run.params[idx] {
+				case .integer(y):
+					return integer_arithmetic(c.op, x, y)
+				default:
+				}
+			default:
+			}
 			b := try eval(c.right, f)
 			switch b {
 			case .integer(y):

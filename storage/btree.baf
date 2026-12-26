@@ -267,7 +267,11 @@ type Needle struct {
 }
 
 fn new_needle(key []u8) Needle {
-	return Needle{key: key, first: number_at(key, 0, len(key)), second: number_at(key, 8, len(key) - 8)}
+	var second u64
+	if len(key) > 8 {
+		second = number_at(key, 8, len(key) - 8)
+	}
+	return Needle{key: key, first: number_at(key, 0, len(key)), second: second}
 }
 
 // Returns the 8 bytes at a position as a number that sorts like them. Only size
@@ -486,12 +490,15 @@ pub fn create_tree(tx *Tx) (u32, error) {
 pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
 	if tx.is_writable && !tx.is_done {
 		// Whoever looks for a key is likely to change it next, which needs the path.
-		path, found := try descend(tx, root, key, true)
+		path, page, found := try descend(tx, root, key, true)
 		if !found {
 			return nil, false, nil
 		}
 		leaf := path[len(path) - 1]
-		return try cell_value(tx, try tx.get(leaf.no), leaf.idx), true, nil
+		if page == nil {
+			page = try tx.get(leaf.no)
+		}
+		return try cell_value(tx, page, leaf.idx), true, nil
 	}
 	needle := new_needle(key)
 	page := try find_leaf(tx, root, &needle)
@@ -792,11 +799,11 @@ pub fn has_near(tx *Tx, root u32, key []u8, f *Finger) (bool, error) {
 
 // Finds the leaf for key. The last step is the position there. The path is valid
 // until the next call. With keeps_path, that returns the same path if it is for the
-// same key and nothing changed since.
-fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
+// same key and nothing changed since (in which case leaf_page is nil).
+fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, []u8, bool, error) {
 	c := tx.changes
 	if c.path_root == root && bytes.compare(c.path_key, key) == 0 {
-		return c.path, c.path_found, nil
+		return c.path, nil, c.path_found, nil
 	}
 	c.path_root = 0
 	tx.lookups++
@@ -806,7 +813,7 @@ fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
 	is_rightmost := true
 	for {
 		if len(path) > max_depth {
-			return nil, false, has_loop()
+			return nil, nil, false, has_loop()
 		}
 		page := try tx.tree_page(no)
 		if page[8] == type_leaf {
@@ -821,7 +828,7 @@ fn descend(tx *Tx, root u32, key []u8, keeps_path bool) ([]Step, bool, error) {
 				c.append_root = root
 				c.append_leaf = no
 			}
-			return path, found, nil
+			return path, page, found, nil
 		}
 		i := search_interior(page, &needle)
 		is_rightmost = is_rightmost && i == cell_count(page)
@@ -843,6 +850,7 @@ pub fn add(tx *Tx, root u32, key []u8, value []u8) (bool, error) {
 }
 
 fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
+	tx.changes.del_root = 0
 	if len(key) > max_key(tx.pager.page_size) {
 		return false, dberr.new(.too_big, "a key of " + strconv.itoa(len(key)) + " bytes is too long for an index or primary key; the limit is " + strconv.itoa(max_key(tx.pager.page_size)))
 	}
@@ -857,7 +865,7 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 				last_size, last_at := read_size(d.data, cell_at(d.data, n - 1))
 				if bytes.compare(d.data[last_at:last_at + last_size], key) < 0 {
 					cell_sz := size_of_size(len(key)) + len(key) + size_of_size(len(value)) + len(value)
-					if page := tx.get_for_cell(leaf_no, .inserted, n, cell_sz + 2); page != nil {
+					if page := tx.prepare_cell_undo(leaf_no, d, .inserted, n, cell_sz + 2, -1); page != nil {
 						top := get_u16(page, 12) - cell_sz
 						at := write_size(page, top, len(key))
 						copy(page[at:], key)
@@ -872,13 +880,19 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 			}
 		}
 	}
-	path, found := try descend(tx, root, key, false)
+	path, leaf_page, found := try descend(tx, root, key, false)
 	leaf := path[len(path) - 1]
 	if found {
 		if only_new {
 			return false, nil
 		}
-		now := try tx.get(leaf.no)
+		d := tx.find_dirty(leaf.no)
+		now := leaf_page
+		if d != nil {
+			now = d.data
+		} else if now == nil {
+			now = try tx.get(leaf.no)
+		}
 		at := cell_at(now, leaf.idx)
 		v := value_at(now, at)
 		if v.local == v.size && local_size(tx.pager.page_size, len(key), len(value)) == len(value) {
@@ -886,7 +900,7 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 			key_head := size_of_size(len(key)) + len(key)
 			spare := old_size - key_head - size_of_size(len(value)) - len(value)
 			if spare >= 0 {
-				page := tx.get_for_cell(leaf.no, .overwritten, leaf.idx, 0)
+				page := tx.prepare_cell_undo(leaf.no, d, .overwritten, leaf.idx, 0, old_size)
 				if page == nil {
 					page = try tx.get_mut(leaf.no)
 				}
@@ -899,7 +913,7 @@ fn store(tx *Tx, root u32, key []u8, value []u8, only_new bool) (bool, error) {
 				return true, nil
 			}
 			cell := try make_leaf_cell(tx, key, value)
-			page := tx.get_for_cell(leaf.no, .replaced, leaf.idx, len(cell))
+			page := tx.prepare_cell_undo(leaf.no, d, .replaced, leaf.idx, len(cell), -1)
 			if page != nil {
 				replace_cell(page, leaf.idx, cell)
 				return true, nil
@@ -1079,11 +1093,14 @@ fn middle_of(cells [][]u8, total i64) i64 {
 // Replaces the cells of a page.
 fn (tx *Tx) fill_page(page []u8, cells [][]u8) void {
 	init_page(page, page[8])
+	top := len(page)
 	for i, cell := range cells {
-		tx.insert_cell(page, i, cell) or {
-			panic("storage: a divided page is too full")
-		}
+		top -= len(cell)
+		copy(page[top:], cell)
+		put_u16(page, page_header + i * 2, top)
 	}
+	put_u16(page, 12, top)
+	put_u16(page, 10, len(cells))
 }
 
 // Divides the cells of page and the new one at position idx between page and
@@ -1143,13 +1160,53 @@ fn shortest_separator(low []u8, high []u8) []u8 {
 // Removes key and returns whether it was there.
 pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
 	tx.changes.append_root = 0
-	path, found := try descend(tx, root, key, false)
+	if tx.changes.del_root == root {
+		leaf_no := tx.changes.del_leaf
+		if d := tx.find_dirty(leaf_no); d != nil {
+			n := cell_count(d.data)
+			if n > 1 {
+				needle := new_needle(key)
+				s0, at0 := read_size(d.data, cell_at(d.data, 0))
+				s1, at1 := read_size(d.data, cell_at(d.data, n - 1))
+				if needle.compare(d.data, at0, s0) <= 0 && needle.compare(d.data, at1, s1) >= 0 {
+					idx, found := search_leaf(d.data, &needle)
+					if !found {
+						return false, nil
+					}
+					at := cell_at(d.data, idx)
+					v := value_at(d.data, at)
+					if v.local == v.size {
+						usable := len(d.data) - page_header
+						sz := v.end() - at
+						if free_space(d.data) + sz + 2 < usable * 3 / 4 {
+							if page := tx.prepare_cell_undo(leaf_no, d, .removed, idx, 0, -1); page != nil {
+								put_u16(page, 14, get_u16(page, 14) + sz)
+								close_place(page, idx, n)
+								put_u16(page, 10, n - 1)
+								return true, nil
+							}
+							page := try tx.get_mut(leaf_no)
+							remove_cell(page, idx)
+							tx.changes.del_root = root
+							tx.changes.del_leaf = leaf_no
+							return true, nil
+						}
+					}
+				}
+			}
+		}
+		tx.changes.del_root = 0
+	}
+	path, leaf_page, found := try descend(tx, root, key, false)
 	if !found {
 		return false, nil
 	}
 	leaf := path[len(path) - 1]
+	if leaf_page == nil {
+		leaf_page = try tx.get(leaf.no)
+	}
 	var page []u8
-	if !has_overflow(try tx.get(leaf.no), leaf.idx) {
+	if !has_overflow(leaf_page, leaf.idx) {
 		page = tx.get_for_cell(leaf.no, .removed, leaf.idx, 0)
 	}
 	if page != nil {
@@ -1159,12 +1216,20 @@ pub fn remove(tx *Tx, root u32, key []u8) (bool, error) {
 		try free_overflow(tx, page, leaf.idx)
 		remove_cell(page, leaf.idx)
 	}
+	merged := false
 	for level := len(path) - 1; level > 0; level-- {
 		if !(try merge_with_sibling(tx, path[level - 1], path[level].no)) {
 			break
 		}
+		merged = true
 	}
 	try shrink_root(tx, root)
+	if !merged && cell_count(page) > 1 {
+		tx.changes.del_root = root
+		tx.changes.del_leaf = leaf.no
+	} else {
+		tx.changes.del_root = 0
+	}
 	return true, nil
 }
 
@@ -1236,6 +1301,7 @@ fn shrink_root(tx *Tx, root u32) error {
 // Removes all keys and keeps the root page.
 pub fn clear(tx *Tx, root u32) error {
 	tx.changes.append_root = 0
+	tx.changes.del_root = 0
 	budget := new_budget()
 	try free_below(tx, root, 0, &budget)
 	page := try tx.get_mut(root)
@@ -1246,6 +1312,7 @@ pub fn clear(tx *Tx, root u32) error {
 // Removes the tree and its root page.
 pub fn drop_tree(tx *Tx, root u32) error {
 	tx.changes.append_root = 0
+	tx.changes.del_root = 0
 	budget := new_budget()
 	try free_below(tx, root, 0, &budget)
 	return tx.free(root)

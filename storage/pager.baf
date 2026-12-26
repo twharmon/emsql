@@ -68,6 +68,14 @@ pub type Pager struct {
 	sync_waiters        []*task.Channel<error> // writers waiting for pending_state to datasync
 	commit_numbers      []u32 // reusable slice for tx.commit
 	commit_pages        [][]u8 // reusable slice for tx.commit
+	frame_crc_buf       [24]u8 // reusable buffer for wal.frame_checksum
+	wal_head_buf        [wal_header]u8 // reusable buffer for wal.write_wal_header
+	ckpt_buf            []u8 // reusable buffer for checkpoint batching (one checkpoint at a time)
+	ckpt_pages          []u32 // reusable page list for write_checkpoint_range
+	ckpt_seen           []u64 // reusable bitset for write_checkpoint_range
+	wants_checkpoint    bool // whether the commit that holds the gate starts a checkpoint once it is done
+
+	aside Aside
 }
 
 // State is what a transaction starts from. It is immutable.
@@ -92,6 +100,11 @@ type Readers struct {
 }
 
 const reader_lists i64 = 64
+
+// With SyncMode.normal, checkpoints run beside commits. Once the log has this many
+// times checkpoint_pages, one holds up the commits for its last part, so that the
+// log can start over.
+const most_checkpoints_behind i64 = 4
 
 fn (p *Pager) wal_path() str {
 	return p.path + "-wal"
@@ -147,6 +160,9 @@ fn (p *Pager) close_files() void {
 	p.sync_waiters = nil
 	p.commit_numbers = nil
 	p.commit_pages = nil
+	p.ckpt_buf = nil
+	p.ckpt_pages = nil
+	p.ckpt_seen = nil
 }
 
 fn (p *Pager) lock_file() error {
@@ -261,15 +277,30 @@ fn (p *Pager) fetch(no u32, mark u32, tx *Tx) ([]u8, error) {
 	var frame u32
 	var cached *Cached
 	if s := p.cache.slot(no); s != nil {
-		if mark == 0 || atomic.load(&s.newest, atomic.acquire) == nil {
+		var v *Cached
+		if mark != 0 {
+			v = atomic.load(&s.newest, atomic.acquire)
+		}
+		if v == nil {
 			if data := atomic.load(&s.main_data, atomic.acquire); data != nil {
 				if !atomic.load(&s.main_used, atomic.relaxed) {
 					atomic.store(&s.main_used, true, atomic.relaxed)
 				}
 				return unsafe.slice_from<u8>(unsafe.ref_addr(data), p.page_size), nil
 			}
+			cached = atomic.load(&s.main, atomic.acquire)
+		} else {
+			for ; v != nil; v = atomic.load(&v.older, atomic.acquire) {
+				if v.frame <= mark {
+					frame = v.frame
+					cached = v
+					break
+				}
+			}
+			if cached == nil {
+				cached = atomic.load(&s.main, atomic.acquire)
+			}
 		}
-		frame, cached = find_in_slot(s, mark)
 	}
 	if cached != nil {
 		if data := atomic.load(&cached.data, atomic.acquire); data != nil {
@@ -366,20 +397,49 @@ fn (p *Pager) checkpoint_target(s *State, is_big bool, now i64) u32 {
 	return target
 }
 
-// Copies the latest version of each page modified in [from, target) to the database file.
-fn (p *Pager) write_checkpoint_range(from u32, target u32) (u32, error) {
-	seen := make(map[u32]bool)
-	pages := []u32{}
-	end := p.frame_ends[target - 1]
-	for i := i64(target) - 1; i >= i64(from); i-- {
-		no := p.frame_pages[i]
-		if no <= end && !(seen[no] or false) {
-			seen[no] = true
-			pages = append(pages, no)
+// Copies the latest version of each page modified in [from, target) to the database
+// file. shared is memory to use, which grows when it is too small.
+fn (p *Pager) write_checkpoint_range(from u32, target u32, frame_pages []u32, frame_ends []u32, shared *[]u8) (u32, error) {
+	pages := p.ckpt_pages[:0]
+	end := frame_ends[target - 1]
+	if end < 65536 {
+		words := i64(end >> 6) + 1
+		if len(p.ckpt_seen) < words {
+			p.ckpt_seen = make([]u64, words)
 		}
+		seen := p.ckpt_seen[:words]
+		for i := range words {
+			seen[i] = 0
+		}
+		for i := i64(target) - 1; i >= i64(from); i-- {
+			no := frame_pages[i]
+			if no <= end {
+				w := i64(no >> 6)
+				bit := u64(1) << u64(no & 63)
+				if seen[w] & bit == 0 {
+					seen[w] = seen[w] | bit
+					pages = append(pages, no)
+				}
+			}
+		}
+	} else {
+		seen := make(map[u32]bool)
+		for i := i64(target) - 1; i >= i64(from); i-- {
+			no := frame_pages[i]
+			if no <= end && !(seen[no] or false) {
+				seen[no] = true
+				pages = append(pages, no)
+			}
+		}
+	}
+	if cap(pages) <= 8192 {
+		p.ckpt_pages = pages[:0]
+	} else {
+		p.ckpt_pages = nil
 	}
 	slices.sort(pages)
 	var buf []u8
+	var run_cached [write_batch]*Cached
 	for i := 0; i < len(pages); {
 		// Batch contiguous pages into a single write_at call when there are several.
 		run_end := i + 1
@@ -409,13 +469,20 @@ fn (p *Pager) write_checkpoint_range(from u32, target u32) (u32, error) {
 			sh.mu.unlock()
 		} else {
 			need := run_len * p.page_size
-			if len(p.wal_buf) < need {
-				p.wal_buf = make([]u8, need)
+			if len(*shared) < need {
+				// Allocate directly above 256 KiB so intermediate sizes are never stranded
+				// in the runtime's large-mapping cache.
+				alloc := (write_batch + 1) * p.page_size
+				if alloc < need {
+					alloc = need
+				}
+				*shared = make([]u8, alloc)
 			}
-			out := p.wal_buf[:need]
+			out := (*shared)[:need]
 			for j := range run_len {
 				no := pages[i + j]
 				frame, cached := p.cache.find(no, target)
+				run_cached[j] = cached
 				dst := out[j * p.page_size:(j + 1) * p.page_size]
 				if known := atomic.load(&cached.data, atomic.acquire); known != nil {
 					copy(dst, unsafe.slice_from<u8>(unsafe.ref_addr(known), p.page_size))
@@ -428,16 +495,151 @@ fn (p *Pager) write_checkpoint_range(from u32, target u32) (u32, error) {
 			}
 			for j := range run_len {
 				no := pages[i + j]
-				_, cached := p.cache.find(no, target)
 				sh := p.cache.shard(no)
 				sh.mu.lock()
-				sh.set_main(sh.slot(no), cached)
+				sh.set_main(sh.slot(no), run_cached[j])
 				sh.mu.unlock()
+				run_cached[j] = nil
 			}
 		}
 		i = run_end
 	}
 	return end, nil
+}
+
+// Aside is a checkpoint that copies pages while other tasks commit. The log
+// cannot start over meanwhile, since the database file does not count as having
+// the frames until publish_aside.
+type Aside struct {
+	mu         sync.Mutex
+	is_running bool
+	// Tasks in acquire_alone. No other checkpoint starts before they had their turn.
+	waiting    i64
+	waiters    []*task.Channel<bool>
+}
+
+// Returns false if one is running already, or must not start now.
+fn (a *Aside) start() bool {
+	a.mu.lock()
+	defer a.mu.unlock()
+	if a.is_running || a.waiting > 0 {
+		return false
+	}
+	a.is_running = true
+	return true
+}
+
+fn (a *Aside) finish() void {
+	a.mu.lock()
+	a.is_running = false
+	waiters := a.waiters
+	a.waiters = nil
+	a.mu.unlock()
+	for _, ch := range waiters {
+		_, _ = ch.try_send(true)
+	}
+}
+
+// Returns a channel that gets a value when the running checkpoint ends, or nil if none runs.
+fn (a *Aside) when_finished() *task.Channel<bool> {
+	a.mu.lock()
+	defer a.mu.unlock()
+	if !a.is_running {
+		return nil
+	}
+	ch := task.channel<bool>(1)
+	a.waiters = append(a.waiters, ch)
+	return ch
+}
+
+// Copies the frames up to target to the database file while others write. The
+// caller had the gate when it took s, and p.aside.start() returned true. If this
+// fails, a later checkpoint copies the same pages again.
+fn (p *Pager) checkpoint_aside(s *State, target u32, frame_pages []u32, frame_ends []u32) void {
+	// Also if this task is canceled before it gets the gate again.
+	defer p.aside.finish()
+	defer atomic.store(&p.cache.aside_target, 0, atomic.release)
+	p.copy_aside(s, target, frame_pages, frame_ends) catch {
+		return
+	}
+	p.gate.acquire(p.opts.write_timeout_ns) catch {
+		return
+	}
+	defer p.gate.release()
+	atomic.store(&p.cache.aside_target, 0, atomic.release)
+	now := p.state.load()
+	p.state.store(&State{meta: now.meta, frames: now.frames, backfilled: target, generation: now.generation})
+	p.cache.prune_versions(target)
+	if p.broken != nil {
+		return
+	}
+	// With steady writes there is always a little more in the log. Copy that while
+	// nobody can add to it, so that the log can start over — only if no reader blocks wrapping.
+	if i64(now.frames) >= most_checkpoints_behind * p.opts.checkpoint_pages {
+		updated := p.state.load()
+		is_big := i64(updated.frames) * (p.page_size + frame_header) > p.opts.max_wal_bytes
+		if p.checkpoint_target(updated, is_big, time.monotonic_now()) == updated.frames {
+			_, _ = p.checkpoint_locked()
+		}
+	}
+}
+
+fn (p *Pager) copy_aside(s *State, target u32, frame_pages []u32, frame_ends []u32) error {
+	p.wal.datasync() catch err {
+		return io_error(err, "sync the log")
+	}
+	end := try p.write_checkpoint_range(s.backfilled, target, frame_pages, frame_ends, &p.ckpt_buf)
+	return p.finish_file(end)
+}
+
+// Cuts the database file to its number of pages, and syncs it.
+fn (p *Pager) finish_file(page_count u32) error {
+	size := p.db.size() catch err {
+		return io_error(err, "size of " + p.path)
+	}
+	if size > i64(page_count) * p.page_size {
+		p.db.truncate(i64(page_count) * p.page_size) catch err {
+			return io_error(err, "shorten " + p.path)
+		}
+	}
+	if p.opts.sync != .off {
+		p.db.datasync() catch err {
+			return io_error(err, "sync " + p.path)
+		}
+	}
+	return nil
+}
+
+// Takes the gate while no checkpoint runs aside.
+fn (p *Pager) acquire_alone() error {
+	a := &p.aside
+	a.mu.lock()
+	a.waiting++
+	a.mu.unlock()
+	defer a.stop_waiting()
+	for {
+		try p.gate.acquire(p.opts.write_timeout_ns)
+		done := a.when_finished()
+		if done == nil {
+			return nil
+		}
+		// The checkpoint needs the gate to finish.
+		p.gate.release()
+		_, err := done.recv_timeout(time.nanoseconds(p.opts.write_timeout_ns))
+		if err != nil {
+			if task.canceled() {
+				return err
+			}
+			return dberr.new(.timeout, "timed out waiting for a checkpoint")
+		}
+	}
+	return nil
+}
+
+fn (a *Aside) stop_waiting() void {
+	a.mu.lock()
+	a.waiting--
+	a.mu.unlock()
 }
 
 // Copies committed frames to the database file, as far as open read transactions
@@ -456,29 +658,17 @@ fn (p *Pager) checkpoint_locked() (bool, error) {
 			return false, io_error(err, "sync the log")
 		}
 	}
-	end := try p.write_checkpoint_range(from, target)
+	end := try p.write_checkpoint_range(from, target, p.frame_pages, p.frame_ends, &p.wal_buf)
 	// Brief readers that held an older frame often finish while we were writing;
 	// check once more before datasync so a single sync can complete the backfill.
 	if target < total {
 		next_target := p.checkpoint_target(s, is_big, time.monotonic_now())
 		if next_target > target {
-			end = try p.write_checkpoint_range(target, next_target)
+			end = try p.write_checkpoint_range(target, next_target, p.frame_pages, p.frame_ends, &p.wal_buf)
 			target = next_target
 		}
 	}
-	size := p.db.size() catch err {
-		return false, io_error(err, "size of " + p.path)
-	}
-	if size > i64(end) * p.page_size {
-		p.db.truncate(i64(end) * p.page_size) catch err {
-			return false, io_error(err, "shorten " + p.path)
-		}
-	}
-	if p.opts.sync != .off {
-		p.db.datasync() catch err {
-			return false, io_error(err, "sync " + p.path)
-		}
-	}
+	try p.finish_file(end)
 	p.state.store(&State{meta: s.meta, frames: total, backfilled: target, generation: s.generation})
 	p.cache.prune_versions(target)
 	return target == total, nil
@@ -490,7 +680,7 @@ pub fn (p *Pager) checkpoint() (bool, error) {
 	if p.opts.read_only {
 		return false, dberr.new(.read_only, "the database is open read-only")
 	}
-	try p.gate.acquire(p.opts.write_timeout_ns)
+	try p.acquire_alone()
 	defer p.gate.release()
 	if p.is_closed {
 		return false, closed_error()
@@ -520,7 +710,7 @@ fn closed_error() error {
 // Copies the log to the database file, removes it and closes the files. Fails
 // if a transaction is open.
 pub fn (p *Pager) close() error {
-	try p.gate.acquire(p.opts.write_timeout_ns)
+	try p.acquire_alone()
 	defer p.gate.release()
 	if p.is_closed {
 		return nil
