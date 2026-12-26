@@ -1,0 +1,58 @@
+import (
+	"github.com/twharmon/emsql/storage"
+	"testing"
+)
+
+fn core_plan_of(t *testing.T, x *Txn, sql_text str) *CorePlan {
+	p, err := x.prepare(sql_text)
+	if err != nil {
+		t.error(sql_text + ": " + err.error())
+		return nil
+	}
+	switch p.plan {
+	case .select(s):
+		return s.cores[0]
+	default:
+		t.error(sql_text + ": expected select plan")
+		return nil
+	}
+}
+
+fn test_guarded_count_duplicate_equalities(t *testing.T) void {
+	db, err := open_database("plan.db", storage.Options{
+		page_size: 4096,
+		cache_bytes: 1 << 20,
+		checkpoint_pages: 1000,
+		max_wal_bytes: 1 << 28,
+		max_reader_age_ns: 60000000000,
+		write_timeout_ns: 10000000000,
+		vfs: storage.new_mem_vfs(),
+	})
+	t.assert(err == nil, "open_database")
+	defer db.close()
+	x, berr := db.begin(true)
+	t.assert(berr == nil, "begin")
+	defer x.rollback()
+
+	for _, ddl := range []str{
+		"CREATE TABLE posts (id INTEGER PRIMARY KEY, published BOOLEAN NOT NULL, views INTEGER, author TEXT)",
+		"CREATE INDEX idx_posts_pub_views ON posts (published, views)",
+	} {
+		p, perr := x.prepare(ddl)
+		t.assert(perr == nil, ddl)
+		_, eerr := x.execute(p, nil)
+		t.assert(eerr == nil, ddl)
+	}
+
+	c1 := core_plan_of(t, x, "SELECT COUNT(*) AS cnt FROM posts t0 WHERE (t0.published = $1) AND ((t0.published = $2 AND t0.views >= $3))")
+	t.assert(c1 != nil && !c1.count_only && c1.guarded_count && len(c1.count_guards) == 1 && c1.count_guards[0].is_equality, "filtered duplicate equality uses guarded_count")
+
+	c2 := core_plan_of(t, x, "SELECT COUNT(*) AS cnt FROM posts t0 WHERE (t0.published = $1) AND (t0.published = $2)")
+	t.assert(c2 != nil && !c2.count_only && c2.guarded_count && len(c2.count_guards) == 1 && c2.count_guards[0].is_equality, "bare duplicate equality uses guarded_count")
+
+	c3 := core_plan_of(t, x, "SELECT COUNT(*) AS cnt FROM posts t0 WHERE (t0.published = $1 OR t0.author = $2) AND t0.published = $3 AND t0.published = $4")
+	t.assert(c3 != nil && !c3.count_only && c3.guarded_count && len(c3.count_guards) == 2 && !c3.count_guards[0].is_equality && c3.count_guards[1].is_equality, "OR plus duplicate equality uses guarded_count")
+
+	c4 := core_plan_of(t, x, "SELECT COUNT(*) AS cnt FROM posts t0 WHERE (t0.published = $1) AND (t0.published = $1)")
+	t.assert(c4 != nil && c4.count_only && !c4.guarded_count, "identical param equality deduplicates to count_only")
+}

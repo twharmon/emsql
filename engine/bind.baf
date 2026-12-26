@@ -721,8 +721,9 @@ type SelectPlan struct {
 }
 
 type ImpliedCheck struct {
-	left  *Node
-	right *Node
+	left        *Node
+	right       *Node
+	is_equality bool // true for a plain `col = val` conjunct (contradicts when left != right)
 }
 
 type CorePlan struct {
@@ -1242,8 +1243,9 @@ fn disjunct_implied(n *Node, where []*Node, skip i64, dropped []bool) bool {
 	}
 }
 
-// Drops pure top-level OR conjuncts when one of their disjuncts is already
-// guaranteed TRUE by another conjunct: (A OR B) AND A -> A.
+// Drops pure top-level conjuncts that are already guaranteed TRUE by another
+// conjunct: duplicate conjuncts (`A AND A -> A`) and pure OR conjuncts with
+// an implied disjunct (`(A OR B) AND A -> A`).
 fn prune_where(where []*Node) ([]*Node, bool) {
 	if len(where) < 2 {
 		return where, false
@@ -1251,20 +1253,34 @@ fn prune_where(where []*Node) ([]*Node, bool) {
 	var dropped []bool
 	pruned := false
 	for i, w := range where {
-		switch w.op {
-		case .any_of:
-		default:
-			continue
-		}
 		if !can_prune_expr(w) {
 			continue
 		}
-		if dropped == nil {
-			dropped = make([]bool, len(where))
+		is_any := false
+		switch w.op {
+		case .any_of:
+			is_any = true
+		default:
 		}
-		if disjunct_implied(w, where, i, dropped) {
-			dropped[i] = true
-			pruned = true
+		if is_any {
+			if dropped == nil {
+				dropped = make([]bool, len(where))
+			}
+			if disjunct_implied(w, where, i, dropped) {
+				dropped[i] = true
+				pruned = true
+			}
+		} else {
+			for j := range i {
+				if (dropped == nil || !dropped[j]) && nodes_equal(w, where[j]) {
+					if dropped == nil {
+						dropped = make([]bool, len(where))
+					}
+					dropped[i] = true
+					pruned = true
+					break
+				}
+			}
 		}
 	}
 	if !pruned {

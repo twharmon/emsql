@@ -1528,24 +1528,49 @@ fn (x *CoreRun) build_groups() error {
 		x.groups = &Groups{calls: len(g.calls)}
 	}
 	can_count := p.count_only
+	count_zero := false
 	if !can_count && p.guarded_count {
 		can_count = true
+		all_equality := true
 		for _, guard := range p.count_guards {
+			if !guard.is_equality {
+				all_equality = false
+			}
 			a := try eval(guard.left, x.frame)
 			b := try eval(guard.right, x.frame)
-			if a.is_null() || b.is_null() || !types.are_comparable(a.type_of(), b.type_of()) || types.compare(a, b) != 0 {
+			if a.is_null() || b.is_null() {
 				can_count = false
+				if guard.is_equality {
+					count_zero = true
+				}
+				continue
+			}
+			if !types.are_comparable(a.type_of(), b.type_of()) {
+				can_count = false
+				all_equality = false
 				break
 			}
+			if types.compare(a, b) != 0 {
+				can_count = false
+				if guard.is_equality {
+					count_zero = true
+				}
+			}
+		}
+		if !all_equality {
+			count_zero = false
 		}
 	}
-	if can_count {
+	if can_count || count_zero {
 		if !(try all_true(p.filters, x.frame)) {
 			return nil
 		}
 		l := p.levels[0]
 		s := &x.levels[0]
 		try s.open()
+		if count_zero {
+			return nil
+		}
 		if s.is_exact {
 			root := l.source.table.root
 			if l.access.index != nil {
