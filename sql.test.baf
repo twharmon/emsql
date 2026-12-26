@@ -276,9 +276,14 @@ fn test_count_range(t *testing.T) void {
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", Value.null, "row", true), 1600)
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", true, "missing", Value.null), 0)
 
-		// Multi-index OR union across two indexes (and PK + index) with PK deduplication.
-		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE published = $1 OR views = $2", false, 5), "MULTI-INDEX OR posts (INDEX by_pub_views (published=?), INDEX by_views (views=?))")
+		// Low-selectivity BOOLEAN OR branch falls back to sequential scan rather than multi-index OR.
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id, tag FROM posts WHERE published = $1 OR views = $2", false, 5), "SCAN posts")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE published = $1 OR views = $2", false, 5), "SCAN posts USING COVERING INDEX by_pub_views")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE published = $1 OR views = $2", true, 5), "SCAN posts USING COVERING INDEX by_pub_views")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT count(*) FROM posts WHERE published = $1 OR tag = $2", true, "row"), "SCAN posts")
+		// Selective multi-index OR (PK + index, or compound BOOLEAN+views + PK) uses MULTI-INDEX OR with PK deduplication.
 		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE id = $1 OR views = $2", 1, 5), "MULTI-INDEX OR posts (PRIMARY KEY (id=?), INDEX by_views (views=?))")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE (published = $1 AND views = $2) OR id = $3", false, 5, 1), "MULTI-INDEX OR posts (INDEX by_pub_views (published=? AND views=?), PRIMARY KEY (id=?))")
 		// published = FALSE matches 400 rows (i%5==0); views = 5 matches 20 rows (i%100==5, i%5==0 -> all 20 overlap!).
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1 OR views = $2", false, 5), 400)
 		// views = 7 matches 20 rows (none have i%5==0) -> 400 + 20 = 420 disjoint rows.
@@ -286,10 +291,11 @@ fn test_count_range(t *testing.T) void {
 		// PK + index union with overlap (id=5 has views=5) and disjoint (id=1 has views=1).
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1 OR views = $2", 5, 5), 20)
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1 OR views = $2", 1, 5), 21)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 AND views = $2) OR id = $3", false, 5, 1), 21)
 		// NULL in one OR branch still returns matches from the other branch.
-		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1 OR views = $2", Value.null, 7), 20)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1 OR views = $2", Value.null, 7), 20)
 		// Multi-index OR with extra unindexed filter on one branch + ORDER BY + LIMIT.
-		same(t, len(try query_all<i64>(tx, "SELECT id FROM posts WHERE (published = $1 AND tag = 'row') OR views = $2 ORDER BY id DESC LIMIT 15", false, 7)), 15)
+		same(t, len(try query_all<i64>(tx, "SELECT id FROM posts WHERE (id = $1 AND tag = 'row') OR views = $2 ORDER BY id DESC LIMIT 15", 1, 7)), 15)
 
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts"), 2000)
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", true), 1600)

@@ -70,6 +70,7 @@ type Condition struct {
 // Guesses for a table, as there are no statistics.
 const guess_rows f64 = 10000.0
 const guess_equal f64 = 0.01
+const guess_boolean f64 = 0.5
 const guess_range f64 = 0.3
 
 fn node_mask(n *Node, sources []*Source) u64 {
@@ -268,7 +269,11 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 		a.equal = append(a.equal, term.value)
 		a.null_ok = append(a.null_ok, term.op == .is_same)
 		a.ensures = append(a.ensures, term.node)
-		rows *= guess_equal
+		if t.columns[path[fixed]].kind == .boolean && term.op != .is_same {
+			rows *= guess_boolean
+		} else {
+			rows *= guess_equal
+		}
 		fixed++
 	}
 	is_unique := index == nil || index.is_unique
@@ -282,7 +287,14 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 				a.one_of = term.items
 				a.ensures = append(a.ensures, term.node)
 				seeks = f64(len(term.items))
-				rows *= guess_equal * seeks
+				if t.columns[path[fixed]].kind == .boolean {
+					rows *= guess_boolean * seeks
+					if rows > guess_rows {
+						rows = guess_rows
+					}
+				} else {
+					rows *= guess_equal * seeks
+				}
 				if is_unique && fixed + 1 >= key_size {
 					rows = seeks
 				}
@@ -393,7 +405,10 @@ fn choose_union(sources []*Source, i i64, conditions []Condition, placed u64, or
 		for _, d := range disjuncts {
 			bconds := conditions_of(split_all_of(d, nil), sources)
 			bc := choose_single_tree(sources, i, bconds, placed, nil, false)
-			if !bc.uses_tree {
+			// Only use multi-index OR when every branch is genuinely selective;
+			// low-selectivity branches (such as a bare BOOLEAN equality) are faster
+			// with a sequential table scan than random PK lookups + deduplication.
+			if !bc.uses_tree || bc.rows > guess_rows * 0.2 {
 				ok = false
 				break
 			}
@@ -401,7 +416,7 @@ fn choose_union(sources []*Source, i i64, conditions []Condition, placed u64, or
 			cost += bc.cost
 			rows += bc.rows
 		}
-		if !ok || rows >= guess_rows {
+		if !ok || rows > guess_rows * 0.25 {
 			continue
 		}
 		// Account for PK deduplication and any required sort after the union.
@@ -612,9 +627,30 @@ fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 		if len(sources) == 1 && l.source.table != nil && !l.source.table.is_system {
 			if len(l.other_filters) == 0 {
 				core.count_only = true
-			} else if guards, ok := find_count_guards(l, sources); ok {
+			} else if guards, ok := find_count_guards(l.access.ensures, l.other_filters, sources); ok {
 				core.guarded_count = true
 				core.count_guards = guards
+			} else {
+				// Even if an index looks non-covering due to a low-selectivity column
+				// (like BOOLEAN), check if it enables runtime-guarded count_range.
+				terms := terms_for(rest, sources, 0, 0)
+				for _, index := range l.source.table.indexes {
+					if index.where != nil && !implies(rest, terms, l.source, index) {
+						continue
+					}
+					c := choose_tree(l.source, index, terms, nil, false, true)
+					if len(c.access.ensures) == 0 {
+						continue
+					}
+					other := without(l.filters, c.access.ensures)
+					if guards, ok := find_count_guards(c.access.ensures, other, sources); ok {
+						l.access = c.access
+						l.other_filters = other
+						core.guarded_count = true
+						core.count_guards = guards
+						break
+					}
+				}
 			}
 		}
 	}
@@ -662,15 +698,15 @@ fn find_disjunct_guard(n *Node, ensures []*Node, sources []*Source) (ImpliedChec
 	return ImpliedCheck{}, false
 }
 
-// Checks whether every residual filter on l is a pure OR that becomes redundant
-// whenever a pair of source-independent expressions evaluate equal at runtime
+// Checks whether every residual filter in other_filters is a pure OR that becomes
+// redundant whenever a pair of source-independent expressions evaluate equal at runtime
 // (e.g. `(published = $1 OR author = $2) AND published = $3` when $1 == $3).
-fn find_count_guards(l *Level, sources []*Source) ([]ImpliedCheck, bool) {
-	if len(l.access.ensures) == 0 {
+fn find_count_guards(ensures []*Node, other_filters []*Node, sources []*Source) ([]ImpliedCheck, bool) {
+	if len(ensures) == 0 {
 		return nil, false
 	}
 	guards := []ImpliedCheck{}
-	for _, f := range l.other_filters {
+	for _, f := range other_filters {
 		switch f.op {
 		case .any_of:
 		default:
@@ -679,7 +715,7 @@ fn find_count_guards(l *Level, sources []*Source) ([]ImpliedCheck, bool) {
 		if !can_prune_expr(f) {
 			return nil, false
 		}
-		g, ok := find_disjunct_guard(f, l.access.ensures, sources)
+		g, ok := find_disjunct_guard(f, ensures, sources)
 		if !ok {
 			return nil, false
 		}
