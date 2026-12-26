@@ -168,41 +168,38 @@ The import picks strict types from the declared types and the values, and lists 
 
 ## Speed
 
-emsql against SQLite in three ways: 3.54 called from C, and through `database/sql` in Go with
-[mattn/go-sqlite3](https://github.com/mattn/go-sqlite3), which calls SQLite in C, and
-[modernc.org/sqlite](https://modernc.org/sqlite), which is SQLite translated to Go. All have a write-ahead log, full
-syncs and a cache of 64 MiB, and sort in memory. 200,000 rows on Linux with btrfs and 8 cores (Ryzen 7 7840HS),
-Baf 0.0.23, medians of four rounds:
+emsql against SQLite 3.54 called from C. Both have a write-ahead log, full syncs and a cache of 64 MiB, and sort in
+memory. 200,000 rows on Linux with btrfs and 8 cores (Ryzen 7 7840HS), Baf 0.0.26, medians of four rounds:
 
-|                                    |   emsql | SQLite, C | Go, mattn | Go, modernc | emsql / SQLite, C | emsql / Go, mattn | emsql / Go, modernc |
-| ---------------------------------- | ------: | --------: | --------: | ----------: | ----------------: | ----------------: | ------------------: |
-| Insert a row with an index         | 0.78 µs |   0.74 µs |   1.32 µs |     1.80 µs |              1.1x |              0.6x |                0.4x |
-| Read a row by primary key          | 0.35 µs |   0.28 µs |   1.46 µs |     1.71 µs |              1.2x |              0.2x |                0.2x |
-| Read a row through an index        | 0.47 µs |   0.42 µs |   1.61 µs |     1.98 µs |              1.1x |              0.3x |                0.2x |
-| Read a range of 100, per row       | 0.04 µs |   0.03 µs |   0.22 µs |     0.13 µs |              1.1x |              0.2x |                0.3x |
-| Scan with LIKE and sum, per row    | 0.03 µs |   0.04 µs |   0.04 µs |     0.07 µs |              0.7x |              0.7x |                0.4x |
-| Join by primary key, per row       | 0.12 µs |   0.13 µs |   0.15 µs |     0.29 µs |              1.0x |              0.8x |                0.4x |
-| GROUP BY into 1000 groups, per row | 0.04 µs |   0.17 µs |   0.16 µs |     0.27 µs |              0.3x |              0.3x |                0.2x |
-| ORDER BY with LIMIT 1, per row     | 0.03 µs |   0.04 µs |   0.04 µs |     0.08 µs |              0.8x |              0.9x |                0.4x |
-| ORDER BY of all rows, per row      | 0.14 µs |   0.50 µs |   0.51 µs |     0.88 µs |              0.3x |              0.3x |                0.2x |
-| Update a row by primary key        | 0.81 µs |   0.66 µs |   1.14 µs |     1.55 µs |              1.2x |              0.7x |                0.5x |
-| Delete every other row, per row    | 0.76 µs |   0.80 µs |   0.84 µs |     1.07 µs |              1.0x |              0.9x |                0.7x |
-| Durable commit of one update       |  3.3 ms |    3.3 ms |    3.3 ms |      3.3 ms |              1.0x |              1.0x |                1.0x |
-| Size of the file                   |  8.6 MB |    8.2 MB |    8.2 MB |      8.2 MB |              1.0x |              1.0x |                1.0x |
-| Weighted average of the times      | 0.34 µs |   0.37 µs |   0.95 µs |     1.18 µs |              0.9x |              0.4x |                0.3x |
+|                                    |   emsql | SQLite, C | emsql / SQLite, C |
+| ---------------------------------- | ------: | --------: | ----------------: |
+| Insert a row with an index         | 0.60 µs |   0.74 µs |              0.8x |
+| Read a row by primary key          | 0.25 µs |   0.28 µs |              0.9x |
+| Read a row through an index        | 0.30 µs |   0.43 µs |              0.7x |
+| Read a range of 100, per row       | 0.03 µs |   0.03 µs |              0.9x |
+| Scan with LIKE and sum, per row    | 0.02 µs |   0.04 µs |              0.6x |
+| Join by primary key, per row       | 0.12 µs |   0.13 µs |              1.0x |
+| GROUP BY into 1000 groups, per row | 0.04 µs |   0.17 µs |              0.3x |
+| ORDER BY with LIMIT 1, per row     | 0.03 µs |   0.04 µs |              0.8x |
+| ORDER BY of all rows, per row      | 0.13 µs |   0.50 µs |              0.3x |
+| Update a row by primary key        | 0.46 µs |   0.65 µs |              0.7x |
+| Delete every other row, per row    | 0.67 µs |   0.80 µs |              0.8x |
+| Durable commit of one update       |  3.4 ms |    3.3 ms |              1.0x |
+| Size of the file                   |  8.6 MB |    8.2 MB |              1.0x |
+| Weighted average of the times      | 0.26 µs |   0.38 µs |              0.7x |
 
 The average is a geometric mean, so slow operations do not count for more than fast ones. Reading has 70 % of the weight
 and writing 30 %; the weights are in `bench/run.py`.
 
 The most memory that the process had during each part, in MB:
 
-|                                     | emsql | SQLite, C | Go, mattn | Go, modernc |
-| ----------------------------------- | ----: | --------: | --------: | ----------: |
-| Insert all rows in one transaction  |    19 |        14 |        22 |          32 |
-| Read by key, by index, ranges, scan |    25 |        14 |        23 |          33 |
-| Join, GROUP BY, ORDER BY            |    41 |        22 |        32 |          47 |
-| Update all rows in one transaction  |    41 |        14 |        32 |          37 |
-| Read with up to 16 tasks            |    45 |       111 |       127 |         217 |
+|                                     | emsql | SQLite, C |
+| ----------------------------------- | ----: | --------: |
+| Insert all rows in one transaction  |    12 |        14 |
+| Read by key, by index, ranges, scan |    19 |        14 |
+| Join, GROUP BY, ORDER BY            |    36 |        23 |
+| Update all rows in one transaction  |    36 |        14 |
+| Read with up to 16 tasks            |    37 |       111 |
 
 The large numbers of emsql come from one query, which sorts all rows three times. That takes 8 MB each time, as in SQLite, but
 the garbage collector gives memory back late, so the update after it still counts it. In a process of its own, the update
@@ -210,21 +207,35 @@ needs 15 MB. Every task shares one cache, while SQLite has one for each connecti
 
 Reads by primary key in a transaction each, in millions per second. SQLite has a connection for each thread:
 
-| Tasks       |    1 |    2 |    4 |    8 |   16 |
-| ----------- | ---: | ---: | ---: | ---: | ---: |
-| emsql       | 1.74 | 3.17 | 4.68 | 6.95 | 7.75 |
-| SQLite, C   | 0.65 | 0.67 | 3.18 | 3.84 | 4.15 |
-| Go, mattn   | 0.31 | 0.44 | 0.75 | 0.81 | 0.85 |
-| Go, modernc | 0.26 | 0.51 | 0.61 | 0.77 | 0.72 |
+| Tasks     |    1 |    2 |    4 |     8 |    16 |
+| --------- | ---: | ---: | ---: | ----: | ----: |
+| emsql     | 2.54 | 4.51 | 6.96 | 11.09 | 13.75 |
+| SQLite, C | 0.65 | 0.67 | 3.35 |  3.71 |  4.02 |
 
 With one or two threads, most of the time of SQLite in C goes into locking the file here. emsql locks it only once, when it
 opens it.
 
-To run it yourself, with Python 3, gcc, Go and the header files of SQLite:
+Mixed concurrent OLTP (40,000 posts, 1,500 ms per scenario; higher ratio = emsql faster):
+
+| Scenario                                                          |     emsql | SQLite, C | emsql / SQLite |
+| ----------------------------------------------------------------- | --------: | --------: | -------------: |
+| 6 readers + 2 writers (sync=NORMAL) — reads                       | 1213.9k/s |   20.0k/s |         60.73x |
+| 6 readers + 2 writers (sync=NORMAL) — writes (tx)                 |    6.7k/s |    5.8k/s |          1.17x |
+| 6 readers + 2 writers (sync=FULL) — reads                         | 1435.2k/s |   36.8k/s |         38.97x |
+| 6 readers + 2 writers (sync=FULL) — writes (tx)                   |     535/s |     266/s |          2.01x |
+| 8 concurrent writers (sync=NORMAL) — reads                        |       0/s |       0/s |              - |
+| 8 concurrent writers (sync=NORMAL) — writes (tx)                  |    8.1k/s |    7.8k/s |          1.04x |
+| 8 concurrent writers (sync=FULL) — reads                          |       0/s |       0/s |              - |
+| 8 concurrent writers (sync=FULL) — writes (tx)                    |    1.8k/s |     138/s |         12.72x |
+| 4 readers + 4 writers + 1 slow reader (sync=NORMAL) — reads       |  845.2k/s |   21.4k/s |         39.55x |
+| 4 readers + 4 writers + 1 slow reader (sync=NORMAL) — writes (tx) |   13.1k/s |    7.7k/s |          1.70x |
+
+To run it yourself, with Python 3, gcc and the header files of SQLite:
 
 ```
 bench/run.py           # a few seconds, shows large differences
-bench/run.py --full    # a minute and a half, for numbers to rely on
+bench/run.py --full    # ~20 seconds, for numbers to rely on
+bench/mixed/run.py     # mixed concurrent OLTP workload
 ```
 
 ## Tests

@@ -1,17 +1,14 @@
 #!/usr/bin/env python3
-"""Compares emsql with SQLite called from C, and from Go with two drivers:
-github.com/mattn/go-sqlite3, which calls the C library through cgo, and
-modernc.org/sqlite, which is SQLite translated to Go.
+"""Compares emsql with SQLite called from C.
 
 Usage: bench/run.py [--full]
 
 Without --full, this takes a few seconds and shows large differences only: one
 round with 40,000 rows. With it, there are four rounds with 200,000 rows, in
-which the programs take turns, and the tables have the medians. That takes a
-minute and a half. The first run also compiles SQLite for mattn, in half a minute.
+which the programs take turns, and the tables have the medians.
 
 The databases are created in the current folder, so its disk is what is measured.
-Needs gcc, Go and the header files of SQLite.
+Needs gcc and the header files of SQLite.
 """
 import concurrent.futures
 import glob
@@ -31,8 +28,6 @@ BUILD = f'{HERE}/.build'
 PROGRAMS = {
     'emsql': (['baf', 'build', 'bench'], ROOT, ['baf.toml', '*.baf', '[!.]*/**/*.baf']),
     'SQLite, C': (['gcc', '-O2', 'bench/sqlite.c', '-lsqlite3', '-lpthread'], ROOT, ['bench/sqlite.c']),
-    'Go, mattn': (['go', 'build', '-tags', 'mattn'], f'{HERE}/go', ['bench/go/*']),
-    'Go, modernc': (['go', 'build'], f'{HERE}/go', ['bench/go/*']),
 }
 NAMES = {
     'insert': 'Insert a row with an index',
