@@ -703,38 +703,49 @@ type SortKey struct {
 }
 
 type SelectPlan struct {
-	columns       []OutputColumn
-	cores         []*CorePlan
-	union_all     []bool
+	columns            []OutputColumn
+	cores              []*CorePlan
+	union_all          []bool
 	// The order of a UNION. A single SELECT has its own.
-	order         []SortKey
-	limit         *Node
-	offset        *Node
-	is_correlated bool
+	order              []SortKey
+	limit              *Node
+	offset             *Node
+	is_correlated      bool
 	// Single-table primary-key lookup with no grouping, sorting, distinct, limit or residual filters.
-	is_point      bool
-	point_last    i64 // trimmed length of source.needed
-	point_col     i64 // slot index if selecting a single column, else -1
+	is_point           bool
+	// Single-table full secondary-index equality lookup with no residual filters.
+	is_index_eq        bool
+	is_unique_index_eq bool
+	point_last         i64 // trimmed length of source.needed
+	point_col          i64 // slot index if selecting a single column, else -1
+}
+
+type ImpliedCheck struct {
+	left  *Node
+	right *Node
 }
 
 type CorePlan struct {
-	slots       i64
-	levels      []*Level
+	slots         i64
+	levels        []*Level
 	// Conditions that do not depend on the row.
-	filters     []*Node
-	grouping    *Grouping // nil without aggregates
-	is_grouped  bool // has GROUP BY, so no rows give no groups
-	having      *Node
-	items       []*Node
-	is_distinct bool
-	order       []SortKey
+	filters       []*Node
+	grouping      *Grouping // nil without aggregates
+	is_grouped    bool // has GROUP BY, so no rows give no groups
+	having        *Node
+	items         []*Node
+	is_distinct   bool
+	order         []SortKey
 	// Whether the first level already returns rows in this order.
-	is_ordered  bool
-	values      [][]*Node
+	is_ordered    bool
+	values        [][]*Node
 	// Answers count(*) from the page headers.
-	count_only  bool
+	count_only    bool
+	// Answers count(*) from page headers when all runtime equality guards match.
+	guarded_count bool
+	count_guards  []ImpliedCheck
 	// Answers min or max from the first row with a value.
-	first_only  bool
+	first_only    bool
 }
 
 fn item_name(item sql.Item) str {
@@ -798,16 +809,29 @@ fn (b *Binder) select(q *sql.Select, outer *Scope) (*SelectPlan, error) {
 		c := plan.cores[0]
 		if len(c.levels) == 1 && c.grouping == nil && !c.is_distinct && len(c.filters) == 0 && len(c.values) == 0 && len(c.order) == 0 {
 			l := c.levels[0]
-			if l.access.is_point && !l.is_left && len(l.other_filters) == 0 && l.source.table != nil && !l.source.table.is_system {
-				plan.is_point = true
-				last := len(l.source.needed)
-				for last > 0 && !l.source.needed[last - 1] {
-					last--
+			if !l.is_left && len(l.other_filters) == 0 && l.source.table != nil && !l.source.table.is_system {
+				if l.access.is_point {
+					plan.is_point = true
+				} else if l.access.index != nil && len(l.access.equal) == len(l.access.index.columns) && l.access.one_of == nil && l.access.low == nil && l.access.high == nil && !l.access.is_reverse {
+					plan.is_index_eq = true
+					if l.access.index.is_unique {
+						any_null_ok := false
+						for _, ok := range l.access.null_ok {
+							any_null_ok = any_null_ok || ok
+						}
+						plan.is_unique_index_eq = !any_null_ok
+					}
 				}
-				plan.point_last = last
-				plan.point_col = -1
-				if len(c.items) == 1 {
-					plan.point_col = slot_of(c.items[0])
+				if plan.is_point || plan.is_index_eq {
+					last := len(l.source.needed)
+					for last > 0 && !l.source.needed[last - 1] {
+						last--
+					}
+					plan.point_last = last
+					plan.point_col = -1
+					if len(c.items) == 1 {
+						plan.point_col = slot_of(c.items[0])
+					}
 				}
 			}
 		}

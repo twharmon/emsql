@@ -5,6 +5,7 @@ import (
 	"hash/crc32"
 	"slices"
 	"sync"
+	"task"
 	"time"
 	"unsafe"
 )
@@ -63,6 +64,10 @@ pub type Pager struct {
 	broken              error // set when the log is in an unknown state
 	wal_buf             []u8 // reusable buffer for WAL writes and checkpoint batching
 	spare_changes       *Changes // reusable Changes for the next write transaction
+	pending_state       *State // latest written-but-not-yet-synced state for group commit
+	sync_waiters        []*task.Channel<error> // writers waiting for pending_state to datasync
+	commit_numbers      []u32 // reusable slice for tx.commit
+	commit_pages        [][]u8 // reusable slice for tx.commit
 }
 
 // State is what a transaction starts from. It is immutable.
@@ -106,6 +111,9 @@ pub fn open(path str, opts Options) (*Pager, error) {
 		readers: make([]*Readers, reader_lists),
 	}
 	p.state.store(&State{})
+	p.gate.on_empty = () => {
+		_ = p.flush_sync_locked()
+	}
 	for i := range reader_lists {
 		p.readers[i] = &Readers{}
 	}
@@ -135,6 +143,10 @@ fn (p *Pager) close_files() void {
 	p.frame_ends = nil
 	p.wal_buf = nil
 	p.spare_changes = nil
+	p.pending_state = nil
+	p.sync_waiters = nil
+	p.commit_numbers = nil
+	p.commit_pages = nil
 }
 
 fn (p *Pager) lock_file() error {
@@ -483,6 +495,9 @@ pub fn (p *Pager) checkpoint() (bool, error) {
 	if p.is_closed {
 		return false, closed_error()
 	}
+	if p.pending_state != nil {
+		try p.flush_sync_locked()
+	}
 	if p.broken != nil {
 		return false, p.broken
 	}
@@ -525,6 +540,9 @@ pub fn (p *Pager) close() error {
 	defer p.close_files()
 	if p.opts.read_only || p.broken != nil {
 		return nil
+	}
+	if p.pending_state != nil {
+		try p.flush_sync_locked()
 	}
 	if try p.checkpoint_locked() {
 		p.vfs.remove(p.wal_path()) catch err {

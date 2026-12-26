@@ -316,6 +316,20 @@ fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
 	return rows, nil
 }
 
+// Like start_short, when the caller only reads the first row (`query_one`).
+fn (tx *Tx) start_one(statement str, args []any) (*engine.Rows, error) {
+	p, run := try tx.txn.prepare_run(statement)
+	params := to_params(p, args, tx.txn.short_params(len(args))) catch err {
+		if run != nil {
+			tx.txn.give_back(run)
+		}
+		return nil, err
+	}
+	rows := tx.txn.short_rows()
+	try tx.txn.execute_one(p, run, params, rows)
+	return rows, nil
+}
+
 // Like start, for a statement that ends before the next one starts.
 fn (tx *Tx) start_short(statement str, args []any) (*engine.Rows, error) {
 	p, run := try tx.txn.prepare_run(statement)

@@ -24,6 +24,7 @@ SCENARIOS = [
     ('normal_6r2w', '6 readers + 2 writers (sync=NORMAL)'),
     ('full_6r2w', '6 readers + 2 writers (sync=FULL)'),
     ('normal_0r8w', '8 concurrent writers (sync=NORMAL)'),
+    ('full_0r8w', '8 concurrent writers (sync=FULL)'),
     ('mvcc_4r4w1s', '4 readers + 4 writers + 1 slow reader (sync=NORMAL)'),
 ]
 

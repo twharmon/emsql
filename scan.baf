@@ -485,7 +485,7 @@ pub fn query<T>(tx *Tx, statement str, args ...any) iter.TrySeq<T> {
 // Returns the first row, or `err_no_rows()`.
 pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 	var out T
-	rows := try tx.start_short(statement, args)
+	rows := try tx.start_one(statement, args)
 	comptime if !is_struct<T>() || is_same<T, time.Time>() || is_same<T, Decimal>() || is_same<T, time.Date>() || is_same<T, uuid.UUID>() || is_same<T, json.Value>() {
 		if len(rows.names) != 1 {
 			rows.close()
@@ -525,9 +525,27 @@ pub fn query_one<T>(tx *Tx, statement str, args ...any) (T, error) {
 
 // Returns all rows.
 pub fn query_all<T>(tx *Tx, statement str, args ...any) ([]T, error) {
+	rows := try tx.start(statement, args)
+	s := new_scanner<T>(rows) catch err {
+		rows.close()
+		return nil, err
+	}
+	rows.reuse_rows()
 	out := []T{}
-	try for v := range query<T>(tx, statement, ...args) {
+	for {
+		row := rows.next() catch err {
+			rows.close()
+			return nil, err
+		}
+		if row == nil {
+			rows.close()
+			return out, nil
+		}
+		var v T
+		s.scan(&v, row) catch err {
+			rows.close()
+			return nil, err
+		}
 		out = append(out, v)
 	}
-	return out, nil
 }

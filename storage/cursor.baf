@@ -13,6 +13,7 @@ type Level struct {
 pub type Cursor struct {
 	tx           *Tx
 	root         u32
+	inline       [6]Level
 	levels       []Level
 	// The pages since the last seek. After one, a cursor only goes in one direction.
 	budget       Budget
@@ -20,7 +21,9 @@ pub type Cursor struct {
 }
 
 pub fn new_cursor(tx *Tx, root u32) *Cursor {
-	return &Cursor{tx: tx, root: root, levels: make([]Level, 0, 4)}
+	c := &Cursor{tx: tx, root: root}
+	c.levels = c.inline[:0]
+	return c
 }
 
 // Prepares a cursor for use with tx, or lets go of all pages if that is nil.

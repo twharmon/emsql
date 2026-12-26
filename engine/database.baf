@@ -573,12 +573,17 @@ pub fn (r *Rows) next() ([]types.Value, error) {
 
 // Like execute_into, for a statement that ends before the next one starts.
 pub fn (x *Txn) execute_short(p *Prepared, run *Run, params []types.Value, out *Rows) error {
-	return x.execute_run(p, run, params, out, true, false)
+	return x.execute_run(p, run, params, out, true, false, false)
+}
+
+// Like execute_short, when the caller only reads at most one row (query_one).
+pub fn (x *Txn) execute_one(p *Prepared, run *Run, params []types.Value, out *Rows) error {
+	return x.execute_run(p, run, params, out, true, false, true)
 }
 
 // Like execute, borrowing Kept.rows if available.
 pub fn (x *Txn) execute_borrowed(p *Prepared, params []types.Value, out *Rows, is_borrowed bool) error {
-	err := x.execute_run(p, nil, params, out, false, is_borrowed)
+	err := x.execute_run(p, nil, params, out, false, is_borrowed, false)
 	if err != nil && is_borrowed && x.kept != nil {
 		x.kept.rows_busy = false
 		out.is_borrowed = false
@@ -588,7 +593,7 @@ pub fn (x *Txn) execute_borrowed(p *Prepared, params []types.Value, out *Rows, i
 
 // Like execute, with the memory for the result.
 pub fn (x *Txn) execute_into(p *Prepared, params []types.Value, out *Rows) error {
-	return x.execute_run(p, nil, params, out, false, false)
+	return x.execute_run(p, nil, params, out, false, false, false)
 }
 
 // Runs a statement. If it fails, the transaction stays as it was before. Rows of
@@ -596,11 +601,11 @@ pub fn (x *Txn) execute_into(p *Prepared, params []types.Value, out *Rows) error
 // them all first, so later changes do not disturb them.
 pub fn (x *Txn) execute(p *Prepared, params []types.Value) (*Rows, error) {
 	out := &Rows{}
-	try x.execute_run(p, nil, params, out, false, false)
+	try x.execute_run(p, nil, params, out, false, false, false)
 	return out, nil
 }
 
-fn (x *Txn) execute_run(p *Prepared, run *Run, params []types.Value, out *Rows, is_short bool, is_borrowed bool) error {
+fn (x *Txn) execute_run(p *Prepared, run *Run, params []types.Value, out *Rows, is_short bool, is_borrowed bool, only_one bool) error {
 	if !x.tx.is_open() {
 		if run != nil {
 			x.give_back(run)
@@ -652,6 +657,14 @@ fn (x *Txn) execute_run(p *Prepared, run *Run, params []types.Value, out *Rows, 
 	case .select(plan):
 		if plan.is_point {
 			run.run_point(plan, out, is_short) catch err {
+				x.give_back(run)
+				return err
+			}
+			x.give_back(run)
+			return nil
+		}
+		if plan.is_index_eq && (plan.is_unique_index_eq || only_one) {
+			run.run_index_point(plan, out, is_short) catch err {
 				x.give_back(run)
 				return err
 			}

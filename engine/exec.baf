@@ -47,6 +47,22 @@ type Scan struct {
 const first_cells i64 = 4
 const max_cells i64 = 64
 
+// UnionState executes a multi-index OR union, scanning each branch and deduplicating by PK.
+type UnionState struct {
+	branch    i64
+	opened    bool
+	seen      KeyTable
+	cursors   []*storage.Cursor
+	ranges    []Range
+	at        i64
+	in_range  bool
+	point     []u8
+	low       []u8
+	high      []u8
+	has_point bool
+	is_exact  bool
+}
+
 // LevelState reads the source of a level for the current rows of the levels before it.
 type LevelState struct {
 	is_empty  bool // no row can match, because of on_before
@@ -56,6 +72,7 @@ type LevelState struct {
 	cursor    *storage.Cursor
 	reader    *types.RowReader // of the rows of a table, or nil before the first
 	scan      *Scan // or nil
+	union     *UnionState // or nil
 	ranges    []Range
 	at        i64 // the next range
 	in_range  bool
@@ -136,25 +153,44 @@ fn convert_bound(v types.Value, kind types.Type, digits types.Digits) (types.Val
 // one is, the conditions are checked again on each row.
 fn (s *LevelState) open_ranges() error {
 	a := &s.level.access
-	t := s.level.source.table
-	f := s.x.frame
+	if len(a.branches) > 0 {
+		if s.union == nil {
+			s.union = &UnionState{}
+		}
+		u := s.union
+		u.branch = 0
+		u.opened = false
+		u.seen = KeyTable{}
+		u.ranges = u.ranges[:0]
+		u.at = 0
+		u.in_range = false
+		u.has_point = false
+		s.is_exact = false
+		return nil
+	}
+	return open_access_ranges(a, s.level.source.table, s.x.frame, &s.ranges, &s.at, &s.in_range, &s.point, &s.low, &s.high, &s.has_point, &s.is_exact, s)
+}
+
+fn open_access_ranges(a *Access, t *Table, f *Frame, ranges *[]Range, at *i64, in_range *bool, point *[]u8, low *[]u8, high *[]u8, has_point *bool, is_exact *bool, stop_level *LevelState) error {
 	path := t.primary_key
 	if a.index != nil {
 		path = a.index.columns
 	}
-	s.ranges = s.ranges[:0]
-	s.at = 0
-	s.in_range = false
-	s.stop_scan()
-	s.has_point = false
-	s.is_exact = true
-	prefix := s.point[:0]
+	*ranges = (*ranges)[:0]
+	*at = 0
+	*in_range = false
+	if stop_level != nil {
+		stop_level.stop_scan()
+	}
+	*has_point = false
+	*is_exact = true
+	prefix := (*point)[:0]
 	for i, n := range a.equal {
 		if t.columns[path_column(t, path, i)].kind == .integer {
 			switch n.op {
-			case .slot(at):
+			case .slot(slot_at):
 				// A value that was just decoded is slow to copy as a whole.
-				switch f.regs[at] {
+				switch f.regs[slot_at] {
 				case .integer(k):
 					prefix = types.append_key(prefix, .integer(k))
 					continue
@@ -173,13 +209,15 @@ fn (s *LevelState) open_ranges() error {
 		v := try eval(n, f)
 		if v.is_null() {
 			if !a.null_ok[i] {
+				*point = prefix
 				return nil
 			}
 		} else {
 			c := path_column(t, path, i)
 			if v.type_of() != t.columns[c].kind || t.columns[c].kind == .decimal {
-				converted, is_exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
-				if !is_exact {
+				converted, exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
+				if !exact {
+					*point = prefix
 					return nil
 				}
 				v = converted
@@ -187,9 +225,9 @@ fn (s *LevelState) open_ranges() error {
 		}
 		prefix = types.append_key(prefix, v)
 	}
-	s.point = prefix
+	*point = prefix
 	if a.is_point {
-		s.has_point = true
+		*has_point = true
 		return nil
 	}
 	if a.one_of != nil {
@@ -200,8 +238,8 @@ fn (s *LevelState) open_ranges() error {
 			if v.is_null() {
 				continue
 			}
-			converted, is_exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
-			if is_exact {
+			converted, exact := try convert_bound(v, t.columns[c].kind, t.columns[c].digits)
+			if exact {
 				keys = append(keys, append_bound(prefix, converted))
 			}
 		}
@@ -211,7 +249,7 @@ fn (s *LevelState) open_ranges() error {
 			slices.reverse(keys)
 		}
 		for _, k := range keys {
-			s.ranges = append(s.ranges, Range{start: k, end: after(k)})
+			*ranges = append(*ranges, Range{start: k, end: after(k)})
 		}
 		return nil
 	}
@@ -219,8 +257,8 @@ fn (s *LevelState) open_ranges() error {
 	r := Range{}
 	if len(prefix) > 0 {
 		r.start = prefix
-		s.high = append(append(s.high[:0], ...prefix), types.key_end)
-		r.end = s.high
+		*high = append(append((*high)[:0], ...prefix), types.key_end)
+		r.end = *high
 	}
 	if a.low != nil || a.high != nil {
 		c := path_column(t, path, len(a.equal))
@@ -233,14 +271,14 @@ fn (s *LevelState) open_ranges() error {
 				case .param(idx):
 					switch f.run.params[idx] {
 					case .integer(k):
-						s.low = types.append_key(append(s.low[:0], ...prefix), .integer(k))
+						*low = types.append_key(append((*low)[:0], ...prefix), .integer(k))
 						if a.low_op == .gt {
-							s.low = append(s.low, types.key_end)
+							*low = append(*low, types.key_end)
 						}
-						r.start = s.low
+						r.start = *low
 						has_low = true
 						if a.high == nil {
-							s.ranges = append(s.ranges, r)
+							*ranges = append(*ranges, r)
 							return nil
 						}
 					default:
@@ -253,34 +291,34 @@ fn (s *LevelState) open_ranges() error {
 				if v.is_null() {
 					return nil
 				}
-				converted, is_exact := try convert_bound(v, kind, digits)
-				s.low = bound_in(s.low, prefix, converted)
-				s.is_exact = s.is_exact && is_exact
-				if is_exact && a.low_op == .gt {
-					s.low = append(s.low, types.key_end)
+				converted, exact := try convert_bound(v, kind, digits)
+				*low = bound_in(*low, prefix, converted)
+				*is_exact = *is_exact && exact
+				if exact && a.low_op == .gt {
+					*low = append(*low, types.key_end)
 				}
-				r.start = s.low
+				r.start = *low
 			}
 		} else {
 			// NULL sorts first and is never inside a range.
-			s.low = append(bound_in(s.low, prefix, .null), types.key_end)
-			r.start = s.low
+			*low = append(bound_in(*low, prefix, .null), types.key_end)
+			r.start = *low
 		}
 		if a.high != nil {
 			v := try eval(a.high, f)
 			if v.is_null() {
 				return nil
 			}
-			converted, is_exact := try convert_bound(v, kind, digits)
-			s.high = bound_in(s.high, prefix, converted)
-			s.is_exact = s.is_exact && is_exact
-			if !is_exact || a.high_op == .le {
-				s.high = append(s.high, types.key_end)
+			converted, exact := try convert_bound(v, kind, digits)
+			*high = bound_in(*high, prefix, converted)
+			*is_exact = *is_exact && exact
+			if !exact || a.high_op == .le {
+				*high = append(*high, types.key_end)
 			}
-			r.end = s.high
+			r.end = *high
 		}
 	}
-	s.ranges = append(s.ranges, r)
+	*ranges = append(*ranges, r)
 	return nil
 }
 
@@ -460,6 +498,9 @@ fn (s *LevelState) build_hash() error {
 
 // Moves to the next row of the table and decodes it into the frame.
 fn (s *LevelState) next_stored() (bool, error) {
+	if len(s.level.access.branches) > 0 {
+		return s.next_union()
+	}
 	if s.level.access.is_point {
 		return s.next_point()
 	}
@@ -473,12 +514,138 @@ fn (s *LevelState) next_stored() (bool, error) {
 	return true, s.read_entry(key)
 }
 
-// Encodes a primary-key lookup key into dst. Returns (key, possible, error).
-// possible is false if a bound is NULL (without IS NULL) or not exact, so no row can match.
-fn encode_point(dst []u8, t *Table, a *Access, f *Frame) ([]u8, bool, error) {
+fn (s *LevelState) next_union() (bool, error) {
+	branches := s.level.access.branches
+	t := s.level.source.table
+	u := s.union
+	for u.branch < len(branches) {
+		b := &branches[u.branch]
+		if !u.opened {
+			if cap(u.point) < 32 {
+				u.point = make([]u8, 0, 32)
+			}
+			try open_access_ranges(b, t, s.x.frame, &u.ranges, &u.at, &u.in_range, &u.point, &u.low, &u.high, &u.has_point, &u.is_exact, nil)
+			u.opened = true
+		}
+		var pk []u8
+		var row_bytes []u8
+		has_row := false
+		if b.is_point {
+			if !u.has_point {
+				u.branch++
+				u.opened = false
+				continue
+			}
+			u.has_point = false
+			found_bytes, found := try storage.get_near(s.x.run.tx, t.root, u.point, &s.finger)
+			if !found {
+				u.branch++
+				u.opened = false
+				continue
+			}
+			pk = u.point
+			row_bytes = found_bytes
+			has_row = true
+		} else {
+			if len(u.cursors) < len(branches) {
+				u.cursors = make([]*storage.Cursor, len(branches))
+			}
+			c := u.cursors[u.branch]
+			if c == nil {
+				root := t.root
+				if b.index != nil {
+					root = b.index.root
+				}
+				c = storage.new_cursor(s.x.run.tx, root)
+				u.cursors[u.branch] = c
+			}
+			found_entry := false
+			var raw_key []u8
+			for {
+				if u.in_range {
+					try c.next()
+				} else {
+					if u.at >= len(u.ranges) {
+						break
+					}
+					r := u.ranges[u.at]
+					u.at++
+					if r.start == nil {
+						try c.first()
+					} else {
+						try c.seek(r.start)
+					}
+					u.in_range = true
+				}
+				if !c.is_valid {
+					u.in_range = false
+					continue
+				}
+				k := c.key()
+				r := &u.ranges[u.at - 1]
+				if r.end != nil && bytes.compare(k, r.end) >= 0 {
+					u.in_range = false
+					continue
+				}
+				s.scanned++
+				if s.scanned & 1023 == 0 {
+					try task.check_canceled()
+				}
+				raw_key = k
+				found_entry = true
+				break
+			}
+			if !found_entry {
+				u.branch++
+				u.opened = false
+				continue
+			}
+			if b.index == nil {
+				pk = raw_key
+				row_bytes = try c.value()
+				has_row = true
+			} else {
+				if len(b.equal) == len(b.index.columns) && u.is_exact {
+					pk = raw_key[len(u.point):]
+				} else {
+					pk = raw_key
+					for range len(b.index.columns) {
+						pk = pk[try types.key_size(pk):]
+					}
+				}
+			}
+		}
+		// Deduplicate across branches by primary key. On the last branch we only need to check.
+		is_last := u.branch == len(branches) - 1
+		if is_last {
+			if u.seen.find(pk) >= 0 {
+				continue
+			}
+		} else {
+			_, is_new := u.seen.add(pk)
+			if !is_new {
+				continue
+			}
+		}
+		if !has_row {
+			b_row, ok := try storage.get_near(s.x.run.tx, t.root, pk, &s.finger)
+			if !ok {
+				return false, dberr.new(.corrupt, "index " + b.index.name + " refers to a row that does not exist")
+			}
+			row_bytes = b_row
+		}
+		return true, s.read_stored(pk, row_bytes)
+	}
+	return false, nil
+}
+
+// Encodes a full equality key for path (primary key or index columns) into dst.
+// Returns (key, possible, error); possible is false if a bound is NULL (without IS NULL)
+// or not exact, so no row can match.
+fn encode_key_equal(dst []u8, t *Table, path []i64, a *Access, f *Frame) ([]u8, bool, error) {
 	prefix := dst[:0]
 	for i, n := range a.equal {
-		c := t.primary_key[i]
+		c := path[i]
 		if t.columns[c].kind == .integer {
 			switch n.op {
 			case .param(idx):
@@ -508,35 +675,14 @@ fn encode_point(dst []u8, t *Table, a *Access, f *Frame) ([]u8, bool, error) {
 	return prefix, true, nil
 }
 
-// Executes a single-table primary-key point SELECT without opening CoreRun or SelectRun.
-fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
+fn encode_point(dst []u8, t *Table, a *Access, f *Frame) ([]u8, bool, error) {
+	return encode_key_equal(dst, t, t.primary_key, a, f)
+}
+
+// Emits a single decoded row from r.regs into out, clearing the used registers.
+fn (r *Run) emit_point_row(plan *SelectPlan, out *Rows, reuse bool) error {
 	c := plan.cores[0]
-	l := c.levels[0]
-	t := l.source.table
-	if cap(r.key) < 32 {
-		r.key = make([]u8, 0, 32)
-	}
-	r.frame = Frame{run: r}
-	key, ok := try encode_point(r.key, t, &l.access, &r.frame)
-	r.key = key
-	if !ok {
-		return nil
-	}
-	b, found := try storage.get(r.tx, t.root, key)
-	if !found {
-		return nil
-	}
 	last := plan.point_last
-	if len(r.regs) < c.slots {
-		r.regs = make([]types.Value, c.slots)
-	}
-	if r.reader == nil {
-		r.reader = types.new_row_reader(t.primary_key, t.is_key, l.source.needed, r.regs[:last])
-	}
-	n := try r.reader.read_single(key, b)
-	if hint.unlikely(n < last) {
-		try t.fill_missing(n, r.regs[:last])
-	}
 	var row []types.Value
 	if reuse {
 		if len(r.out_row) != len(c.items) {
@@ -587,6 +733,84 @@ fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
 	out.has_single = true
 	out.single = row
 	return nil
+}
+
+// Executes a single-table primary-key point SELECT without opening CoreRun or SelectRun.
+fn (r *Run) run_point(plan *SelectPlan, out *Rows, reuse bool) error {
+	c := plan.cores[0]
+	l := c.levels[0]
+	t := l.source.table
+	if cap(r.key) < 32 {
+		r.key = make([]u8, 0, 32)
+	}
+	r.frame = Frame{run: r}
+	key, ok := try encode_point(r.key, t, &l.access, &r.frame)
+	r.key = key
+	if !ok {
+		return nil
+	}
+	b, found := try storage.get(r.tx, t.root, key)
+	if !found {
+		return nil
+	}
+	last := plan.point_last
+	if len(r.regs) < c.slots {
+		r.regs = make([]types.Value, c.slots)
+	}
+	if r.reader == nil {
+		r.reader = types.new_row_reader(t.primary_key, t.is_key, l.source.needed, r.regs[:last])
+	}
+	n := try r.reader.read_single(key, b)
+	if hint.unlikely(n < last) {
+		try t.fill_missing(n, r.regs[:last])
+	}
+	return r.emit_point_row(plan, out, reuse)
+}
+
+// Executes a single-table full secondary-index equality SELECT returning at most one row
+// without opening CoreRun, SelectRun, or Cursor.
+fn (r *Run) run_index_point(plan *SelectPlan, out *Rows, reuse bool) error {
+	c := plan.cores[0]
+	l := c.levels[0]
+	t := l.source.table
+	index := l.access.index
+	if cap(r.key) < 32 {
+		r.key = make([]u8, 0, 32)
+	}
+	r.frame = Frame{run: r}
+	prefix, ok := try encode_key_equal(r.key, t, index.columns, &l.access, &r.frame)
+	r.key = prefix
+	if !ok {
+		return nil
+	}
+	idx_key, found := try storage.first_with_prefix(r.tx, index.root, prefix)
+	if !found {
+		return nil
+	}
+	last := plan.point_last
+	if len(r.regs) < c.slots {
+		r.regs = make([]types.Value, c.slots)
+	}
+	if l.access.is_covering {
+		if r.reader == nil {
+			r.reader = types.new_key_reader(slices.concat(index.columns, t.primary_key), l.source.needed, r.regs[:last])
+		}
+		try r.reader.read_key(idx_key, 0, len(idx_key))
+	} else {
+		pk := idx_key[len(prefix):]
+		b, has_row := try storage.get(r.tx, t.root, pk)
+		if !has_row {
+			return dberr.new(.corrupt, "index " + index.name + " refers to a row that does not exist")
+		}
+		if r.reader == nil {
+			r.reader = types.new_row_reader(t.primary_key, t.is_key, l.source.needed, r.regs[:last])
+		}
+		n := try r.reader.read_single(pk, b)
+		if hint.unlikely(n < last) {
+			try t.fill_missing(n, r.regs[:last])
+		}
+	}
+	return r.emit_point_row(plan, out, reuse)
 }
 
 fn (s *LevelState) next_point() (bool, error) {
@@ -979,6 +1203,7 @@ fn (x *CoreRun) reset() void {
 		s.stop_scan()
 		s.finger = {}
 		s.kept = nil
+		s.union = nil
 	}
 	// Whoever asks for reused rows is done with the last one.
 	row := x.row
@@ -1186,7 +1411,19 @@ fn (x *CoreRun) build_groups() error {
 		x.groups.places = []u64{x.groups.keys.add(nil)}
 		x.groups.size = 1
 	}
-	if p.count_only {
+	can_count := p.count_only
+	if !can_count && p.guarded_count {
+		can_count = true
+		for _, guard := range p.count_guards {
+			a := try eval(guard.left, x.frame)
+			b := try eval(guard.right, x.frame)
+			if a.is_null() || b.is_null() || !types.are_comparable(a.type_of(), b.type_of()) || types.compare(a, b) != 0 {
+				can_count = false
+				break
+			}
+		}
+	}
+	if can_count {
 		if !(try all_true(p.filters, x.frame)) {
 			return nil
 		}

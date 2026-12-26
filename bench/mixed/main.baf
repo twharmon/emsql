@@ -202,6 +202,7 @@ fn main() error {
 	try run_mixed(dir + "/normal.db", "normal_6r2w", .normal, users, posts, 6, 2, duration_ms, false)
 	try run_mixed(dir + "/full.db", "full_6r2w", .full, users, posts, 6, 2, duration_ms, false)
 	try run_mixed(dir + "/writers.db", "normal_0r8w", .normal, users, posts, 0, 8, duration_ms, false)
+	try run_mixed(dir + "/writers_full.db", "full_0r8w", .full, users, posts, 0, 8, duration_ms, false)
 	try run_mixed(dir + "/mvcc.db", "mvcc_4r4w1s", .normal, users, posts, 4, 4, duration_ms, true)
 	return nil
 }

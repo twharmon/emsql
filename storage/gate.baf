@@ -9,14 +9,43 @@ import (
 // Gate admits one writer at a time, in the order they came. Waiting tasks are
 // parked on the scheduler, and a release hands over to the first of them.
 type Gate struct {
-	mu    sync.Mutex
-	held  bool
-	queue []*Waiter
+	mu          sync.Mutex
+	held        bool
+	needs_flush bool // guarded by gate ownership (held == true)
+	on_empty    fn() void
+	queue       []*Waiter
 }
 
 type Waiter struct {
 	turn    *task.Channel<bool>
 	granted bool
+}
+
+fn (g *Gate) has_waiters() bool {
+	g.mu.lock()
+	has := len(g.queue) > 0
+	g.mu.unlock()
+	return has
+}
+
+// Hands gate ownership directly to the next queued waiter without releasing to idle.
+// Returns false (keeping ownership) if no waiter is queued.
+fn (g *Gate) release_to_waiter() bool {
+	g.mu.lock()
+	if len(g.queue) == 0 {
+		g.mu.unlock()
+		return false
+	}
+	next := g.queue[0]
+	g.queue[0] = nil
+	g.queue = g.queue[1:]
+	if len(g.queue) == 0 {
+		g.queue = g.queue[:0]
+	}
+	next.granted = true
+	g.mu.unlock()
+	_, _ = next.turn.try_send(true)
+	return true
 }
 
 fn (g *Gate) acquire(timeout_ns i64) error {
@@ -60,19 +89,29 @@ fn (g *Gate) acquire(timeout_ns i64) error {
 }
 
 fn (g *Gate) release() void {
-	g.mu.lock()
-	if len(g.queue) == 0 {
+	for {
+		g.mu.lock()
+		if len(g.queue) > 0 {
+			next := g.queue[0]
+			g.queue[0] = nil
+			g.queue = g.queue[1:]
+			if len(g.queue) == 0 {
+				g.queue = g.queue[:0]
+			}
+			next.granted = true
+			g.mu.unlock()
+			_, _ = next.turn.try_send(true)
+			return
+		}
+		if g.needs_flush && g.on_empty != nil {
+			g.needs_flush = false
+			on_empty := g.on_empty
+			g.mu.unlock()
+			on_empty()
+			continue
+		}
 		g.held = false
 		g.mu.unlock()
 		return
 	}
-	next := g.queue[0]
-	g.queue[0] = nil
-	g.queue = g.queue[1:]
-	if len(g.queue) == 0 {
-		g.queue = g.queue[:0]
-	}
-	next.granted = true
-	g.mu.unlock()
-	_, _ = next.turn.try_send(true)
 }

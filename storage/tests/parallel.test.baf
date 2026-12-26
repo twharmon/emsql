@@ -166,3 +166,103 @@ fn test_log_waits_for_its_reader(t *testing.T) void {
 		t.error(err.error())
 	}
 }
+
+// Multiple writers committing concurrently with sync=FULL (group commit) mixed
+// with rollbacks and readers must keep every committed write visible and durable.
+fn test_group_commit_concurrent_writers(t *testing.T) void {
+	run := () error => {
+		vfs := storage.new_mem_vfs()
+		opts := storage.Options{
+			page_size: 4096,
+			cache_bytes: 1 << 20,
+			sync: .full,
+			checkpoint_pages: 40,
+			max_wal_bytes: 1 << 30,
+			max_reader_age_ns: 1 << 60,
+			write_timeout_ns: 10000000000,
+			vfs: vfs,
+		}
+		p := try storage.open("gc", opts)
+		tx0 := try p.begin_write()
+		root := try storage.create_tree(tx0)
+		try tx0.commit()
+
+		writers := 8
+		rounds := 40
+		var done atomic.Bool
+		var left atomic.I64
+		left.store(writers)
+		finish_writer := () void => {
+			if left.add(-1) == 0 {
+				done.store(true)
+			}
+		}
+		try task.scope(s => {
+			for w := range writers {
+				s.spawn(() error => {
+					defer finish_writer()
+					for r := range rounds {
+						tx := try p.begin_write()
+						k := []u8(fmt.sprintf("w%02d:%04d", w, r))
+						v := []u8(fmt.sprintf("val:%02d:%04d", w, r))
+						try storage.put(tx, root, k, v)
+						if r % 5 == 4 {
+							// Interleave rollbacks so deferred sync batches must still flush cleanly.
+							tx.rollback()
+							continue
+						}
+						try tx.commit()
+						// Immediately after commit returns, a fresh read tx must see the write.
+						rtx := try p.begin_read()
+						got, ok := try storage.get(rtx, root, k)
+						rtx.rollback()
+						if !ok || str(got) != str(v) {
+							return errors.new("committed key missing right after group commit: " + str(k))
+						}
+					}
+					return nil
+				})
+			}
+			for range 4 {
+				s.spawn(() error => {
+					for !done.load() {
+						rtx := try p.begin_read()
+						c := storage.new_cursor(rtx, root)
+						try c.first()
+						n := 0
+						for c.is_valid && n < 20 {
+							_ = try c.value()
+							try c.next()
+							n++
+						}
+						rtx.rollback()
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+		try p.close()
+		// Reopen and verify every committed key survived and every rolled-back key is absent.
+		p2 := try storage.open("gc", opts)
+		defer p2.close()
+		rtx := try p2.begin_read()
+		defer rtx.rollback()
+		for w := range writers {
+			for r := range rounds {
+				k := []u8(fmt.sprintf("w%02d:%04d", w, r))
+				v := fmt.sprintf("val:%02d:%04d", w, r)
+				got, ok := try storage.get(rtx, root, k)
+				if r % 5 == 4 {
+					t.assert(!ok, "rolled-back key must not exist: " + str(k))
+				} else {
+					t.assert(ok && str(got) == v, "committed key missing after reopen: " + str(k))
+				}
+			}
+		}
+		return nil
+	}
+	run() catch err {
+		t.error(err.error())
+	}
+}

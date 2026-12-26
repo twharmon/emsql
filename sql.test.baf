@@ -270,6 +270,26 @@ fn test_count_range(t *testing.T) void {
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", false, "missing", true), 0)
 		_, div_err := query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (1 / 0 = 1 OR published = TRUE) AND published = TRUE")
 		fails(t, div_err, err_out_of_range(), "")
+		// Runtime-guarded COUNT(*) for distinct params ($1 == $3 vs $1 != $3) on the same prepared plan.
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", true, "missing", true), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", false, "missing", true), 0)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", Value.null, "row", true), 1600)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE (published = $1 OR tag = $2) AND published = $3", true, "missing", Value.null), 0)
+
+		// Multi-index OR union across two indexes (and PK + index) with PK deduplication.
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE published = $1 OR views = $2", false, 5), "MULTI-INDEX OR posts (INDEX by_pub_views (published=?), INDEX by_views (views=?))")
+		same(t, try query_one<str>(tx, "EXPLAIN QUERY PLAN SELECT id FROM posts WHERE id = $1 OR views = $2", 1, 5), "MULTI-INDEX OR posts (PRIMARY KEY (id=?), INDEX by_views (views=?))")
+		// published = FALSE matches 400 rows (i%5==0); views = 5 matches 20 rows (i%100==5, i%5==0 -> all 20 overlap!).
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1 OR views = $2", false, 5), 400)
+		// views = 7 matches 20 rows (none have i%5==0) -> 400 + 20 = 420 disjoint rows.
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1 OR views = $2", false, 7), 420)
+		// PK + index union with overlap (id=5 has views=5) and disjoint (id=1 has views=1).
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1 OR views = $2", 5, 5), 20)
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE id = $1 OR views = $2", 1, 5), 21)
+		// NULL in one OR branch still returns matches from the other branch.
+		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1 OR views = $2", Value.null, 7), 20)
+		// Multi-index OR with extra unindexed filter on one branch + ORDER BY + LIMIT.
+		same(t, len(try query_all<i64>(tx, "SELECT id FROM posts WHERE (published = $1 AND tag = 'row') OR views = $2 ORDER BY id DESC LIMIT 15", false, 7)), 15)
 
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts"), 2000)
 		same(t, try query_one<i64>(tx, "SELECT count(*) FROM posts WHERE published = $1", true), 1600)

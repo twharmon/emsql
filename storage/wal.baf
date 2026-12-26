@@ -1,6 +1,7 @@
 import (
 	"crypto/rand"
 	"hash/crc32"
+	"task"
 	"time"
 )
 
@@ -28,6 +29,8 @@ const wal_magic str = "emsqlwl1"
 const wal_header i64 = 64
 const frame_header i64 = 24
 const write_batch i64 = 64
+const max_group_commits i64 = 16
+const max_group_frames i64 = 256
 
 type WalHeader struct {
 	is_valid   bool
@@ -124,8 +127,19 @@ fn (p *Pager) recover(head WalHeader) error {
 	return nil
 }
 
+// Returns the latest state visible to writers (including any pending group-commit batch).
+fn (p *Pager) write_state() *State {
+	if p.pending_state != nil {
+		return p.pending_state
+	}
+	return p.state.load()
+}
+
 // Starts the log over if the database file has all of it and nobody reads it.
 fn (p *Pager) restart_wal() void {
+	if p.pending_state != nil {
+		return
+	}
 	s := p.state.load()
 	if s.frames == 0 || s.backfilled != s.frames {
 		return
@@ -181,7 +195,7 @@ fn (p *Pager) write_wal_header() error {
 	var b [wal_header]u8
 	copy(b[:], wal_magic)
 	put_u32(b[:], 8, u32(p.page_size))
-	put_u32(b[:], 12, p.state.load().meta.page_count)
+	put_u32(b[:], 12, p.write_state().meta.page_count)
 	put_u64(b[:], 16, p.db_id)
 	put_u64(b[:], 24, p.salt)
 	put_u32(b[:], 32, crc32.checksum(b[:32], p.crc))
@@ -208,20 +222,67 @@ fn (p *Pager) write_wal_header() error {
 	return nil
 }
 
+fn (p *Pager) maybe_checkpoint_locked(frames u32, backfilled u32) void {
+	should_checkpoint := false
+	if i64(frames - backfilled) >= p.opts.checkpoint_pages {
+		should_checkpoint = p.last_checkpoint_try == 0 || i64(frames - p.last_checkpoint_try) >= p.opts.checkpoint_pages || !p.has_readers()
+	} else if i64(frames) >= p.opts.checkpoint_pages && backfilled < frames && !p.has_readers() {
+		should_checkpoint = true
+	}
+	if should_checkpoint {
+		p.last_checkpoint_try = frames
+		// The commit is safe in the log. If this fails, a later checkpoint copies the same pages again.
+		_, _ = p.checkpoint_locked()
+	}
+}
+
+// Syncs all pending group-committed frames, publishes them to readers, and wakes waiting writers.
+// The caller must hold the gate.
+fn (p *Pager) flush_sync_locked() error {
+	next := p.pending_state
+	if next == nil {
+		p.gate.needs_flush = false
+		return nil
+	}
+	p.pending_state = nil
+	p.gate.needs_flush = false
+	var sync_err error
+	p.wal.datasync() catch err {
+		// The kernel may have dropped the data, so the state of the file is unknown.
+		p.broken = io_error(err, "a sync of the log failed earlier; reopen the database")
+		sync_err = io_error(err, "sync the log")
+	}
+	if sync_err == nil {
+		p.state.store(next)
+	}
+	for i, ch := range p.sync_waiters {
+		p.sync_waiters[i] = nil
+		_, _ = ch.try_send(sync_err)
+	}
+	p.sync_waiters = p.sync_waiters[:0]
+	if sync_err != nil {
+		return sync_err
+	}
+	p.maybe_checkpoint_locked(next.frames, next.backfilled)
+	return nil
+}
+
 // Appends the pages as one commit and publishes it. The caller holds the gate.
-fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
+// Under sync=FULL with queued writers, may hand off the gate to the next writer
+// and return a channel on which the caller waits for the shared datasync result.
+fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) (*task.Channel<error>, error) {
 	if p.broken != nil {
-		return p.broken
+		return nil, p.broken
 	}
 	p.restart_wal()
 	if !p.has_header {
 		p.write_wal_header() catch err {
 			// A half-written header must not be followed by frames.
 			p.broken = io_error(err, "a write to the log failed earlier; reopen the database")
-			return io_error(err, "start the log")
+			return nil, io_error(err, "start the log")
 		}
 	}
-	old := p.state.load()
+	old := p.write_state()
 	step := p.page_size + frame_header
 	total := len(numbers)
 	chain := p.chain
@@ -253,14 +314,7 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
 		}
 		p.wal.write_at(buf[:n * step], p.frame_offset(old.frames + u32(start) + 1)) catch err {
 			p.discard_tail(err)
-			return io_error(err, "write the log")
-		}
-	}
-	if p.opts.sync == .full {
-		p.wal.datasync() catch err {
-			// The kernel may have dropped the data, so the state of the file is unknown.
-			p.broken = io_error(err, "a sync of the log failed earlier; reopen the database")
-			return io_error(err, "sync the log")
+			return nil, io_error(err, "write the log")
 		}
 	}
 	p.chain = chain
@@ -275,26 +329,33 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) error {
 		sh.mu.lock()
 		sh.add_version(no, old.frames + u32(i) + 1, pages[i])
 		sh.mu.unlock()
+		pages[i] = nil
 	}
 	frames := old.frames + u32(total)
-	p.state.store(&State{meta: meta, frames: frames, backfilled: old.backfilled, generation: old.generation})
-	should_checkpoint := false
-	if i64(frames - old.backfilled) >= p.opts.checkpoint_pages {
-		should_checkpoint = p.last_checkpoint_try == 0 || i64(frames - p.last_checkpoint_try) >= p.opts.checkpoint_pages || !p.has_readers()
-	} else if i64(frames) >= p.opts.checkpoint_pages && old.backfilled < frames && !p.has_readers() {
-		should_checkpoint = true
+	next := &State{meta: meta, frames: frames, backfilled: old.backfilled, generation: old.generation}
+	if p.opts.sync != .full {
+		p.state.store(next)
+		p.maybe_checkpoint_locked(frames, old.backfilled)
+		return nil, nil
 	}
-	if should_checkpoint {
-		p.last_checkpoint_try = frames
-		// The commit is safe in the log. If this fails, a later checkpoint copies the same pages again.
-		_, _ = p.checkpoint_locked()
+	p.pending_state = next
+	synced := p.state.load().frames
+	if len(p.sync_waiters) < max_group_commits && i64(frames - synced) < max_group_frames && p.gate.has_waiters() {
+		ch := task.channel<error>(1)
+		p.sync_waiters = append(p.sync_waiters, ch)
+		p.gate.needs_flush = true
+		if p.gate.release_to_waiter() {
+			return ch, nil
+		}
+		// No waiter was left when handing off; flush immediately while still holding the gate.
+		p.sync_waiters = p.sync_waiters[:len(p.sync_waiters) - 1]
 	}
-	return nil
+	return nil, p.flush_sync_locked()
 }
 
 // Removes frames of a commit that could not be written completely.
 fn (p *Pager) discard_tail(cause error) void {
-	p.wal.truncate(p.frame_offset(p.state.load().frames + 1)) catch {
+	p.wal.truncate(p.frame_offset(p.write_state().frames + 1)) catch {
 		p.broken = io_error(cause, "a write to the log failed earlier; reopen the database")
 	}
 }

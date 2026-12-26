@@ -344,6 +344,8 @@ int main(int argc, char **argv) {
 	run_mixed(p, "full_6r2w", 1, users, posts, 6, 2, duration_ms, 0);
 	snprintf(p, sizeof p, "%s/writers.db", dir);
 	run_mixed(p, "normal_0r8w", 0, users, posts, 0, 8, duration_ms, 0);
+	snprintf(p, sizeof p, "%s/writers_full.db", dir);
+	run_mixed(p, "full_0r8w", 1, users, posts, 0, 8, duration_ms, 0);
 	snprintf(p, sizeof p, "%s/mvcc.db", dir);
 	run_mixed(p, "mvcc_4r4w1s", 0, users, posts, 4, 4, duration_ms, 1);
 	return 0;

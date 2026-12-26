@@ -24,11 +24,13 @@ type Access struct {
 	is_point    bool
 	// The conditions that all of this comes from. Rows found with exact bounds meet them.
 	ensures     []*Node
+	// Non-empty for a multi-index OR union: each branch is scanned and deduplicated by PK.
+	branches    []Access
 }
 
 // Whether all that is needed are the entries of one tree, in ranges.
 fn (a *Access) is_scan() bool {
-	return !a.is_point && (a.index == nil || a.is_covering)
+	return !a.is_point && len(a.branches) == 0 && (a.index == nil || a.is_covering)
 }
 
 // Level is one source of a join, nested inside those before it.
@@ -339,12 +341,9 @@ fn choose_tree(src *Source, index *Index, terms []Term, order []SortKey, has_lim
 	return Choice{access: a, cost: cost, rows: rows, is_sorted: is_sorted, uses_tree: uses_tree}
 }
 
-// Picks the cheapest way to read source i when the sources in placed are known.
-fn choose_access(sources []*Source, i i64, conditions []Condition, placed u64, order []SortKey, has_limit bool) Choice {
+// Picks the cheapest single-tree access for source i.
+fn choose_single_tree(sources []*Source, i i64, conditions []Condition, placed u64, order []SortKey, has_limit bool) Choice {
 	src := sources[i]
-	if src.table == nil || src.table.is_system {
-		return Choice{cost: 2000.0, rows: 1000.0}
-	}
 	terms := terms_for(conditions, sources, i, placed)
 	best := choose_tree(src, nil, terms, order, has_limit, len(sources) == 1)
 	for _, index := range src.table.indexes {
@@ -355,6 +354,83 @@ fn choose_access(sources []*Source, i i64, conditions []Condition, placed u64, o
 		if c.cost < best.cost {
 			best = c
 		}
+	}
+	return best
+}
+
+fn split_any_of(n *Node, out []*Node) []*Node {
+	switch n.op {
+	case .any_of(p):
+		return split_any_of(p.right, split_any_of(p.left, out))
+	default:
+		return append(out, n)
+	}
+}
+
+// Tries to plan a top-level OR condition on source i as a union of indexed branches.
+fn choose_union(sources []*Source, i i64, conditions []Condition, placed u64, order []SortKey, best Choice) Choice {
+	me := u64(1) << u64(i)
+	for _, c := range conditions {
+		if c.mask & me == 0 || c.mask & (placed | me) != c.mask {
+			continue
+		}
+		switch c.node.op {
+		case .any_of:
+		default:
+			continue
+		}
+		if !can_prune_expr(c.node) {
+			continue
+		}
+		disjuncts := split_any_of(c.node, nil)
+		if len(disjuncts) < 2 || len(disjuncts) > 8 {
+			continue
+		}
+		branches := make([]Access, 0, len(disjuncts))
+		cost := 0.0
+		rows := 0.0
+		ok := true
+		for _, d := range disjuncts {
+			bconds := conditions_of(split_all_of(d, nil), sources)
+			bc := choose_single_tree(sources, i, bconds, placed, nil, false)
+			if !bc.uses_tree {
+				ok = false
+				break
+			}
+			branches = append(branches, bc.access)
+			cost += bc.cost
+			rows += bc.rows
+		}
+		if !ok || rows >= guess_rows {
+			continue
+		}
+		// Account for PK deduplication and any required sort after the union.
+		cost += rows * 0.5
+		if len(order) > 0 {
+			cost += rows * 0.8
+		}
+		if cost < best.cost {
+			best = Choice{
+				access: Access{branches: branches},
+				cost: cost,
+				rows: rows,
+				is_sorted: false,
+				uses_tree: true,
+			}
+		}
+	}
+	return best
+}
+
+// Picks the cheapest way to read source i when the sources in placed are known.
+fn choose_access(sources []*Source, i i64, conditions []Condition, placed u64, order []SortKey, has_limit bool) Choice {
+	src := sources[i]
+	if src.table == nil || src.table.is_system {
+		return Choice{cost: 2000.0, rows: 1000.0}
+	}
+	best := choose_single_tree(sources, i, conditions, placed, order, has_limit)
+	if !best.uses_tree {
+		best = choose_union(sources, i, conditions, placed, order, best)
 	}
 	return best
 }
@@ -533,9 +609,83 @@ fn plan_joins(core *CorePlan, s *Scope, where []*Node, has_limit bool) error {
 	}
 	if core.grouping != nil && !core.is_grouped && len(core.grouping.calls) == 1 && len(core.grouping.keys) == 0 && core.grouping.calls[0].func == .count_rows {
 		l := core.levels[0]
-		core.count_only = len(sources) == 1 && len(l.other_filters) == 0 && l.source.table != nil && !l.source.table.is_system
+		if len(sources) == 1 && l.source.table != nil && !l.source.table.is_system {
+			if len(l.other_filters) == 0 {
+				core.count_only = true
+			} else if guards, ok := find_count_guards(l, sources); ok {
+				core.guarded_count = true
+				core.count_guards = guards
+			}
+		}
 	}
 	return nil
+}
+
+// Extracts (slot, value) from an equality node `slot = value` or `value = slot`
+// where value does not depend on any table source.
+fn eq_slot_const(n *Node, sources []*Source) (i64, *Node, bool) {
+	switch n.op {
+	case .compare(c):
+		if c.op != .eq {
+			return -1, nil, false
+		}
+		if s := slot_of(c.left); s >= 0 && node_mask(c.right, sources) == 0 {
+			return s, c.right, true
+		}
+		if s := slot_of(c.right); s >= 0 && node_mask(c.left, sources) == 0 {
+			return s, c.left, true
+		}
+	default:
+	}
+	return -1, nil, false
+}
+
+fn find_disjunct_guard(n *Node, ensures []*Node, sources []*Source) (ImpliedCheck, bool) {
+	switch n.op {
+	case .any_of(p):
+		if g, ok := find_disjunct_guard(p.left, ensures, sources); ok {
+			return g, true
+		}
+		return find_disjunct_guard(p.right, ensures, sources)
+	default:
+	}
+	slot, val, ok := eq_slot_const(n, sources)
+	if !ok {
+		return ImpliedCheck{}, false
+	}
+	for _, e := range ensures {
+		eslot, eval_node, eok := eq_slot_const(e, sources)
+		if eok && eslot == slot {
+			return ImpliedCheck{left: val, right: eval_node}, true
+		}
+	}
+	return ImpliedCheck{}, false
+}
+
+// Checks whether every residual filter on l is a pure OR that becomes redundant
+// whenever a pair of source-independent expressions evaluate equal at runtime
+// (e.g. `(published = $1 OR author = $2) AND published = $3` when $1 == $3).
+fn find_count_guards(l *Level, sources []*Source) ([]ImpliedCheck, bool) {
+	if len(l.access.ensures) == 0 {
+		return nil, false
+	}
+	guards := []ImpliedCheck{}
+	for _, f := range l.other_filters {
+		switch f.op {
+		case .any_of:
+		default:
+			return nil, false
+		}
+		if !can_prune_expr(f) {
+			return nil, false
+		}
+		g, ok := find_disjunct_guard(f, l.access.ensures, sources)
+		if !ok {
+			return nil, false
+		}
+		guards = append(guards, g)
+	}
+	return guards, len(guards) > 0
 }
 
 // For a lone min or max of a column, returns the order in which the first row has the answer.
@@ -555,6 +705,39 @@ fn minmax_order(core *CorePlan, sources []*Source) []SortKey {
 
 // ---- EXPLAIN ----
 
+fn describe_branch(t *Table, a *Access) str {
+	path := t.primary_key
+	via := "PRIMARY KEY"
+	if a.index != nil {
+		path = append(append([]i64{}, ...a.index.columns), ...t.primary_key)
+		via = "INDEX " + a.index.name
+	}
+	terms := []str{}
+	for i := range len(a.equal) {
+		if a.null_ok[i] {
+			terms = append(terms, t.columns[path[i]].name + " IS NULL")
+		} else {
+			terms = append(terms, t.columns[path[i]].name + "=?")
+		}
+	}
+	if len(a.equal) < len(path) {
+		next := t.columns[path[len(a.equal)]].name
+		if a.one_of != nil {
+			terms = append(terms, next + " IN (?)")
+		}
+		if a.low != nil {
+			terms = append(terms, next + a.low_op.sql() + "?")
+		}
+		if a.high != nil {
+			terms = append(terms, next + a.high_op.sql() + "?")
+		}
+	}
+	if len(terms) > 0 {
+		return via + " (" + strings.join(terms, " AND ") + ")"
+	}
+	return via
+}
+
 fn (l *Level) describe() str {
 	src := l.source
 	name := src.name
@@ -569,42 +752,50 @@ fn (l *Level) describe() str {
 	if src.table != nil && !src.table.is_system {
 		a := l.access
 		t := src.table
-		path := t.primary_key
-		via := "PRIMARY KEY"
-		if a.index != nil {
-			path = append(append([]i64{}, ...a.index.columns), ...t.primary_key)
-			via = "INDEX " + a.index.name
-			if a.is_covering {
-				via = "COVERING " + via
+		if len(a.branches) > 0 {
+			parts := make([]str, 0, len(a.branches))
+			for i := range len(a.branches) {
+				parts = append(parts, describe_branch(t, &a.branches[i]))
 			}
-		}
-		terms := []str{}
-		for i := range len(a.equal) {
-			if a.null_ok[i] {
-				terms = append(terms, t.columns[path[i]].name + " IS NULL")
-			} else {
-				terms = append(terms, t.columns[path[i]].name + "=?")
+			out = "MULTI-INDEX OR " + name + " (" + strings.join(parts, ", ") + ")"
+		} else {
+			path := t.primary_key
+			via := "PRIMARY KEY"
+			if a.index != nil {
+				path = append(append([]i64{}, ...a.index.columns), ...t.primary_key)
+				via = "INDEX " + a.index.name
+				if a.is_covering {
+					via = "COVERING " + via
+				}
 			}
-		}
-		if len(a.equal) < len(path) {
-			next := t.columns[path[len(a.equal)]].name
-			if a.one_of != nil {
-				terms = append(terms, next + " IN (?)")
+			terms := []str{}
+			for i := range len(a.equal) {
+				if a.null_ok[i] {
+					terms = append(terms, t.columns[path[i]].name + " IS NULL")
+				} else {
+					terms = append(terms, t.columns[path[i]].name + "=?")
+				}
 			}
-			if a.low != nil {
-				terms = append(terms, next + a.low_op.sql() + "?")
+			if len(a.equal) < len(path) {
+				next := t.columns[path[len(a.equal)]].name
+				if a.one_of != nil {
+					terms = append(terms, next + " IN (?)")
+				}
+				if a.low != nil {
+					terms = append(terms, next + a.low_op.sql() + "?")
+				}
+				if a.high != nil {
+					terms = append(terms, next + a.high_op.sql() + "?")
+				}
 			}
-			if a.high != nil {
-				terms = append(terms, next + a.high_op.sql() + "?")
+			if len(terms) > 0 {
+				out = "SEARCH " + name + " USING " + via + " (" + strings.join(terms, " AND ") + ")"
+			} else if a.index != nil {
+				out += " USING " + via
 			}
-		}
-		if len(terms) > 0 {
-			out = "SEARCH " + name + " USING " + via + " (" + strings.join(terms, " AND ") + ")"
-		} else if a.index != nil {
-			out += " USING " + via
-		}
-		if a.is_reverse {
-			out += " BACKWARD"
+			if a.is_reverse {
+				out += " BACKWARD"
+			}
 		}
 	}
 	if len(l.hash_outer) > 0 {

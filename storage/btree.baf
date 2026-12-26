@@ -2,6 +2,7 @@ import (
 	"bytes"
 	"github.com/twharmon/emsql/dberr"
 	"hint"
+	"simd"
 	"slices"
 	"strconv"
 	"unsafe"
@@ -182,11 +183,17 @@ fn (tx *Tx) compact_page(page []u8) void {
 
 // Moves the positions of the cells from i on up by one. There are n.
 fn open_place(page []u8, i i64, n i64) void {
-	// From the end, in steps of 8 bytes. For such a short distance, `copy` takes one
-	// byte after the other. See BAF_PROBLEMS.md.
+	// From the end, in steps of 16 then 8 bytes. For such a short distance, `copy`
+	// takes one byte after the other. See BAF_PROBLEMS.md.
 	start := page_header + i * 2
 	at := page_header + n * 2
-	for at - start >= 8 {
+	base := unsafe.slice_ptr(page).addr()
+	for at - start >= 16 {
+		at -= 16
+		v := simd.load(base + u64(at))
+		simd.store(base + u64(at + 2), v)
+	}
+	if at - start >= 8 {
 		at -= 8
 		put_u64(page, at + 2, get_u64(page, at))
 	}
@@ -198,7 +205,22 @@ fn open_place(page []u8, i i64, n i64) void {
 
 // Moves the positions of the cells after i down by one. There are n.
 fn close_place(page []u8, i i64, n i64) void {
-	copy(page[page_header + i * 2:], page[page_header + i * 2 + 2:page_header + n * 2])
+	at := page_header + i * 2
+	end := page_header + (n - 1) * 2
+	base := unsafe.slice_ptr(page).addr()
+	for end - at >= 16 {
+		v := simd.load(base + u64(at + 2))
+		simd.store(base + u64(at), v)
+		at += 16
+	}
+	if end - at >= 8 {
+		put_u64(page, at, get_u64(page, at + 2))
+		at += 8
+	}
+	for at < end {
+		put_u16(page, at, get_u16(page, at + 2))
+		at += 2
+	}
 }
 
 // Inserts a cell before cell i. Returns false if it does not fit.
@@ -480,6 +502,32 @@ pub fn get(tx *Tx, root u32, key []u8) ([]u8, bool, error) {
 	return try cell_value(tx, page, i), true, nil
 }
 
+// Returns the first key that starts with prefix, if any exists.
+pub fn first_with_prefix(tx *Tx, root u32, prefix []u8) ([]u8, bool, error) {
+	if !tx.is_writable && !tx.is_done {
+		needle := new_needle(prefix)
+		page := try find_leaf(tx, root, &needle)
+		i, _ := search_leaf(page, &needle)
+		if hint.likely(i < cell_count(page)) {
+			k := cell_key(page, i)
+			if len(k) >= len(prefix) && bytes.compare(k[:len(prefix)], prefix) == 0 {
+				return k, true, nil
+			}
+			return nil, false, nil
+		}
+	}
+	c := new_cursor(tx, root)
+	try c.seek(prefix)
+	if !c.is_valid {
+		return nil, false, nil
+	}
+	k := c.key()
+	if len(k) >= len(prefix) && bytes.compare(k[:len(prefix)], prefix) == 0 {
+		return k, true, nil
+	}
+	return nil, false, nil
+}
+
 // Returns the leaf that has key, if any does. For read transactions only.
 fn find_leaf(tx *Tx, root u32, needle *Needle) ([]u8, error) {
 	tx.lookups++
@@ -653,10 +701,21 @@ pub type Finger struct {
 	first      u64
 	last       u64
 	has_bounds bool
+	misses     u8
+	skip       u8
 }
 
 fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 	needle := new_needle(key)
+	if f.skip > 0 {
+		f.skip--
+		page := try find_leaf(tx, root, &needle)
+		i, found := search_leaf(page, &needle)
+		if !found {
+			return nil, 0, false, nil
+		}
+		return page, i, true, nil
+	}
 	if f.page != nil && !tx.is_done && !tx.expired() {
 		n := cell_count(f.page)
 		if !f.has_bounds {
@@ -671,6 +730,7 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 				size, at := read_size(f.page, cell_at(f.page, f.idx + 1))
 				if needle.compare(f.page, at, size) == 0 {
 					f.idx++
+					f.misses = 0
 					return f.page, f.idx, true, nil
 				}
 			}
@@ -682,8 +742,16 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 					return nil, 0, false, nil
 				}
 				f.idx = i
+				f.misses = 0
 				return f.page, i, true, nil
 			}
+		}
+		f.misses++
+		if f.misses >= 4 {
+			f.misses = 0
+			f.skip = 64
+			f.page = nil
+			f.has_bounds = false
 		}
 	}
 	page := try find_leaf(tx, root, &needle)
@@ -691,9 +759,11 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 	if !found {
 		return nil, 0, false, nil
 	}
-	f.page = page
-	f.idx = i
-	f.has_bounds = false
+	if f.skip == 0 {
+		f.page = page
+		f.idx = i
+		f.has_bounds = false
+	}
 	return page, i, true, nil
 }
 
@@ -885,6 +955,7 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 		}
 		if level == 0 {
 			// The root keeps its number: its content moves to a new child, which is split instead.
+			tx.changes.append_root = 0
 			no, child := try tx.alloc(page[8])
 			copy(child[8:], page[8:])
 			init_page(page, type_interior)
@@ -896,6 +967,7 @@ fn insert_at(tx *Tx, path []Step, cell []u8) error {
 			continue
 		}
 
+		tx.changes.append_root = 0
 		is_last := step.idx == cell_count(page)
 		for i := 0; i < level && is_last; i++ {
 			above := try tx.get(path[i].no)
@@ -1163,6 +1235,7 @@ fn shrink_root(tx *Tx, root u32) error {
 
 // Removes all keys and keeps the root page.
 pub fn clear(tx *Tx, root u32) error {
+	tx.changes.append_root = 0
 	budget := new_budget()
 	try free_below(tx, root, 0, &budget)
 	page := try tx.get_mut(root)
@@ -1172,6 +1245,7 @@ pub fn clear(tx *Tx, root u32) error {
 
 // Removes the tree and its root page.
 pub fn drop_tree(tx *Tx, root u32) error {
+	tx.changes.append_root = 0
 	budget := new_budget()
 	try free_below(tx, root, 0, &budget)
 	return tx.free(root)

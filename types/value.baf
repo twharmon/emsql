@@ -5,6 +5,7 @@ import (
 	"github.com/twharmon/emsql/dberr"
 	"encoding/hex"
 	"hint"
+	"simd"
 	"strconv"
 	"strings"
 	"time"
@@ -495,6 +496,15 @@ pub fn is_utf8(s str) bool {
 	n := len(s)
 	if n >= 8 {
 		p := unsafe.str_ptr(s)
+		if n >= 16 {
+			base := p.addr()
+			for i + 16 <= n {
+				if simd.mask8(simd.load(base + u64(i))) != 0 {
+					break
+				}
+				i += 16
+			}
+		}
 		for i + 8 <= n {
 			if p.add(i).cast<u64>().load_unaligned() & 0x8080808080808080 != 0 {
 				break
@@ -578,12 +588,20 @@ pub fn sort_prefix(v Value) u64 {
 			bits = 0xffffffffffffffff
 		}
 	case .text(s):
-		for i := 0; i < 8 && i < len(s); i++ {
-			bits = bits | u64(s[i]) << u64(56 - 8 * i)
+		if len(s) >= 8 {
+			bits = swap_bytes(unsafe.str_ptr(s).cast<u64>().load_unaligned())
+		} else {
+			for i := 0; i < len(s); i++ {
+				bits = bits | u64(s[i]) << u64(56 - 8 * i)
+			}
 		}
 	case .blob(b):
-		for i := 0; i < 8 && i < len(b); i++ {
-			bits = bits | u64(b[i]) << u64(56 - 8 * i)
+		if len(b) >= 8 {
+			bits = swap_bytes(unsafe.slice_ptr(b).cast<u64>().load_unaligned())
+		} else {
+			for i := 0; i < len(b); i++ {
+				bits = bits | u64(b[i]) << u64(56 - 8 * i)
+			}
 		}
 	case .null:
 	default:
