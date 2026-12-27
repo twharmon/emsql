@@ -105,7 +105,8 @@ fn (x *Txn) create_table(def *sql.CreateTable) error {
 		try x.add_index(unique_index(t.name, u), t, true)
 	}
 	try x.changed_schema()
-	return check_foreign_keys(x.schema.find(def.name))
+	try check_foreign_keys(x.schema.find(def.name))
+	return check_key_updates(x.schema.find(def.name), 0)
 }
 
 // A missing parent table may still come, but a wrong key would never work.
@@ -113,6 +114,26 @@ fn check_foreign_keys(t *Table) error {
 	for _, fk := range t.foreign_keys {
 		if fk.problem != "" && fk.parent != nil {
 			return dberr.new(.schema, fk.problem)
+		}
+	}
+	return nil
+}
+
+// Refuses a column that would become NULL and also follow its parent when that
+// changes. Looks at the foreign keys from first on, as older files may have some.
+fn check_key_updates(t *Table, first i64) error {
+	for i := first; i < len(t.foreign_keys); i++ {
+		a := t.foreign_keys[i]
+		for _, b := range t.foreign_keys[:i] {
+			x, y := a.def.on_update, b.def.on_update
+			if !(x == .cascade && y == .set_null || x == .set_null && y == .cascade) {
+				continue
+			}
+			for _, c := range a.columns {
+				if slices.contains(b.columns, c) {
+					return dberr.new(.schema, "column " + t.name + "." + t.columns[c].name + " cannot have ON UPDATE CASCADE and ON UPDATE SET NULL, in foreign keys " + b.name + " and " + a.name)
+				}
+			}
 		}
 	}
 	return nil

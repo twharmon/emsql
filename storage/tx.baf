@@ -2,6 +2,7 @@ import (
 	"atomic"
 	"github.com/twharmon/emsql/dberr"
 	"slices"
+	"task"
 	"time"
 )
 
@@ -71,6 +72,12 @@ type Changes struct {
 	// Whether nobody was reading at the first change, so that the old versions of
 	// pages can leave the cache.
 	is_alone    bool
+
+	// The transaction that this one shows as it was, see statement_start.
+	origin    *Tx
+	// Where origin.changes.undo has each page, for its first undo_seen entries.
+	undo_of   map[u32][]i64
+	undo_seen i64
 }
 
 type Upper struct {
@@ -403,11 +410,15 @@ pub fn (tx *Tx) commit() error {
 	tx.return_changes()
 	wait_ch, err := p.append_commit(numbers, pages, meta)
 	if wait_ch != nil {
-		sync_err, recv_err := wait_ch.recv()
-		if recv_err != nil {
-			return recv_err
-		}
-		return sync_err
+		// The commit is in the log, and the next sync makes it durable. A canceled task
+		// waits for that as well: an error would say that nothing had changed.
+		return task.shield(time.nanoseconds(0), _ => {
+			sync_err, recv_err := wait_ch.recv()
+			if recv_err != nil {
+				return recv_err
+			}
+			return sync_err
+		})
 	}
 	for i := range len(pages) {
 		pages[i] = nil
@@ -496,6 +507,12 @@ fn (tx *Tx) get(no u32) ([]u8, error) {
 		if d != nil {
 			return d.data, nil
 		}
+		if tx.changes.origin != nil {
+			page := tx.page_at_start(no)
+			if page != nil {
+				return page, nil
+			}
+		}
 	}
 	if no == 0 || no > tx.meta.page_count {
 		return nil, corrupt("there is a reference to " + page_name(no) + ", which does not exist")
@@ -508,6 +525,56 @@ fn (tx *Tx) get(no u32) ([]u8, error) {
 		return nil, expired_error()
 	}
 	return page, nil
+}
+
+// Returns the database as it was at the last `begin_statement`, for reading while
+// the statement goes on. It is of no use after the statement.
+pub fn (tx *Tx) statement_start() *Tx {
+	// As a write transaction, it looks for pages in changes first.
+	return &Tx{
+		pager: tx.pager, is_writable: true, meta: tx.changes.saved_meta, state: tx.state, read_mark: tx.read_mark,
+		started: tx.started, changes: &Changes{origin: tx, undo_of: make(map[u32][]i64)},
+	}
+}
+
+// Returns a page as it was when the statement of origin began, or nil if the
+// transaction had not changed it by then. Goes back like undo_statement, on a copy.
+fn (tx *Tx) page_at_start(no u32) []u8 {
+	view := tx.changes
+	c := view.origin.changes
+	for ; view.undo_seen < len(c.undo); view.undo_seen++ {
+		changed := c.undo[view.undo_seen].no
+		view.undo_of[changed] = append(view.undo_of[changed] or nil, view.undo_seen)
+	}
+	steps := view.undo_of[no] or nil
+	if len(steps) > 0 && c.undo[steps[0]].prev == nil {
+		return nil
+	}
+	var page []u8
+	held := view.origin.find_dirty(no)
+	if held != nil {
+		page = slices.clone(held.data)
+	}
+	for i := len(steps) - 1; i >= 0; i-- {
+		u := c.undo[steps[i]]
+		if u.prev == nil {
+			held = nil
+			page = nil
+			continue
+		}
+		if u.copy != nil {
+			page = slices.clone(u.copy)
+		} else if u.prev != held {
+			page = slices.clone(u.prev.data)
+		}
+		held = u.prev
+		u.small.take_back(page, c.saved)
+	}
+	if page != nil {
+		// It stays as it is, unlike what the statement does to the page.
+		tx.put_dirty(no, tx.new_dirty(page))
+	}
+	return page
 }
 
 fn (tx *Tx) expired() bool {

@@ -1,0 +1,186 @@
+import (
+	"atomic"
+	"errors"
+	"fmt"
+	"github.com/twharmon/emsql/storage"
+	"github.com/twharmon/emsql/storage/simfs"
+	"task"
+	"testing"
+	"time"
+)
+
+// With SyncMode.full, writers that wait in line share a sync of the log. These tests
+// check what a commit says about it.
+
+// SlowSyncVfs takes a while for each sync, also of the log, so that writers get in line.
+type SlowSyncVfs struct {
+	inner *SlowVfs
+}
+
+fn (v *SlowSyncVfs) open(path str, mode storage.OpenMode) (storage.File, error) {
+	f := try v.inner.inner.open(path, mode)
+	return &SlowFile{inner: f, vfs: v.inner}, nil
+}
+
+fn (v *SlowSyncVfs) exists(path str) bool {
+	return v.inner.exists(path)
+}
+
+fn (v *SlowSyncVfs) remove(path str) error {
+	return v.inner.remove(path)
+}
+
+fn (v *SlowSyncVfs) sync_parent(path str) error {
+	return v.inner.sync_parent(path)
+}
+
+type Shared struct {
+	is_hit  bool
+	commits i64
+	syncs   i64
+}
+
+// Several tasks write until the power goes at some operation, or only that one fails.
+// All commits that returned nil have to be there afterwards.
+fn share_syncs_until_fault(seed u64, fail_at i64, is_power bool) (Shared, error) {
+	fs := simfs.create(seed)
+	opts := options(&SlowSyncVfs{inner: &SlowVfs{inner: fs, before_sync: () => time.sleep(time.microseconds(100))}})
+	opts.checkpoint_pages = 12
+	opts.cache_bytes = 1
+	p := try storage.open("g", opts)
+	root := try new_tree(p)
+	syncs := fs.syncs
+	if is_power {
+		fs.fail_at = fs.ops + fail_at
+	} else {
+		fs.fail_once_at = fs.ops + fail_at
+	}
+	writers := 6
+	last := make([]i64, writers)
+	try task.scope(s => {
+		for w := range writers {
+			s.spawn(() => {
+				for range 25 {
+					n, err := commit_next(p, root)
+					if err != nil {
+						break
+					}
+					last[w] = n
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	out := Shared{is_hit: fs.hits > 0 || is_power && fs.ops >= fs.fail_at, syncs: fs.syncs - syncs}
+	for _, n := range last {
+		if n > out.commits {
+			out.commits = n
+		}
+	}
+
+	opts.vfs = fs.crash()
+	after := try storage.open("g", opts)
+	kept := try check_commits(after, root)
+	if kept < out.commits {
+		return out, errors.new(fmt.sprintf("commit %d was acknowledged, but only %d are there", out.commits, kept))
+	}
+	_ = try commit_next(after, root)
+	return out, after.close()
+}
+
+fn test_faults_while_writers_share_syncs(t *testing.T) void {
+	var hits atomic.I64
+	var commits atomic.I64
+	var syncs atomic.I64
+	task.scope(s => {
+		for part := range 8 {
+			s.spawn(() => {
+				for i := range 40 {
+					fail_at := 1 + part + i * 8
+					out := share_syncs_until_fault(u64(9000 + part * 100 + i), fail_at, i % 3 != 0) catch err {
+						return errors.new(fmt.sprintf("fault at step %d: %s", fail_at, err.error()))
+					}
+					if out.is_hit {
+						_ = hits.add(1)
+					}
+					_ = commits.add(out.commits)
+					_ = syncs.add(out.syncs)
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		t.error(err.error())
+	}
+	t.assert(hits.load() > 100, fmt.sprintf("only %d runs had their fault", hits.load()))
+	t.assert(syncs.load() < commits.load(), fmt.sprintf("%d commits took %d syncs, so none were shared", commits.load(), syncs.load()))
+}
+
+// Cancels a task whose commit waits for the next writer, with which it shares a sync.
+// By then nothing can stop the commit, so it must not say that it failed.
+fn cancel_while_sharing() error {
+	p := try storage.open("c", options(storage.new_mem_vfs()))
+	root := try new_tree(p)
+	var is_first_open atomic.Bool
+	var asks_second atomic.Bool
+	var is_second_open atomic.Bool
+	var is_canceled atomic.Bool
+	var was_shared atomic.Bool
+	var first_error error
+	try task.supervise(s => {
+		s.spawn(() => {
+			_ = task.scope(own => {
+				own.spawn(() => {
+					try wait_for(&is_second_open)
+					own.cancel()
+					is_canceled.store(true)
+					return nil
+				})
+				tx := try p.begin_write()
+				defer tx.rollback()
+				is_first_open.store(true)
+				try storage.put(tx, root, []u8("first"), []u8("1"))
+				try wait_for(&asks_second)
+				time.sleep(time.milliseconds(50)) // until the second one is in line
+				first_error = tx.commit()
+				was_shared.store(is_second_open.load())
+				return nil
+			})
+			return nil
+		})
+		s.spawn(() => {
+			try wait_for(&is_first_open)
+			asks_second.store(true)
+			tx := try p.begin_write()
+			defer tx.rollback()
+			is_second_open.store(true)
+			try wait_for(&is_canceled)
+			time.sleep(time.milliseconds(20)) // until the first one has noticed
+			try storage.put(tx, root, []u8("second"), []u8("1"))
+			return tx.commit()
+		})
+		return nil
+	})
+	if !was_shared.load() {
+		return errors.new("the first commit did not wait for the second writer")
+	}
+	rd := try p.begin_read()
+	defer rd.rollback()
+	_, is_there := try storage.get(rd, root, []u8("first"))
+	if !is_there {
+		return errors.new("the first commit is missing")
+	}
+	if first_error != nil {
+		return errors.new("a commit that is there failed with: " + first_error.error())
+	}
+	rd.rollback()
+	return p.close()
+}
+
+fn test_cancel_while_writers_share_a_sync(t *testing.T) void {
+	cancel_while_sharing() catch err {
+		t.error(err.error())
+	}
+}

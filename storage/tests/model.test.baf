@@ -12,8 +12,14 @@ import (
 	"time"
 )
 
-// Compares a tree with the model in both directions and checks the file's structure.
+// Compares a tree with the model and checks the file's structure.
 fn verify(tx *storage.Tx, root u32, model map[str]str) error {
+	try verify_tree(tx, root, model)
+	return check(tx, []u32{root})
+}
+
+// Compares a tree with the model in both directions.
+fn verify_tree(tx *storage.Tx, root u32, model map[str]str) error {
 	keys := []str{}
 	for k, _ := range model {
 		keys = append(keys, k)
@@ -56,8 +62,7 @@ fn verify(tx *storage.Tx, root u32, model map[str]str) error {
 		}
 		try verify_cells(tx, root, model, keys, size, []u8{255, 255})
 	}
-	try verify_count_range(tx, root, keys)
-	return check(tx, []u32{root})
+	return verify_count_range(tx, root, keys)
 }
 
 fn verify_count_range(tx *storage.Tx, root u32, keys []str) error {
@@ -206,9 +211,24 @@ fn random_ops(seed u64) error {
 		for range r.next(80) {
 			w.begin_statement()
 			kept := clone_model(model)
+			var start *storage.Tx
+			if r.next(8) == 0 {
+				start = w.statement_start()
+			}
 			for range 1 + r.next(6) {
 				// Late rounds use fewer keys, so the tree shrinks again.
 				try change(w, root, model, r, 600)
+				if start != nil {
+					key := make_key(r.next(600))
+					value, found := try storage.get(start, root, key)
+					want, is_there := kept[str(key)]
+					if found != is_there || found && str(value) != want {
+						return errors.new("the start of a statement has a wrong value")
+					}
+				}
+			}
+			if start != nil {
+				try errors.wrap(verify_tree(start, root, kept), "the start of a statement")
 			}
 			if r.next(6) == 0 {
 				w.undo_statement()
@@ -216,6 +236,14 @@ fn random_ops(seed u64) error {
 			}
 		}
 		if round % 20 == 19 {
+			w.begin_statement()
+			start := w.statement_start()
+			try storage.clear(w, root)
+			for i := range 200 {
+				// These take the pages that are free now.
+				try storage.put(w, root, make_key(1000 + i), make_value(r))
+			}
+			try errors.wrap(verify_tree(start, root, model), "the start of a statement that clears")
 			try storage.clear(w, root)
 			model = make(map[str]str)
 		}

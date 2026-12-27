@@ -161,6 +161,10 @@ pub type Run struct {
 	// The next number of the identity column of the table that an INSERT fills.
 	sequence     i64
 	has_sequence bool
+	// The database before the statement, for an INSERT whose DO UPDATE has subqueries.
+	start        *storage.Tx
+	// Rows whose RETURNING has subqueries, which see what the statement did as a whole.
+	late         [][]types.Value
 
 	// For the next time the transaction runs the same statement.
 	prepared *Prepared

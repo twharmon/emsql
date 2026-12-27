@@ -28,7 +28,9 @@ type InsertPlan struct {
 	is_update    bool
 	set          []SetColumn
 	where        *Node
+	sees_start   bool // whether set or where have subqueries, which see the table before the statement
 	returning    []*Node
+	returns_late bool // whether returning has subqueries, which see the finished statement
 	defaults     []i64 // the columns that get their DEFAULT
 	has_identity bool // whether the identity column is given
 	is_single    bool // whether query is one row of VALUES
@@ -42,6 +44,8 @@ type ChangePlan struct {
 	is_delete        bool
 	set              []SetColumn
 	returning        []*Node
+	// Whether returning has subqueries, which see the finished statement.
+	returns_late     bool
 	// Whether there is at most one row, and nothing needs its values after it is
 	// stored. They can then share the memory of its page.
 	is_single        bool
@@ -164,10 +168,12 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 			s := &Scope{}
 			try s.add_source(table_source(t, q.alias))
 			try s.add_source(table_source(t, "excluded"))
+			subqueries := b.caches
 			p.set = try b.set_columns(s, t, c.assignments)
 			if c.where != nil {
 				p.where = try b.condition(s, *c.where)
 			}
+			p.sees_start = b.caches > subqueries
 		}
 	}
 	for i, c := range t.columns {
@@ -178,8 +184,10 @@ fn (b *Binder) insert(q *sql.Insert) (*InsertPlan, []OutputColumn, error) {
 	p.is_single = p.query != nil && len(p.query.cores) == 1 && len(p.query.cores[0].values) == 1 && p.query.limit == nil && p.query.offset == nil
 	p.has_identity = slices.contains(p.columns, t.identity)
 	p.finds_first = p.has_conflict || slices.contains_func(t.indexes, index => index.is_unique)
+	subqueries := b.caches
 	nodes, columns := try b.returning(t, q.alias, q.returning)
 	p.returning = nodes
+	p.returns_late = b.caches > subqueries
 	return p, columns, nil
 }
 
@@ -276,8 +284,10 @@ fn (b *Binder) change(table str, alias str, set []sql.Assignment, where *sql.Exp
 		}
 		p.can_direct = can_direct
 	}
+	subqueries := b.caches
 	nodes, columns := try b.returning(t, alias, returning)
 	p.returning = nodes
+	p.returns_late = b.caches > subqueries
 	return p, columns, nil
 }
 
@@ -898,12 +908,40 @@ fn (r *Run) verify_key(c KeyCheck) error {
 	}
 }
 
+fn (a KeyAction) is_deleting() bool {
+	return a.fresh == nil && a.fk.def.on_delete == .cascade
+}
+
+// Takes the actions that are next. Rows that go away go first: whether another
+// foreign key would also change such a row must not depend on their order.
+fn (r *Run) take_actions() []KeyAction {
+	actions := r.actions
+	r.actions = nil
+	count := 0
+	for _, a := range actions {
+		if a.is_deleting() {
+			count++
+		}
+	}
+	if count == 0 || count == len(actions) {
+		return actions
+	}
+	deletes := make([]KeyAction, 0, count)
+	for _, a := range actions {
+		if a.is_deleting() {
+			deletes = append(deletes, a)
+		} else {
+			r.actions = append(r.actions, a)
+		}
+	}
+	return deletes
+}
+
 // Carries out the actions of foreign keys and then checks them. Runs at the
 // end of a statement, so rows can come in any order.
 fn (r *Run) settle(txn *Txn) error {
 	for len(r.actions) > 0 {
-		actions := r.actions
-		r.actions = nil
+		actions := r.take_actions()
 		for start := 0; start < len(actions); {
 			// Neighbors for the same key are handled in one go.
 			fk := actions[start].fk
@@ -1001,9 +1039,13 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 			source = append(source, row)
 		}
 	}
+	if p.sees_start && len(source) > 1 {
+		r.start = r.tx.statement_start()
+	}
 	for _, values := range source {
 		try r.insert_row(p, values, nil, out)
 	}
+	r.start = nil
 	return r.save_identity(t)
 }
 
@@ -1058,7 +1100,7 @@ fn (r *Run) insert_row(p *InsertPlan, values []types.Value, nodes []*Node, out *
 			return unique_error(t, nil, row)
 		}
 		out.affected++
-		return r.add_returning(p.returning, stored, out)
+		return r.add_returning(p.returning, p.returns_late, stored, out)
 	}
 	conflict, index := try r.find_conflict(p, row)
 	if conflict != nil {
@@ -1071,17 +1113,38 @@ fn (r *Run) insert_row(p *InsertPlan, values []types.Value, nodes []*Node, out *
 		b, _ := try storage.get(r.tx, t.root, conflict)
 		old := try t.read(conflict, b)
 		f := &Frame{run: r, regs: append(append([]types.Value{}, ...old), ...row)}
-		if p.where != nil && !(try is_true(p.where, f)) {
+		stored = slices.clone(old)
+		if !(try r.update_conflict(p, stored, f)) {
 			return nil
 		}
-		stored = slices.clone(old)
-		try set_values(t, p.set, stored, f, false)
 		try r.update_rows(t, []RowChange{RowChange{old: old, row: stored}})
 	} else {
 		_ = try r.store_row(t, row, false)
 	}
 	out.affected++
-	return r.add_returning(p.returning, stored, out)
+	return r.add_returning(p.returning, p.returns_late, stored, out)
+}
+
+// Computes the row that DO UPDATE stores, which starts as a copy of the old one.
+// Returns false if its WHERE does not want that.
+fn (r *Run) update_conflict(p *InsertPlan, row []types.Value, f *Frame) (bool, error) {
+	if r.start == nil {
+		return compute_conflict(p, row, f)
+	}
+	// Otherwise the order of the new rows would matter.
+	now := r.tx
+	r.tx = r.start
+	is_wanted, err := compute_conflict(p, row, f)
+	r.tx = now
+	return is_wanted, err
+}
+
+fn compute_conflict(p *InsertPlan, row []types.Value, f *Frame) (bool, error) {
+	if p.where != nil && !(try is_true(p.where, f)) {
+		return false, nil
+	}
+	try set_values(p.table, p.set, row, f, false)
+	return true, nil
 }
 
 // Returns a row that conflicts with a new one, and the index where. The target
@@ -1122,10 +1185,28 @@ fn set_values(t *Table, set []SetColumn, row []types.Value, f *Frame, can_share 
 	return nil
 }
 
-fn (r *Run) add_returning(nodes []*Node, row []types.Value, out *Rows) error {
+// Adds the result of RETURNING for a row, or leaves it to finish_returning.
+fn (r *Run) add_returning(nodes []*Node, is_late bool, row []types.Value, out *Rows) error {
 	if len(nodes) == 0 {
 		return nil
 	}
+	if is_late {
+		r.late = append(r.late, slices.map(row, types.own))
+		return nil
+	}
+	return r.return_row(nodes, row, out)
+}
+
+// Computes what waits for the end of the statement.
+fn (r *Run) finish_returning(nodes []*Node, out *Rows) error {
+	for _, row := range r.late {
+		try r.return_row(nodes, row, out)
+	}
+	r.late = nil
+	return nil
+}
+
+fn (r *Run) return_row(nodes []*Node, row []types.Value, out *Rows) error {
 	f := &Frame{run: r, regs: row}
 	result := make([]types.Value, len(nodes))
 	for i, n := range nodes {
@@ -1266,7 +1347,7 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 		old := slices.map(x.frame.regs[:len(t.columns)], types.own)
 		if p.is_delete {
 			rows = append(rows, old)
-			try r.add_returning(p.returning, old, out)
+			try r.add_returning(p.returning, p.returns_late, old, out)
 		} else {
 			row := slices.clone(old)
 			try set_values(t, p.set, row, x.frame, false)
@@ -1280,7 +1361,7 @@ fn (r *Run) change(p *ChangePlan, out *Rows) error {
 	out.affected = len(changes)
 	try r.update_rows_with(t, changes, p.affected_indexes, p.changes_pk)
 	for _, c := range changes {
-		try r.add_returning(p.returning, c.row, out)
+		try r.add_returning(p.returning, p.returns_late, c.row, out)
 	}
 	if len(changes) == 1 {
 		changes[0] = {}

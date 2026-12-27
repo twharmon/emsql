@@ -1,13 +1,16 @@
 //! Runs one statement per line of its input and prints one line of JSON for
-//! each. compare.py uses it.
+//! each. compare.py uses it. A statement with parameters comes after their values:
+//! `?i5|r1.5|b1|sabc|n`, for an INTEGER, a REAL, TRUE, a TEXT and NULL, and a tab.
 
 import (
 	"bufio"
 	"github.com/twharmon/emsql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -30,7 +33,34 @@ fn encode(v emsql.Value) str {
 	}
 }
 
+fn parse_values(text str) ([]any, error) {
+	values := []any{}
+	for _, v := range strings.split(text, "|") {
+		switch v[:1] {
+		case "i":
+			values = append(values, try strconv.parse_i64(v[1:], 10))
+		case "r":
+			values = append(values, try strconv.parse_f64(v[1:]))
+		case "b":
+			values = append(values, v == "b1")
+		case "s":
+			values = append(values, v[1:])
+		case "n":
+			values = append(values, emsql.Value.null)
+		default:
+			return nil, errors.new("bad parameter " + v)
+		}
+	}
+	return values, nil
+}
+
 fn run(db *emsql.DB, line str) (str, error) {
+	values := []any{}
+	if strings.has_prefix(line, "?") {
+		parts := strings.split(line[1:], "\t")
+		values = try parse_values(parts[0])
+		line = parts[1]
+	}
 	if line == "CHECK" {
 		problems := try db.integrity_check()
 		if len(problems) > 0 {
@@ -43,7 +73,7 @@ fn run(db *emsql.DB, line str) (str, error) {
 	}
 	rows := []str{}
 	use := (tx *emsql.Tx) error => {
-		try for row := range tx.query(line) {
+		try for row := range tx.query(line, ...values) {
 			cells := []str{}
 			for _, v := range row.values {
 				cells = append(cells, encode(v))

@@ -4,7 +4,7 @@
     baf build tests/sqlite/driver -o driver
     tests/sqlite/compare.py ./driver [first seed] [seeds] [statements]
 """
-import json, os, random, sqlite3, subprocess, sys
+import json, os, random, re, sqlite3, subprocess, sys
 from concurrent.futures import ProcessPoolExecutor
 from itertools import repeat
 
@@ -324,8 +324,8 @@ class Gen:
             text += " ON CONFLICT DO NOTHING"
         elif c < 0.75:
             col, k = self.pick(others)
-            # Both evaluate a subquery once, but at different times: it sees the
-            # rows that were stored so far.
+            # In SQLite, a subquery sees the rows that were stored so far, and in emsql
+            # those from before the statement.
             self.plain = True
             text += f" ON CONFLICT ({', '.join(info['key'])}) DO UPDATE SET {col} = {self.pick(['excluded.' + col, self.literal(k), self.expr([(t, c, k) for c, k in info['cols']] + [('excluded', c, k) for c, k in cols], k, 1)])}"
             if self.chance(0.3):
@@ -412,6 +412,15 @@ class Gen:
         return out
 
 
+def encode(values):
+    """Returns the parameters of a statement in the form that the driver reads."""
+    def one(v):
+        if v is None:
+            return "n"
+        return {bool: "b%d", int: "i%d", float: "r%r", str: "s%s"}[type(v)] % v
+    return "?" + "|".join(map(one, values)) + "\t" if values else ""
+
+
 def run_sqlite(script):
     """Returns the statements that do not take too long, with their rows or error."""
     lite = sqlite3.connect(":memory:", isolation_level=None)
@@ -425,37 +434,45 @@ def run_sqlite(script):
 
     lite.set_progress_handler(step, 10000)
     out = []
-    for statement, ordered in script:
+    for statement, ordered, *values in script:
+        values = values[0] if values else []
         left[0] = 200
         rows, error = None, None
         if statement not in ("CHECK", "VACUUM"):
             try:
-                rows = [list(r) for r in lite.execute(statement).fetchall()]
+                # SQLite takes $1 for a name.
+                rows = [list(r) for r in lite.execute(re.sub(r"\$(\d+)", r"?\1", statement), values).fetchall()]
             except sqlite3.Error as e:
                 error = str(e)
                 if "interrupted" in error:
                     continue
-        out.append((statement, ordered, rows, error))
+        out.append((statement, ordered, values, rows, error))
     return out
 
 
 def run_seed(driver, seed, count):
-    script = run_sqlite(Gen(seed).script(count))
+    return run_script(driver, Gen(seed).script(count))
+
+
+def run_script(driver, script):
+    """Compares statements, each with whether its rows have an order, and maybe a list of parameters."""
+    script = run_sqlite(script)
     stats = {"rows": 0, "errors": 0, "ok": 0, "slow": 0}
     try:
-        done = subprocess.run([driver, ":memory:"], input="\n".join(s[0] for s in script), capture_output=True, text=True, timeout=20)
+        done = subprocess.run([driver, ":memory:"], input="\n".join(encode(s[2]) + s[0] for s in script), capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired:
         # SQLite leaves out joins that cannot change the result, and emsql does not.
         stats["slow"] = 1
         return stats, None, None
     lines = done.stdout.splitlines()
-    for i, (statement, ordered, want, error) in enumerate(script):
+    for i, (statement, ordered, values, want, error) in enumerate(script):
+        shown = f"{statement}\nwith {values}" if values else statement
         if i >= len(lines):
-            return stats, f"the driver stopped\n{done.stderr[-2000:]}", statement
+            return stats, f"the driver stopped\n{done.stderr[-2000:]}", shown
         got = json.loads(lines[i])
         if statement in ("CHECK", "VACUUM"):
             if "error" in got:
-                return stats, got["error"], statement
+                return stats, got["error"], shown
             continue
         if error:
             if "error" not in got:
@@ -464,20 +481,21 @@ def run_seed(driver, seed, count):
                     # The databases differ from here on.
                     return stats, None, None
                 if statement.startswith("DELETE"):
-                    # The same, for rows that refer to others in their own table.
+                    # The same, for rows that refer to others in their own table. SQLite also may
+                    # set a column to NULL in a row that another foreign key deletes after that.
                     return stats, None, None
-                return stats, f"SQLite fails: {error}\nemsql: {got['rows'][:5]}", statement
+                return stats, f"SQLite fails: {error}\nemsql: {got['rows'][:5]}", shown
             stats["errors"] += 1
             continue
         if "error" in got:
-            return stats, f"emsql fails: {got['error']}\nSQLite: {want[:5]}", statement
+            return stats, f"emsql fails: {got['error']}\nSQLite: {want[:5]}", shown
         a, b = got["rows"], want
         if not ordered:
             key = lambda r: [(v is not None, str(type(v)) if isinstance(v, str) else "", v if v is not None else 0) for v in r]
             a, b = sorted(a, key=key), sorted(b, key=key)
         if a != b:
             diff = next((j for j, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-            return stats, f"{len(a)} rows, SQLite has {len(b)}; first difference at {diff}\nemsql:  {a[diff:diff+3]}\nSQLite: {b[diff:diff+3]}", statement
+            return stats, f"{len(a)} rows, SQLite has {len(b)}; first difference at {diff}\nemsql:  {a[diff:diff+3]}\nSQLite: {b[diff:diff+3]}", shown
         stats["ok"] += 1
         stats["rows"] += len(b)
     return stats, None, None

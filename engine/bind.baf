@@ -69,7 +69,7 @@ type CteScope struct {
 
 type Binder struct {
 	schema     *Schema
-	caches     i64
+	caches     i64 // one for each subquery
 	ctes       *CteScope
 	// For expressions in definitions: what they are, to refuse subqueries and parameters.
 	definition str

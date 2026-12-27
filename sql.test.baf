@@ -1,4 +1,5 @@
 import (
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -110,6 +111,76 @@ fn test_foreign_key_rules(t *testing.T) void {
 	ok(t, db.close())
 }
 
+// A row can refer to a deleted one twice, or to rows that go away together.
+fn test_foreign_keys_in_any_order(t *testing.T) void {
+	null := "p INTEGER REFERENCES p(id) ON DELETE SET NULL"
+	cascade := "p2 INTEGER REFERENCES p(id) ON DELETE CASCADE"
+	for _, c := range [][]str{
+		{null + " NOT NULL", cascade},
+		{null, cascade + ", CHECK (p IS NOT NULL)"},
+		{null, cascade},
+	} {
+		for _, columns := range []str{c[0] + ", " + c[1], c[1] + ", " + c[0]} {
+			db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, " + columns + ")")
+			expect(t, db, [][]str{
+				{"INSERT INTO p VALUES (1), (2)", ""},
+				{"INSERT INTO c (id, p, p2) VALUES (1, 1, 1), (2, 2, 1), (3, 2, 2)", ""},
+				{"DELETE FROM p WHERE id = 1", ""},
+				{"SELECT id, p, p2 FROM c", "3|2|2"},
+			})
+			ok(t, db.close())
+		}
+	}
+
+	// Both keys have the same column.
+	for _, keys := range []str{
+		"FOREIGN KEY (p) REFERENCES p(id) ON DELETE CASCADE, FOREIGN KEY (p) REFERENCES p(id) ON DELETE SET NULL",
+		"FOREIGN KEY (p) REFERENCES p(id) ON DELETE SET NULL, FOREIGN KEY (p) REFERENCES p(id) ON DELETE CASCADE",
+	} {
+		db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER, " + keys + ")")
+		expect(t, db, [][]str{
+			{"INSERT INTO p VALUES (1)", ""},
+			{"INSERT INTO c VALUES (1, 1)", ""},
+			{"DELETE FROM p", ""},
+			{"SELECT count(*) FROM c", "0"},
+		})
+		ok(t, db.close())
+	}
+
+	// The row of c only goes away with that of m.
+	for _, columns := range []str{
+		"p INTEGER NOT NULL REFERENCES p(id) ON DELETE SET NULL, m INTEGER REFERENCES m(id) ON DELETE CASCADE",
+		"m INTEGER REFERENCES m(id) ON DELETE CASCADE, p INTEGER NOT NULL REFERENCES p(id) ON DELETE SET NULL",
+	} {
+		db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY); CREATE TABLE m (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p(id) ON DELETE CASCADE); CREATE TABLE c (id INTEGER PRIMARY KEY, " + columns + ")")
+		expect(t, db, [][]str{
+			{"INSERT INTO p VALUES (1), (2)", ""},
+			{"INSERT INTO m VALUES (1, 1), (2, 2)", ""},
+			{"INSERT INTO c (id, p, m) VALUES (1, 1, 1)", ""},
+			{"DELETE FROM p WHERE id = 1", ""},
+			{"SELECT count(*) FROM c", "0"},
+			// An error remains if nothing else deletes the row.
+			{"INSERT INTO c (id, p, m) VALUES (1, 2, NULL)", ""},
+			{"DELETE FROM p WHERE id = 2", "!c.p cannot be NULL"},
+		})
+		ok(t, db.close())
+	}
+}
+
+fn test_foreign_keys_that_disagree(t *testing.T) void {
+	db := memory(t, "CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, UNIQUE (id, a)); CREATE TABLE ok (id INTEGER PRIMARY KEY, x INTEGER REFERENCES p(id) ON UPDATE CASCADE, y INTEGER REFERENCES p(id) ON UPDATE SET NULL)")
+	message := "!c.x cannot have ON UPDATE CASCADE and ON UPDATE SET NULL"
+	expect(t, db, [][]str{
+		{"CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p(id) ON UPDATE CASCADE, FOREIGN KEY (x) REFERENCES p(id) ON UPDATE SET NULL)", message},
+		{"CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER, FOREIGN KEY (x) REFERENCES p(id) ON UPDATE SET NULL, FOREIGN KEY (x) REFERENCES p(id) ON UPDATE CASCADE)", message},
+		{"CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER, y INTEGER, FOREIGN KEY (y) REFERENCES p(id), FOREIGN KEY (x, y) REFERENCES p(id, a) ON UPDATE CASCADE, FOREIGN KEY (x) REFERENCES p(id) ON UPDATE SET NULL)", message},
+		{"CREATE TABLE c (id INTEGER PRIMARY KEY, x INTEGER REFERENCES p(id) ON UPDATE CASCADE)", ""},
+		{"ALTER TABLE c ADD CONSTRAINT other FOREIGN KEY (x) REFERENCES p(id) ON UPDATE SET NULL", message},
+		{"ALTER TABLE c ADD CONSTRAINT other FOREIGN KEY (x) REFERENCES p(id) ON DELETE SET NULL", ""},
+	})
+	ok(t, db.close())
+}
+
 fn test_unique_and_upsert(t *testing.T) void {
 	db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, x TEXT UNIQUE, y TEXT, n INTEGER NOT NULL DEFAULT 1, UNIQUE NULLS NOT DISTINCT (y)); CREATE UNIQUE INDEX live ON a (n) WHERE n > 100")
 	expect(t, db, [][]str{
@@ -129,6 +200,82 @@ fn test_unique_and_upsert(t *testing.T) void {
 		{"SELECT id, n FROM a ORDER BY id", "2|51\n3|50\n4|50"},
 	})
 	ok(t, db.close())
+}
+
+// What a statement does must not depend on the order of its rows.
+fn test_subqueries_see_the_start_or_the_end(t *testing.T) void {
+	setup := "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER); CREATE TABLE b (id INTEGER PRIMARY KEY, a INTEGER REFERENCES a(id) ON DELETE CASCADE ON UPDATE CASCADE); INSERT INTO a VALUES (1, 10), (2, 20), (3, 30); INSERT INTO b VALUES (1, 1), (2, 1), (3, 2), (4, 3)"
+	for _, rows := range []str{"(1, 0), (2, 0), (7, 0), (8, 0)", "(8, 0), (2, 0), (7, 0), (1, 0)"} {
+		for _, c := range [][]str{
+			{"n = (SELECT count(*) FROM a)", "1|3\n2|3\n3|30\n7|0\n8|0"},
+			{"n = (SELECT sum(x.n) FROM a x WHERE x.id <> a.id)", "1|50\n2|40\n3|30\n7|0\n8|0"},
+			{"n = excluded.id WHERE a.n < (SELECT avg(n) FROM a)", "1|1\n2|20\n3|30\n7|0\n8|0"},
+			{"n = -1 WHERE EXISTS (SELECT 1 FROM a WHERE n = 0)", "1|10\n2|20\n3|30\n7|0\n8|0"},
+			{"n = -1 WHERE 7 IN (SELECT id FROM a)", "1|10\n2|20\n3|30\n7|0\n8|0"},
+		} {
+			db := memory(t, setup)
+			expect(t, db, [][]str{
+				{"INSERT INTO a VALUES " + rows + " ON CONFLICT (id) DO UPDATE SET " + c[0], ""},
+				{"SELECT * FROM a ORDER BY id", c[1]},
+			})
+			ok(t, db.close())
+		}
+	}
+
+	db := memory(t, setup)
+	expect(t, db, [][]str{
+		// The columns themselves are always current.
+		{"INSERT INTO a VALUES (4, 1), (4, 1), (4, 1) ON CONFLICT (id) DO UPDATE SET n = a.n + 1 RETURNING n", "1\n2\n3"},
+		{"INSERT INTO a VALUES (5, 1), (6, 1) RETURNING id, (SELECT count(*) FROM a)", "5|6\n6|6"},
+		{"INSERT INTO a VALUES (5, 9), (7, 1) ON CONFLICT (id) DO UPDATE SET n = excluded.n RETURNING id, n, (SELECT sum(x.n) FROM a x WHERE x.id >= a.id)", "5|9|11\n7|1|1"},
+		{"UPDATE a SET n = 0 WHERE id > 5 RETURNING id, (SELECT count(*) FROM a x WHERE x.n = 0)", "6|2\n7|2"},
+		{"DELETE FROM a WHERE id > 5 RETURNING id, (SELECT count(*) FROM a)", "6|5\n7|5"},
+		{"DELETE FROM a WHERE id = 4 RETURNING id, n, EXISTS (SELECT 1 FROM a x WHERE x.id = a.id)", "4|3|false"},
+		// What foreign keys do is a part of the statement.
+		{"UPDATE a SET id = 9 WHERE id = 2 RETURNING (SELECT count(*) FROM b WHERE b.a = a.id)", "1"},
+		{"DELETE FROM a WHERE id = 1 RETURNING n, (SELECT count(*) FROM b)", "10|2"},
+		// An error there takes back the whole statement.
+		{"DELETE FROM a RETURNING (SELECT 1 / count(*) FROM a)", "!zero"},
+		{"SELECT count(*) FROM a", "3"},
+	})
+	ok(t, db.close())
+}
+
+// The same with trees of several levels, some of whose pages the transaction had
+// changed before.
+fn test_upserts_with_subqueries_in_any_order(t *testing.T) void {
+	for round := range 12 {
+		db := memory(t, "CREATE TABLE a (id INTEGER PRIMARY KEY, n INTEGER NOT NULL, pad TEXT); CREATE INDEX by_n ON a (n)")
+		ok(t, db.write(tx => {
+			for i := range 1500 {
+				_ = try tx.exec("INSERT INTO a VALUES ($1, $2, $3)", i * 3, i * 7919 % 1000, strings.repeat("x", i % 90))
+			}
+			return nil
+		}))
+		ok(t, db.write(tx => {
+			for i := range round * 40 {
+				_ = try tx.exec("UPDATE a SET n = n + 5 WHERE id = $1", i * 111 % 1500 * 3)
+				_ = try tx.exec("DELETE FROM a WHERE id = $1", i * 77 % 1500 * 3)
+			}
+			before := []str{}
+			try collect(tx, "SELECT count(*), sum(n) FROM a", &before)
+			// Where a row is there, the sum of those next to it, by the index and by the key.
+			want := []str{}
+			try collect(tx, "SELECT id, (SELECT count(*) FROM a y WHERE y.n = x.n) + (SELECT sum(z.n) FROM a z WHERE z.id BETWEEN x.id - 30 AND x.id + 30) FROM a x WHERE id < 2400 AND id % 2 = 0 ORDER BY id", &want)
+			rows := []str{}
+			for i := range 1200 {
+				// 7 has no factor in common with 1200, so this has each number once.
+				id := (i * 7 + round * 100) % 1200 * 2
+				rows = append(rows, "(" + strconv.itoa(id) + ", -1, '" + strings.repeat("y", id % 200) + "')")
+			}
+			_ = try tx.exec("INSERT INTO a VALUES " + strings.join(rows, ", ") + " ON CONFLICT (id) DO UPDATE SET pad = excluded.pad, n = (SELECT count(*) FROM a y WHERE y.n = a.n) + (SELECT sum(z.n) FROM a z WHERE z.id BETWEEN a.id - 30 AND a.id + 30)")
+			got := []str{}
+			try collect(tx, "SELECT id, n FROM a WHERE id < 2400 AND id % 2 = 0 AND n <> -1 ORDER BY id", &got)
+			t.assert(len(want) > 100 && strings.join(got, "\n") == strings.join(want, "\n"), "round " + strconv.itoa(round))
+			return nil
+		}))
+		ok(t, db.close())
+	}
 }
 
 fn test_identity(t *testing.T) void {

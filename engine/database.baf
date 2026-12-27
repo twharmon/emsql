@@ -737,10 +737,12 @@ fn (x *Txn) change(p *Prepared, run *Run, out *Rows) error {
 	switch p.plan {
 	case .insert(plan):
 		try run.insert(plan, out)
-		return run.settle(x)
+		try run.settle(x)
+		return run.finish_returning(plan.returning, out)
 	case .change(plan):
 		try run.change(plan, out)
-		return run.settle(x)
+		try run.settle(x)
+		return run.finish_returning(plan.returning, out)
 	default:
 	}
 	switch p.parsed.statement {

@@ -7,6 +7,7 @@
 
 Probes:
     sqlite     random SQL gives the same results as in SQLite
+    params     so do statements that run again with other parameters
     garbled    SQL without sense gives errors, and leaves the database sound
     alter      changed tables are sound, and a dump of them makes the same database
     decimals   exact numbers agree with those of Python
@@ -25,7 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
 import probes
 
-NAMES = ["sqlite", "garbled", "alter", "decimals", "documents", "damage", "faults", "crash"]
+NAMES = ["sqlite", "params", "garbled", "alter", "decimals", "documents", "damage", "faults", "crash"]
 PROGRAMS = {"driver": "tests/sqlite/driver", "shell": "cmd/emsql", "crash": "tests/crash", "faults": "tests/faults"}
 MOST_SHOWN = 5
 

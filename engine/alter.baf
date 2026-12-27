@@ -94,6 +94,7 @@ fn (x *Txn) save_checked(t *Table, fresh *Table, addition *sql.CreateTable) erro
 	try x.changed_schema()
 	now := x.schema.find(t.name)
 	try check_foreign_keys(now)
+	try check_key_updates(now, len(t.foreign_keys))
 	return x.check_children(now.foreign_keys[len(t.foreign_keys):])
 }
 

@@ -113,6 +113,9 @@ into rows (`json_each`), indexes on expressions, and changing which columns are 
 - Every table needs a `PRIMARY KEY`, and its columns are never NULL.
 - Integer overflow and division by zero are errors.
 - Foreign keys are always checked, at the end of each statement. So is uniqueness in an `UPDATE`, and `SET id = id + 1` works.
+- The order of rows and of foreign keys does not change what a statement does. Subqueries in `ON CONFLICT DO UPDATE` see the
+  tables as they were before the statement, and those in `RETURNING` as they are after it. `ON DELETE CASCADE` goes before
+  `ON DELETE SET NULL`, and a column cannot have both `ON UPDATE CASCADE` and `ON UPDATE SET NULL`.
 - `LIKE` is case-sensitive. `ILIKE` is not.
 - A scalar subquery that returns two rows is an error.
 - `REAL` has no infinity or NaN.
@@ -255,6 +258,7 @@ tests/check.py sqlite --seed 411 --count 1      # one of them again
 | Probe | Checks that |
 |---|---|
 | `sqlite` | random SQL gives the same results as in SQLite |
+| `params` | so do statements that run again with other parameters, on indexed columns |
 | `garbled` | SQL without sense gives errors, and leaves the database sound |
 | `alter` | changed tables are sound, and a dump of them makes the same database |
 | `decimals`, `documents` | exact numbers and JSON agree with Python |
