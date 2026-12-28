@@ -536,7 +536,7 @@ fn (a *Aside) finish() void {
 	a.waiters = nil
 	a.mu.unlock()
 	for _, ch := range waiters {
-		_, _ = ch.try_send(true)
+		wake(ch, true)
 	}
 }
 

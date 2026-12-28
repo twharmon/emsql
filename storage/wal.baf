@@ -275,7 +275,7 @@ fn (p *Pager) flush_sync_locked() error {
 	}
 	for i, ch := range p.sync_waiters {
 		p.sync_waiters[i] = nil
-		_, _ = ch.try_send(sync_err)
+		wake(ch, sync_err)
 	}
 	p.sync_waiters = p.sync_waiters[:0]
 	if sync_err != nil {

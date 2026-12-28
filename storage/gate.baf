@@ -21,6 +21,18 @@ type Waiter struct {
 	granted bool
 }
 
+// Sends v to a task that waits for it. ch has room. A canceled task cannot send,
+// but the others would wait in vain.
+fn wake<T>(ch *task.Channel<T>, v T) void {
+	_, err := ch.try_send(v)
+	if err != nil {
+		_ = task.shield(time.nanoseconds(0), _ => {
+			_, again := ch.try_send(v)
+			return again
+		})
+	}
+}
+
 fn (g *Gate) has_waiters() bool {
 	g.mu.lock()
 	has := len(g.queue) > 0
@@ -44,7 +56,7 @@ fn (g *Gate) release_to_waiter() bool {
 	}
 	next.granted = true
 	g.mu.unlock()
-	_, _ = next.turn.try_send(true)
+	wake(next.turn, true)
 	return true
 }
 
@@ -100,7 +112,7 @@ fn (g *Gate) release() void {
 			}
 			next.granted = true
 			g.mu.unlock()
-			_, _ = next.turn.try_send(true)
+			wake(next.turn, true)
 			return
 		}
 		if g.needs_flush && g.on_empty != nil {
