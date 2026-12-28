@@ -705,6 +705,8 @@ type Step struct {
 pub type Finger struct {
 	page       []u8
 	idx        i64
+	// How far the last value was from the one before it.
+	step       i64
 	first      u64
 	last       u64
 	has_bounds bool
@@ -733,10 +735,10 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 			f.has_bounds = true
 		}
 		if needle.first >= f.first && needle.first <= f.last {
-			if f.idx + 1 < n {
-				size, at := read_size(f.page, cell_at(f.page, f.idx + 1))
+			if next := f.idx + f.step; next >= 0 && next < n {
+				size, at := read_size(f.page, cell_at(f.page, next))
 				if needle.compare(f.page, at, size) == 0 {
-					f.idx++
+					f.idx = next
 					f.misses = 0
 					return f.page, f.idx, true, nil
 				}
@@ -748,6 +750,7 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 				if !found {
 					return nil, 0, false, nil
 				}
+				f.step = i - f.idx
 				f.idx = i
 				f.misses = 0
 				return f.page, i, true, nil
@@ -767,6 +770,9 @@ fn find_near(tx *Tx, root u32, key []u8, f *Finger) ([]u8, i64, bool, error) {
 		return nil, 0, false, nil
 	}
 	if f.skip == 0 {
+		if f.page == nil {
+			f.step = 1
+		}
 		f.page = page
 		f.idx = i
 		f.has_bounds = false
