@@ -52,6 +52,7 @@ emsql needs Baf 0.0.23.
 | `db.backup(path)` | writes a copy while others go on reading and writing |
 | `db.dump(writer)`, `db.import_sqlite(script)` | writes an SQL script; reads the output of `sqlite3 old.db .dump` |
 | `db.integrity_check()`, `db.vacuum()`, `db.checkpoint()`, `db.stats()` | maintenance |
+| `db.run_checkpoints()` | keeps commits from waiting for the disk with `sync: .normal`, see below |
 
 Share one `*DB` between all tasks. Any number of them can read at once. One writes at a time, and the others wait in
 line, for 10 seconds at most. A failed statement is undone on its own, and the transaction can go on.
@@ -136,8 +137,18 @@ checkpoint, which happens every 1000 pages and on closing. Every page and every 
 checked when it is read. So is the layout of the page: a damaged file gives `err_corrupt`, and does not stop the program. The next `open` recovers after a crash.
 
 After a large transaction the log is as large as its changes. The next time it starts over, it is cut to twice the size at
-which a checkpoint happens. With `sync: .normal`, checkpoints run beside commits, and the log is usually up to four times
-that size, and cut to six times.
+which a checkpoint happens. With `sync: .normal`, checkpoints run beside commits, and the log is usually up to 16 times
+that size, and cut to 18 times.
+
+With `sync: .normal`, about one commit in a few hundred also has to run a checkpoint before it returns, which waits for the
+disk. Give that work to a task of its own, and commits no longer wait for it:
+
+```baf
+task.scope(s => {
+	s.spawn(() => db.run_checkpoints())
+	return serve(db)
+})
+```
 
 So a database that is open for writing is two files. Closing it removes the log and leaves one. After a crash the log stays
 and may hold commits that `app.emsql` does not have yet, so keep the two together until the next `open`. To copy a database

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/twharmon/emsql"
 	"os"
+	"task"
 	"strings"
 )
 
@@ -74,6 +75,16 @@ fn main() error {
 		return db.close()
 	}
 	try db.write(tx => tx.exec_script("CREATE TABLE IF NOT EXISTS t (id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY, batch INTEGER, s TEXT); CREATE INDEX IF NOT EXISTS by_batch ON t (batch); CREATE TABLE IF NOT EXISTS log (batch INTEGER PRIMARY KEY, rows INTEGER)"))
+	if options.sync == .normal {
+		return task.scope(s => {
+			s.spawn(() => db.run_checkpoints())
+			return write_batches(db)
+		})
+	}
+	return write_batches(db)
+}
+
+fn write_batches(db *emsql.DB) error {
 	for batch := (try last_batch(db)) + 1; ; batch++ {
 		try db.write(tx => write_batch(tx, batch))
 		try say(fmt.sprintf("%d", batch))

@@ -300,9 +300,206 @@ fn test_a_canceled_checkpoint_does_no_harm(t *testing.T) void {
 	}
 }
 
+// Runs f beside a task that runs the checkpoints, and ends that task.
+fn with_checkpoints(p *storage.Pager, f fn() error) error {
+	var err error
+	_ = task.scope(s => {
+		s.spawn(() => p.run_checkpoints())
+		err = f()
+		s.cancel()
+		return nil
+	})
+	return err
+}
+
+// With run_checkpoints, a commit that is due for a checkpoint does not wait for it.
+fn commits_leave_checkpoints_to_a_task() error {
+	hold := &Hold{}
+	p := try storage.open("b", normal_options(&SlowVfs{inner: storage.new_mem_vfs(), before_sync: () => hold.stop()}, 30))
+	root := try new_tree(p)
+	hold.is_armed.store(true)
+	try with_checkpoints(p, () => {
+		// Until the task is ready. Otherwise, a commit would run the checkpoint, and wait in hold.
+		try task.sleep(time.milliseconds(50))
+		defer hold.is_over.store(true)
+		// This task makes all of the commits, so it would wait for itself.
+		for range 200 {
+			_ = try commit_next(p, root)
+		}
+		try wait_for(&hold.is_reached)
+		if p.stats().backfilled != 0 {
+			return errors.new("pages count as copied before they are durable")
+		}
+		if p.run_checkpoints() == nil {
+			return errors.new("two tasks run the checkpoints")
+		}
+		return nil
+	})
+	if try check_commits(p, root) != 200 {
+		return errors.new("commits are missing")
+	}
+	// Without the task, commits run the checkpoints again.
+	for range 1000 {
+		_ = try commit_next(p, root)
+	}
+	if p.stats().wal_pages > 700 {
+		return errors.new("the log no longer starts over")
+	}
+	return p.close()
+}
+
+fn test_commits_leave_checkpoints_to_a_task(t *testing.T) void {
+	commits_leave_checkpoints_to_a_task() catch err {
+		t.error(err.error())
+	}
+}
+
+// The task ends at any time, also between when it gets a checkpoint and starts it.
+fn stop_running_checkpoints() error {
+	// Every commit is due for a checkpoint.
+	opts := normal_options(storage.new_mem_vfs(), 1)
+	opts.write_timeout_ns = 2 * time.second
+	p := try storage.open("e", opts)
+	root := try new_tree(p)
+	var is_done atomic.Bool
+	try task.scope(s => {
+		s.spawn(() => {
+			defer is_done.store(true)
+			for range 3000 {
+				_ = try commit_next(p, root)
+			}
+			return nil
+		})
+		s.spawn(() => {
+			for !is_done.load() {
+				try with_checkpoints(p, () => {
+					time.sleep(time.microseconds(20))
+					return nil
+				})
+			}
+			return nil
+		})
+		return nil
+	})
+	if !(try p.checkpoint()) {
+		return errors.new("the checkpoint is incomplete without readers")
+	}
+	try p.close()
+	p = try storage.open("e", opts)
+	n := try check_commits(p, root)
+	if n != 3000 {
+		return errors.new("there are " + strconv.itoa(n) + " commits instead of 3000")
+	}
+	return p.close()
+}
+
+fn test_the_task_for_checkpoints_can_end_at_any_time(t *testing.T) void {
+	stop_running_checkpoints() catch err {
+		t.error(err.error())
+	}
+}
+
+// Like commit_next, but the task is canceled once it has the write transaction. It
+// can still commit, but it cannot send on a channel.
+fn commit_canceled(p *storage.Pager, root u32) error {
+	tx := try p.begin_write()
+	defer tx.rollback()
+	var err error
+	_ = task.scope(s => {
+		s.cancel()
+		last, found, get_err := storage.get(tx, root, []u8("last"))
+		if get_err != nil {
+			err = get_err
+			return nil
+		}
+		n := 1
+		if found {
+			n = (strconv.parse_i64(str(last), 10) catch 0) + 1
+		}
+		number := []u8(strconv.itoa(n))
+		err = storage.put(tx, root, []u8("last"), number)
+		if err == nil {
+			err = storage.put(tx, root, commit_key(n), []u8(strings.repeat("x", n * 37 % 900)))
+		}
+		if err == nil {
+			err = storage.put(tx, root, hot_key(n), number)
+		}
+		if err == nil {
+			err = tx.commit()
+		}
+		return nil
+	})
+	return err
+}
+
+// Canceled tasks hand over to others that wait: for the write transaction, for a
+// sync, and to run a checkpoint.
+fn canceled_commits(sync storage.SyncMode, has_runner bool) error {
+	opts := normal_options(storage.new_mem_vfs(), 3)
+	opts.sync = sync
+	opts.write_timeout_ns = 2 * time.second
+	p := try storage.open("f", opts)
+	root := try new_tree(p)
+	f := () => task.scope(s => {
+		for i := range 4 {
+			s.spawn(() => {
+				for k := range 200 {
+					if (i + k) % 2 == 0 {
+						try commit_canceled(p, root)
+					} else {
+						_ = try commit_next(p, root)
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if has_runner {
+		try with_checkpoints(p, f)
+	} else {
+		try f()
+	}
+	if try check_commits(p, root) != 800 {
+		return errors.new("commits are missing")
+	}
+	return p.close()
+}
+
+fn close_ends_the_task() error {
+	p := try storage.open("g", normal_options(storage.new_mem_vfs(), 3))
+	root := try new_tree(p)
+	return task.with_timeout(time.seconds(5), s => {
+		s.spawn(() => p.run_checkpoints())
+		for range 50 {
+			_ = try commit_next(p, root)
+		}
+		try task.sleep(time.milliseconds(5))
+		try p.close()
+		// Also if it starts too late.
+		return p.run_checkpoints()
+	})
+}
+
+fn test_close_ends_the_task_for_checkpoints(t *testing.T) void {
+	close_ends_the_task() catch err {
+		t.error(err.error())
+	}
+}
+
+fn test_canceled_commits(t *testing.T) void {
+	for _, sync := range []storage.SyncMode{.full, .normal} {
+		for _, has_runner := range []bool{false, true} {
+			canceled_commits(sync, has_runner) catch err {
+				t.error(err.error())
+			}
+		}
+	}
+}
+
 // Several tasks write while others read, until the power goes at some operation.
 // Returns whether it did.
-fn lose_power_once(seed u64, fail_at i64) (bool, error) {
+fn lose_power_once(seed u64, fail_at i64, has_runner bool) (bool, error) {
 	fs := simfs.create(seed)
 	slow := &SlowVfs{inner: fs, before_sync: () => time.sleep(time.microseconds(100))}
 	opts := normal_options(slow, 12)
@@ -318,7 +515,10 @@ fn lose_power_once(seed u64, fail_at i64) (bool, error) {
 	var writers atomic.I64
 	writers.store(4)
 	var problem atomic.Pointer<str>
-	try task.scope(s => {
+	task.scope(s => {
+		if has_runner {
+			s.spawn(() => p.run_checkpoints())
+		}
 		for range 4 {
 			s.spawn(() => {
 				defer writers.add(-1)
@@ -342,10 +542,16 @@ fn lose_power_once(seed u64, fail_at i64) (bool, error) {
 				// Otherwise the readers can keep all CPUs from the writers.
 				time.sleep(time.microseconds(10))
 			}
+			s.cancel()
 			return nil
 		})
 		return nil
-	})
+	}) catch err {
+		// That is how run_checkpoints ends.
+		if !has_runner || !errors.is(err, task.err_canceled()) {
+			return false, err
+		}
+	}
 	if what := problem.load(); what != nil {
 		return false, errors.new("before the power loss: " + *what)
 	}
@@ -371,7 +577,7 @@ fn test_power_loss_with_checkpoints_beside_commits(t *testing.T) void {
 			s.spawn(() => {
 				for i := range 40 {
 					fail_at := 1 + part + i * 8
-					is_lost := lose_power_once(u64(7000 + part * 100 + i), fail_at) catch err {
+					is_lost := lose_power_once(u64(7000 + part * 100 + i), fail_at, i % 2 == 1) catch err {
 						return errors.new(fmt.sprintf("power lost at step %d: %s", fail_at, err.error()))
 					}
 					if is_lost {
@@ -412,7 +618,7 @@ fn steady_writers() error {
 	if try check_commits(p, root) != 1600 {
 		return errors.new("commits are missing")
 	}
-	// Four times checkpoint_pages, and what is written during one more checkpoint.
+	// 16 times checkpoint_pages, and what is written during one more checkpoint.
 	if most.load() > 1500 {
 		return errors.new("the log grew to " + strconv.itoa(most.load()) + " pages")
 	}

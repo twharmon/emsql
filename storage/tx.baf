@@ -430,11 +430,13 @@ pub fn (tx *Tx) commit() error {
 		if target > s.backfilled {
 			// Later commits only append to these, and nothing shortens them before
 			// the checkpoint is over. Pin versions <= target so copy_aside hits cache.
-			frame_pages := p.frame_pages
-			frame_ends := p.frame_ends
+			job := &AsideJob{state: s, target: target, frame_pages: p.frame_pages, frame_ends: p.frame_ends}
 			atomic.store(&p.cache.aside_target, target, atomic.release)
+			is_handed_over := p.aside.hand_over(job)
 			p.gate.release()
-			p.checkpoint_aside(s, target, frame_pages, frame_ends)
+			if !is_handed_over {
+				p.checkpoint_aside(job)
+			}
 			return err
 		}
 		p.aside.finish()

@@ -104,7 +104,7 @@ const reader_lists i64 = 64
 // With SyncMode.normal, checkpoints run beside commits. Once the log has this many
 // times checkpoint_pages, one holds up the commits for its last part, so that the
 // log can start over.
-const most_checkpoints_behind i64 = 4
+const most_checkpoints_behind i64 = 16
 
 fn (p *Pager) wal_path() str {
 	return p.path + "-wal"
@@ -516,6 +516,94 @@ type Aside struct {
 	// Tasks in acquire_alone. No other checkpoint starts before they had their turn.
 	waiting    i64
 	waiters    []*task.Channel<bool>
+	// Wakes the task in run_checkpoints, or nil if there is none.
+	runner     *task.Channel<bool>
+	job        *AsideJob
+	is_closed  bool
+}
+
+// AsideJob is what checkpoint_aside needs to know from when the gate was held.
+type AsideJob struct {
+	state       *State
+	target      u32
+	frame_pages []u32
+	frame_ends  []u32
+}
+
+// Leaves job to the task in run_checkpoints. Returns false if there is none.
+fn (a *Aside) hand_over(job *AsideJob) bool {
+	a.mu.lock()
+	defer a.mu.unlock()
+	if a.runner == nil {
+		return false
+	}
+	a.job = job
+	wake(a.runner, true)
+	return true
+}
+
+fn (a *Aside) take_job() *AsideJob {
+	a.mu.lock()
+	defer a.mu.unlock()
+	job := a.job
+	a.job = nil
+	return job
+}
+
+// Runs the checkpoints of SyncMode.normal until the database is closed or the task
+// is canceled. Without it, the commit that is due for one returns only after it.
+pub fn (p *Pager) run_checkpoints() error {
+	a := &p.aside
+	wake := task.channel<bool>(1)
+	a.mu.lock()
+	if a.is_closed {
+		a.mu.unlock()
+		return nil
+	}
+	if a.runner != nil {
+		a.mu.unlock()
+		return dberr.new(.misuse, "another task runs the checkpoints already")
+	}
+	a.runner = wake
+	a.mu.unlock()
+	defer p.stop_running_checkpoints()
+	for {
+		_, err := wake.recv()
+		if err != nil {
+			return err
+		}
+		job := a.take_job()
+		if job == nil {
+			// The database is closed.
+			return nil
+		}
+		p.checkpoint_aside(job)
+	}
+	return nil
+}
+
+// Ends run_checkpoints. No checkpoint runs, and none can start.
+fn (a *Aside) close() void {
+	a.mu.lock()
+	defer a.mu.unlock()
+	a.is_closed = true
+	if a.runner != nil {
+		wake(a.runner, true)
+	}
+}
+
+fn (p *Pager) stop_running_checkpoints() void {
+	a := &p.aside
+	a.mu.lock()
+	a.runner = nil
+	is_left := a.job != nil
+	a.job = nil
+	a.mu.unlock()
+	if is_left {
+		// A later checkpoint copies the same pages.
+		atomic.store(&p.cache.aside_target, 0, atomic.release)
+		a.finish()
+	}
 }
 
 // Returns false if one is running already, or must not start now.
@@ -552,14 +640,14 @@ fn (a *Aside) when_finished() *task.Channel<bool> {
 	return ch
 }
 
-// Copies the frames up to target to the database file while others write. The
-// caller had the gate when it took s, and p.aside.start() returned true. If this
+// Copies the frames up to job.target to the database file while others write. The
+// task that made job had the gate, and p.aside.start() returned true. If this
 // fails, a later checkpoint copies the same pages again.
-fn (p *Pager) checkpoint_aside(s *State, target u32, frame_pages []u32, frame_ends []u32) void {
+fn (p *Pager) checkpoint_aside(job *AsideJob) void {
 	// Also if this task is canceled before it gets the gate again.
 	defer p.aside.finish()
 	defer atomic.store(&p.cache.aside_target, 0, atomic.release)
-	p.copy_aside(s, target, frame_pages, frame_ends) catch {
+	p.copy_aside(job) catch {
 		return
 	}
 	p.gate.acquire(p.opts.write_timeout_ns) catch {
@@ -568,8 +656,8 @@ fn (p *Pager) checkpoint_aside(s *State, target u32, frame_pages []u32, frame_en
 	defer p.gate.release()
 	atomic.store(&p.cache.aside_target, 0, atomic.release)
 	now := p.state.load()
-	p.state.store(&State{meta: now.meta, frames: now.frames, backfilled: target, generation: now.generation})
-	p.cache.prune_versions(target)
+	p.state.store(&State{meta: now.meta, frames: now.frames, backfilled: job.target, generation: now.generation})
+	p.cache.prune_versions(job.target)
 	if p.broken != nil {
 		return
 	}
@@ -584,11 +672,11 @@ fn (p *Pager) checkpoint_aside(s *State, target u32, frame_pages []u32, frame_en
 	}
 }
 
-fn (p *Pager) copy_aside(s *State, target u32, frame_pages []u32, frame_ends []u32) error {
+fn (p *Pager) copy_aside(job *AsideJob) error {
 	p.wal.datasync() catch err {
 		return io_error(err, "sync the log")
 	}
-	end := try p.write_checkpoint_range(s.backfilled, target, frame_pages, frame_ends, &p.ckpt_buf)
+	end := try p.write_checkpoint_range(job.state.backfilled, job.target, job.frame_pages, job.frame_ends, &p.ckpt_buf)
 	return p.finish_file(end)
 }
 
@@ -728,6 +816,7 @@ pub fn (p *Pager) close() error {
 		return dberr.new(.misuse, "cannot close the database while a transaction is open")
 	}
 	defer p.close_files()
+	defer p.aside.close()
 	if p.opts.read_only || p.broken != nil {
 		return nil
 	}

@@ -222,6 +222,15 @@ pub fn (db *DB) checkpoint() (bool, error) {
 	return db.db.checkpoint()
 }
 
+// Runs the checkpoints that commits are due for, until the database is closed or
+// the task is canceled. This is for `sync: .normal`, where otherwise about one
+// commit in a few hundred returns only after a checkpoint, which waits for the disk:
+//
+//     s.spawn(() => db.run_checkpoints())
+pub fn (db *DB) run_checkpoints() error {
+	return db.db.run_checkpoints()
+}
+
 // Rewrites the database without free pages and shrinks its file. It needs memory
 // for a copy of the database.
 pub fn (db *DB) vacuum() error {

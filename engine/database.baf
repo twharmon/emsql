@@ -89,6 +89,10 @@ pub fn (db *Database) checkpoint() (bool, error) {
 	return db.pager.checkpoint()
 }
 
+pub fn (db *Database) run_checkpoints() error {
+	return db.pager.run_checkpoints()
+}
+
 pub fn (db *Database) stats() storage.Stats {
 	return db.pager.stats()
 }
