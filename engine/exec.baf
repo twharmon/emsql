@@ -1095,6 +1095,20 @@ fn (s *LevelState) next_candidate() (bool, error) {
 
 fn all_true(nodes []*Node, f *Frame) (bool, error) {
 	for _, n := range nodes {
+		// Many are comparisons of integers. This saves passing values around. It is not
+		// in is_true, since conditions inside of others are mostly of other types.
+		switch n.op {
+		case .compare(c):
+			if x, ok := quick_integer(c.left, f); ok {
+				if y, ok := quick_integer(c.right, f); ok {
+					if !decide(c.op, order(x, y)) {
+						return false, nil
+					}
+					continue
+				}
+			}
+		default:
+		}
 		if !(try is_true(n, f)) {
 			return false, nil
 		}

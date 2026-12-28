@@ -692,16 +692,6 @@ fn quick_integer(n *Node, f *Frame) (i64, bool) {
 }
 
 fn is_true(n *Node, f *Frame) (bool, error) {
-	// Conditions are mostly comparisons of integers. This saves passing values around.
-	switch n.op {
-	case .compare(c):
-		if x, ok := quick_integer(c.left, f); ok {
-			if y, ok := quick_integer(c.right, f); ok {
-				return decide(c.op, order(x, y)), nil
-			}
-		}
-	default:
-	}
 	v := try eval(n, f)
 	switch v {
 	case .boolean(b):
