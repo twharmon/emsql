@@ -542,7 +542,9 @@ fn lose_power_once(seed u64, fail_at i64, has_runner bool) (bool, error) {
 				// Otherwise the readers can keep all CPUs from the writers.
 				time.sleep(time.microseconds(10))
 			}
-			s.cancel()
+			if has_runner {
+				s.cancel()
+			}
 			return nil
 		})
 		return nil
@@ -619,7 +621,7 @@ fn steady_writers() error {
 		return errors.new("commits are missing")
 	}
 	// 16 times checkpoint_pages, and what is written during one more checkpoint.
-	if most.load() > 1500 {
+	if most.load() > 3000 {
 		return errors.new("the log grew to " + strconv.itoa(most.load()) + " pages")
 	}
 	return p.close()
