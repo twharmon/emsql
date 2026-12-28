@@ -641,7 +641,67 @@ fn eval_case(c *Case, f *Frame) (types.Value, error) {
 }
 
 // Evaluates a condition. NULL counts as false.
+// Returns the value of a node that is quick to work out and an integer. It never
+// fails, so that others can do the same again if it does not know.
+fn quick_integer(n *Node, f *Frame) (i64, bool) {
+	switch n.op {
+	case .slot(at):
+		switch f.regs[at] {
+		case .integer(x):
+			return x, true
+		default:
+		}
+	case .constant(v):
+		switch v {
+		case .integer(x):
+			return x, true
+		default:
+		}
+	case .param(at):
+		switch f.run.params[at] {
+		case .integer(x):
+			return x, true
+		default:
+		}
+	case .arith(c):
+		if c.op != .mod {
+			return 0, false
+		}
+		at := slot_of(c.left)
+		if at < 0 {
+			return 0, false
+		}
+		switch f.regs[at] {
+		case .integer(x):
+			switch c.right.op {
+			case .constant(v):
+				switch v {
+				case .integer(y):
+					if y > 0 {
+						return x % y, true
+					}
+				default:
+				}
+			default:
+			}
+		default:
+		}
+	default:
+	}
+	return 0, false
+}
+
 fn is_true(n *Node, f *Frame) (bool, error) {
+	// Conditions are mostly comparisons of integers. This saves passing values around.
+	switch n.op {
+	case .compare(c):
+		if x, ok := quick_integer(c.left, f); ok {
+			if y, ok := quick_integer(c.right, f); ok {
+				return decide(c.op, order(x, y)), nil
+			}
+		}
+	default:
+	}
 	v := try eval(n, f)
 	switch v {
 	case .boolean(b):
