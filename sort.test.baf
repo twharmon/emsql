@@ -73,6 +73,34 @@ fn test_limits_cut_the_sorted_rows(t *testing.T) void {
 	ok(t, db.close())
 }
 
+// In this order, each row pushes out another, so the kept ones move many times.
+// They have to stay whole when the sizes of the rows change on the way.
+fn test_kept_rows_stay_whole(t *testing.T) void {
+	db := memory(t, "CREATE TABLE s (id INTEGER PRIMARY KEY, x TEXT)")
+	texts := []str{}
+	ok(t, db.write(tx => {
+		for i := range 3000 {
+			size := i * 7919 % 90
+			if i / 500 % 2 == 1 {
+				size *= 40
+			}
+			texts = append(texts, strings.repeat("same start ", 3) + Value.integer(10000 + i).string() + strings.repeat(Value.integer(i).string(), size))
+			try tx.exec("INSERT INTO s VALUES ($1, $2)", i, texts[i])
+		}
+		return nil
+	}))
+	for _, order := range []str{"x DESC", "id DESC"} {
+		for _, limit := range []i64{1, 2, 20, 150} {
+			got := column(t, db, "SELECT x FROM s ORDER BY " + order + " LIMIT " + Value.integer(limit).string())
+			same(t, len(got), limit)
+			for i, text := range got {
+				t.assert(strings.contains(text, texts[len(texts) - 1 - i]), "a row changed, ORDER BY " + order)
+			}
+		}
+	}
+	ok(t, db.close())
+}
+
 // The number that stands for the first sort key must agree with the full comparison.
 fn test_sort_prefix_agrees_with_compare(t *testing.T) void {
 	min := -9223372036854775807 - 1

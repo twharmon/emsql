@@ -2021,6 +2021,8 @@ type Sorter struct {
 	key_at    []i64 // where each key is in packed
 	exact_int []bool // whether key i is guaranteed INTEGER (or NULL), so 64-bit XOR prefix is exact
 	data      Packed
+	// Memory for the rows that the next drop_rows keeps.
+	spare     []u8
 	// With a limit, the rows so far. Without one, this is made when all rows are
 	// there and their number is known, as growing it would take twice the memory.
 	rows      []SortEntry
@@ -2032,6 +2034,8 @@ type Sorter struct {
 	worst     []types.Value
 	limit     u64 // its prefix
 }
+
+const max_spare i64 = 65536
 
 type SortEntry struct {
 	// The start of a sort key as a number, the first one until all rows are there.
@@ -2217,6 +2221,19 @@ fn (s *Sorter) drop_rows() void {
 	s.rows = s.rows[:s.keep]
 	old := s.data
 	s.data = Packed{}
+	// The next rows until then take about as much. A few of them go back and
+	// forth between two blocks, instead of into new ones each time.
+	size := 0
+	for _, block := range old.blocks {
+		size += len(block)
+	}
+	if size <= max_spare {
+		if cap(s.spare) < size {
+			s.spare = make([]u8, 0, size + size / 4)
+		}
+		s.data.blocks = append(s.data.blocks, s.spare[:0])
+		s.spare = old.blocks[len(old.blocks) - 1]
+	}
 	for i, row := range s.rows {
 		b := old.at(row.place)
 		end := 0
