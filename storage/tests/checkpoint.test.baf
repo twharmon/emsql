@@ -339,6 +339,8 @@ fn lose_power_once(seed u64, fail_at i64) (bool, error) {
 					what := err.error()
 					problem.store(&what)
 				}
+				// Otherwise the readers can keep all CPUs from the writers.
+				time.sleep(time.microseconds(10))
 			}
 			return nil
 		})
