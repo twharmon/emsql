@@ -87,6 +87,8 @@ type LevelState struct {
 	next_row  i64
 	last_row  i64 // of those with the same key
 	scanned   i64
+	// Whether the key is all that is needed of a row that is found by it.
+	only_key  bool
 	// Whether the ranges have only rows that meet the conditions they come from.
 	is_exact  bool
 }
@@ -856,6 +858,15 @@ fn (s *LevelState) next_point() (bool, error) {
 	if len(s.regs) == 0 {
 		return storage.has_near(s.x.run.tx, src.table.root, s.point, &s.finger)
 	}
+	if s.only_key && s.is_exact {
+		if k, ok := quick_integer(s.level.access.equal[0], s.x.frame); ok {
+			if !(try storage.has_near(s.x.run.tx, src.table.root, s.point, &s.finger)) {
+				return false, nil
+			}
+			s.regs[src.table.primary_key[0]] = .integer(k)
+			return true, nil
+		}
+	}
 	b, found := try storage.get_near(s.x.run.tx, src.table.root, s.point, &s.finger)
 	if !found {
 		return false, nil
@@ -1220,8 +1231,23 @@ fn open_core(plan *CorePlan, run *Run, outer *Frame) *CoreRun {
 		// With some room after a key, the search for it reads 8 bytes at once.
 		x.levels[i].point = make([]u8, 0, 32)
 		x.levels[i].regs = x.own_frame.regs[src.base:src.base + last]
+		x.levels[i].only_key = l.access.is_point && needs_only_key(src)
 	}
 	return x
+}
+
+// Reports whether the primary key is one integer, and all that is needed of a row.
+fn needs_only_key(src *Source) bool {
+	t := src.table
+	if t == nil || t.is_system || len(t.primary_key) != 1 || t.columns[t.primary_key[0]].kind != .integer {
+		return false
+	}
+	for i, is_needed := range src.needed {
+		if is_needed != (i == t.primary_key[0]) {
+			return false
+		}
+	}
+	return true
 }
 
 // Opens the main part of a statement, with the memory from the last time.
