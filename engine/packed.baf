@@ -3,6 +3,7 @@ import (
 	"github.com/twharmon/emsql/types"
 	"hint"
 	"math"
+	"sys"
 	"unsafe"
 )
 
@@ -10,11 +11,40 @@ import (
 // takes a fraction of the memory of values and strings, and gives the garbage
 // collector nothing to look at.
 
+// MappedBuf is a temporary OS-mapped buffer outside the GC heap, used for large
+// short-lived sort workspaces so they return memory immediately and do not raise
+// the GC's heap goal.
+type MappedBuf struct {
+	addr u64
+	size u64
+}
+
+const os_map_min i64 = 65536
+const os_map_align u64 = 65536
+
+fn map_bytes(n u64) MappedBuf {
+	size := (n + os_map_align - 1) & (0xffffffffffffffff ^ (os_map_align - 1))
+	// PROT_READ | PROT_WRITE (3), MAP_PRIVATE | MAP_ANONYMOUS (0x22), fd = -1.
+	r := sys.syscall6(sys.sys_mmap, 0, size, 3, 0x22, 0xffffffffffffffff, 0)
+	if r == 0 || r < 0 && r >= -4095 {
+		return MappedBuf{}
+	}
+	return MappedBuf{addr: u64(r), size: size}
+}
+
+fn unmap_bytes(m MappedBuf) void {
+	if m.addr != 0 && m.size != 0 {
+		_ = sys.syscall3(sys.sys_munmap, m.addr, m.size, 0)
+	}
+}
+
 // Packed holds rows of values in blocks of bytes. The place of a row is the number
 // of its block, and in the lower half where it starts there, so later rows have
 // larger places.
 type Packed struct {
-	blocks [][]u8
+	blocks  [][]u8
+	mapped  []MappedBuf
+	use_map bool
 }
 
 const min_block i64 = 128
@@ -46,8 +76,24 @@ fn (p *Packed) open(size i64) []u8 {
 	if room < size {
 		room = size
 	}
+	if p.use_map && room >= os_map_min {
+		m := map_bytes(u64(room))
+		if m.addr != 0 {
+			p.mapped = append(p.mapped, m)
+			p.blocks = append(p.blocks, unsafe.slice_from<u8>(m.addr, i64(m.size))[:0])
+			return p.blocks[n]
+		}
+	}
 	p.blocks = append(p.blocks, make([]u8, 0, room))
 	return p.blocks[n]
+}
+
+fn (p *Packed) free() void {
+	for _, m := range p.mapped {
+		unmap_bytes(m)
+	}
+	p.mapped = nil
+	p.blocks = nil
 }
 
 // Stores the last block after something was appended, and returns the place of that.

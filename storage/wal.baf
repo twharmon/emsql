@@ -112,10 +112,11 @@ fn (p *Pager) recover(head WalHeader) error {
 			p.chain = chain
 		}
 	}
+	p.frame_base = 0
 	p.frame_pages = pages[:committed]
 	p.frame_ends = ends[:committed]
 	for i, no := range p.frame_pages {
-		p.cache.shard(no).add_version(no, u32(i + 1), nil)
+		p.cache.shard(no).add_version(no, u32(i + 1), nil, false)
 	}
 	p.state.store(&State{frames: u32(committed)})
 	if committed > 0 && !p.opts.read_only && p.opts.sync != .off {
@@ -182,8 +183,13 @@ fn (p *Pager) restart_wal() void {
 	}
 	p.cache.clear_versions()
 	p.state.store(&State{meta: s.meta, generation: s.generation + 1})
+	p.frame_base = 0
 	p.frame_pages = p.frame_pages[:0]
 	p.frame_ends = p.frame_ends[:0]
+	if cap(p.frame_pages) > 8192 {
+		p.frame_pages = nil
+		p.frame_ends = nil
+	}
 	p.last_checkpoint_try = 0
 	p.has_header = false
 	p.salt = rand.next_u64()
@@ -272,6 +278,13 @@ fn (p *Pager) flush_sync_locked() error {
 	}
 	if sync_err == nil {
 		p.state.store(next)
+		if len(p.sync_pages) > 0 {
+			p.cache.drop_superseded(p.sync_pages)
+		}
+	}
+	p.sync_pages = p.sync_pages[:0]
+	if cap(p.sync_pages) > 512 {
+		p.sync_pages = nil
 	}
 	for i, ch := range p.sync_waiters {
 		p.sync_waiters[i] = nil
@@ -340,6 +353,7 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) (*task.Chann
 		}
 	}
 	p.chain = chain
+	drop_old := p.opts.sync != .full
 	for i, no := range numbers {
 		p.frame_pages = append(p.frame_pages, no)
 		var end u32
@@ -349,9 +363,12 @@ fn (p *Pager) append_commit(numbers []u32, pages [][]u8, meta Meta) (*task.Chann
 		p.frame_ends = append(p.frame_ends, end)
 		sh := p.cache.shard(no)
 		sh.mu.lock()
-		sh.add_version(no, old.frames + u32(i) + 1, pages[i])
+		sh.add_version(no, old.frames + u32(i) + 1, pages[i], drop_old)
 		sh.mu.unlock()
 		pages[i] = nil
+	}
+	if !drop_old {
+		p.sync_pages = append(p.sync_pages, ...numbers)
 	}
 	frames := old.frames + u32(total)
 	next := &State{meta: meta, frames: frames, backfilled: old.backfilled, generation: old.generation}

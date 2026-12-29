@@ -1,6 +1,7 @@
 import (
 	"atomic"
 	"github.com/twharmon/emsql/dberr"
+	"math"
 	"slices"
 	"task"
 	"time"
@@ -24,11 +25,12 @@ pub type Tx struct {
 	prev       *Tx
 	next       *Tx
 
-	changes *Changes // nil in a read transaction
+	changes    *Changes // nil in a read transaction
 	// Interior pages that a read transaction has used. Nobody changes a page that
 	// it can see. Allocated with the second lookup, as many have only one.
-	upper   []Upper
-	lookups i64
+	upper      []Upper
+	upper_mask u64
+	lookups    i64
 }
 
 // Changes is what only a write transaction needs. It is apart from Tx, so that
@@ -80,9 +82,9 @@ type Changes struct {
 	undo_seen i64
 }
 
-type Upper struct {
+pub type Upper struct {
 	no   u32
-	page []u8
+	data *u8
 }
 
 const max_upper i64 = 64
@@ -156,7 +158,8 @@ var empty_changes Changes
 
 // Like begin_read, initializing an existing Tx in place.
 pub fn (p *Pager) begin_read_into(tx *Tx) error {
-	*tx = Tx{pager: p, started: time.monotonic_now()}
+	u := tx.upper
+	*tx = Tx{pager: p, started: time.monotonic_now(), upper: u}
 	// The last bits of the time are as good as random.
 	list := p.readers[tx.started & (reader_lists - 1)]
 	list.mu.lock()
@@ -220,7 +223,8 @@ pub fn (p *Pager) begin_write_into(tx *Tx) error {
 	ch.path_root = 0
 	ch.append_root = 0
 	ch.del_root = 0
-	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: ch}
+	u := tx.upper
+	*tx = Tx{pager: p, is_writable: true, started: time.monotonic_now(), changes: ch, upper: u}
 	tx.take_snapshot()
 	tx.changes.saved_meta = tx.meta
 	return nil
@@ -242,9 +246,35 @@ pub fn (tx *Tx) rollback() void {
 	tx.finish()
 }
 
+fn (tx *Tx) clear_upper() void {
+	m := tx.upper_mask
+	if m != 0 {
+		for m != 0 {
+			idx := i64(math.trailing_zeros(m))
+			tx.upper[idx] = {}
+			m = m & (m - 1)
+		}
+		tx.upper_mask = 0
+	}
+}
+
+// Clears and returns tx's interior-page cache for reuse by a later transaction.
+pub fn (tx *Tx) take_upper() []Upper {
+	tx.clear_upper()
+	u := tx.upper
+	tx.upper = nil
+	return u
+}
+
+// Attaches a previously pooled interior-page cache to tx.
+pub fn (tx *Tx) set_upper(u []Upper) void {
+	tx.upper = u
+	tx.upper_mask = 0
+}
+
 fn (tx *Tx) return_changes() void {
 	tx.is_done = true
-	tx.upper = nil
+	tx.clear_upper()
 	ch := tx.changes
 	tx.changes = &empty_changes
 	if ch != nil && ch != &empty_changes {
@@ -260,7 +290,7 @@ fn (tx *Tx) finish() void {
 		return
 	}
 	tx.is_done = true
-	tx.upper = nil
+	tx.clear_upper()
 	tx.list.mu.lock()
 	if tx.prev != nil {
 		tx.prev.next = tx.next
@@ -430,7 +460,7 @@ pub fn (tx *Tx) commit() error {
 		if target > s.backfilled {
 			// Later commits only append to these, and nothing shortens them before
 			// the checkpoint is over. Pin versions <= target so copy_aside hits cache.
-			job := &AsideJob{state: s, target: target, frame_pages: p.frame_pages, frame_ends: p.frame_ends}
+			job := &AsideJob{state: s, target: target, frame_base: p.frame_base, frame_pages: p.frame_pages, frame_ends: p.frame_ends}
 			atomic.store(&p.cache.aside_target, target, atomic.release)
 			is_handed_over := p.aside.hand_over(job)
 			p.gate.release()
@@ -849,7 +879,9 @@ fn (tx *Tx) forget(no u32) void {
 		tx.changes.del_root = 0
 	}
 	if tx.upper != nil {
-		tx.upper[i64(no) & (max_upper - 1)] = {}
+		at := i64(no) & (max_upper - 1)
+		tx.upper[at] = {}
+		tx.upper_mask = tx.upper_mask & ((u64(1) << u64(at)) ^ 0xffffffffffffffff)
 	}
 }
 

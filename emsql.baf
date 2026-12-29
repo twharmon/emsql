@@ -143,9 +143,9 @@ pub fn (db *DB) close() error {
 // Runs f in a read transaction, which sees the database as it is now, whatever
 // others write meanwhile. It never waits.
 pub fn (db *DB) read(f fn(*Tx) error) error {
-	tx := try db.begin_read()
+	tx := Tx{txn: try db.db.begin_pooled(false)}
 	defer tx.rollback()
-	return f(tx)
+	return f(&tx)
 }
 
 // Runs f in the write transaction. There is one at a time; tasks that ask for it
@@ -155,25 +155,21 @@ pub fn (db *DB) write(f fn(*Tx) error) error {
 	if db.writing.get() {
 		return dberr.new(.misuse, "db.write inside db.write would wait for itself; use the transaction you have")
 	}
-	tx := try db.begin_write()
+	tx := Tx{txn: try db.db.begin_pooled(true)}
 	defer tx.rollback()
-	try db.writing.with(true, () => f(tx))
+	try db.writing.with(true, () => f(&tx))
 	try task.check_canceled()
 	return tx.commit()
 }
 
 // Starts a read transaction. Prefer `read`, which ends it in every case.
 pub fn (db *DB) begin_read() (*Tx, error) {
-	tx := &Tx{}
-	try db.db.begin_into(&tx.txn, false)
-	return tx, nil
+	return &Tx{txn: try db.db.begin_pooled(false)}, nil
 }
 
 // Starts the write transaction. Prefer `write`, which ends it in every case.
 pub fn (db *DB) begin_write() (*Tx, error) {
-	tx := &Tx{}
-	try db.db.begin_into(&tx.txn, true)
-	return tx, nil
+	return &Tx{txn: try db.db.begin_pooled(true)}, nil
 }
 
 // Returns whether statement might be CHECKPOINT or VACUUM (or starts with a comment).
@@ -207,8 +203,7 @@ pub fn (db *DB) exec(statement str, args ...any) (Result, error) {
 	if db.writing.get() {
 		return result, dberr.new(.misuse, "db.write inside db.write would wait for itself; use the transaction you have")
 	}
-	var tx Tx
-	try db.db.begin_into(&tx.txn, true)
+	tx := Tx{txn: try db.db.begin_pooled(true)}
 	defer tx.rollback()
 	result = try tx.exec(statement, ...args)
 	try task.check_canceled()
@@ -264,7 +259,7 @@ pub fn (db *DB) stats() Stats {
 
 // Tx is a transaction. Only one task can use it at a time.
 pub type Tx struct {
-	txn engine.Txn
+	txn *engine.Txn
 }
 
 // Result says what a statement did.
@@ -273,14 +268,28 @@ pub type Result struct {
 	pub rows_affected i64
 }
 
+fn ended_tx_error() error {
+	return dberr.new(.misuse, "the transaction has ended")
+}
+
 // Makes the changes durable. For transactions from `begin_write`.
 pub fn (tx *Tx) commit() error {
-	return tx.txn.commit()
+	if tx.txn == nil {
+		return ended_tx_error()
+	}
+	x := tx.txn
+	tx.txn = nil
+	return x.commit()
 }
 
 // Ends the transaction without changes. Does nothing if it has ended already.
 pub fn (tx *Tx) rollback() void {
-	tx.txn.rollback()
+	if tx.txn == nil {
+		return
+	}
+	x := tx.txn
+	tx.txn = nil
+	x.rollback()
 }
 
 // Runs one statement. If it fails, the transaction is as it was before, and can go on.
@@ -291,6 +300,9 @@ pub fn (tx *Tx) exec(statement str, args ...any) (Result, error) {
 
 // Runs statements separated by semicolons, without parameters.
 pub fn (tx *Tx) exec_script(script str) error {
+	if tx.txn == nil {
+		return ended_tx_error()
+	}
 	for _, parsed := range try sql.parse_all(script) {
 		p := tx.txn.plan(parsed) catch err {
 			return in_statement(err, parsed.text)
@@ -318,6 +330,9 @@ fn in_statement(err error, text str) error {
 }
 
 fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
+	if tx.txn == nil {
+		return nil, ended_tx_error()
+	}
 	p, run := try tx.txn.prepare_run(statement)
 	params := to_params(p, args, tx.txn.borrow_params(len(args))) catch err {
 		if run != nil {
@@ -332,6 +347,9 @@ fn (tx *Tx) start(statement str, args []any) (*engine.Rows, error) {
 
 // Like start_short, when the caller only reads the first row (`query_one`).
 fn (tx *Tx) start_one(statement str, args []any) (*engine.Rows, error) {
+	if tx.txn == nil {
+		return nil, ended_tx_error()
+	}
 	p, run := try tx.txn.prepare_run(statement)
 	params := to_params(p, args, tx.txn.short_params(len(args))) catch err {
 		if run != nil {
@@ -346,6 +364,9 @@ fn (tx *Tx) start_one(statement str, args []any) (*engine.Rows, error) {
 
 // Like start, for a statement that ends before the next one starts.
 fn (tx *Tx) start_short(statement str, args []any) (*engine.Rows, error) {
+	if tx.txn == nil {
+		return nil, ended_tx_error()
+	}
 	p, run := try tx.txn.prepare_run(statement)
 	params := to_params(p, args, tx.txn.short_params(len(args))) catch err {
 		if run != nil {
@@ -378,6 +399,9 @@ pub fn (tx *Tx) query(statement str, args ...any) iter.TrySeq<Row> {
 // Returns the names of the columns that a statement returns, without running
 // it. A statement that returns no rows has none.
 pub fn (tx *Tx) columns(statement str) ([]str, error) {
+	if tx.txn == nil {
+		return nil, ended_tx_error()
+	}
 	p := try tx.txn.prepare(statement)
 	out := make([]str, len(p.columns))
 	for i, c := range p.columns {

@@ -1027,6 +1027,7 @@ fn (r *Run) insert(p *InsertPlan, out *Rows) error {
 		source = append(source, []types.Value{})
 	} else {
 		x := try open_select(p.query, r, nil)
+		defer x.close()
 		x.is_whole = true
 		if len(p.query.cores) == 1 && len(p.query.cores[0].values) > 0 {
 			x.is_values = true

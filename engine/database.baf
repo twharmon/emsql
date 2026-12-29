@@ -6,6 +6,7 @@ import (
 	"github.com/twharmon/emsql/storage"
 	"github.com/twharmon/emsql/types"
 	"sync"
+	"unsafe"
 )
 
 // Database is an open database file with the caches that its tasks share.
@@ -137,6 +138,9 @@ type Kept struct {
 	params    []types.Value
 	rows      Rows
 	rows_busy bool
+	upper     []storage.Upper
+	txn       Txn
+	lane      i64
 }
 
 const max_idle i64 = 8
@@ -144,6 +148,43 @@ const max_idle i64 = 8
 pub fn (db *Database) begin(is_write bool) (*Txn, error) {
 	x := &Txn{}
 	try db.begin_into(x, is_write)
+	return x, nil
+}
+
+// Begins a transaction using the Txn embedded in a pooled Kept, so callers only
+// hold a lightweight handle until commit or rollback.
+pub fn (db *Database) begin_pooled(is_write bool) (*Txn, error) {
+	k := db.take_kept_raw(is_write)
+	x := &k.txn
+	*x = Txn{db: db, kept: k}
+	x.tx = &x.own_tx
+	if is_write {
+		db.pager.begin_write_into(x.tx) catch err {
+			x.kept = nil
+			db.put_kept_raw(is_write, k)
+			return nil, err
+		}
+	} else {
+		db.pager.begin_read_into(x.tx) catch err {
+			x.kept = nil
+			db.put_kept_raw(is_write, k)
+			return nil, err
+		}
+	}
+	if k.upper != nil {
+		x.tx.set_upper(k.upper)
+		k.upper = nil
+	}
+	s := db.schema_for(x.tx) catch err {
+		if u := x.tx.take_upper(); u != nil {
+			k.upper = u
+		}
+		x.tx.rollback()
+		x.kept = nil
+		db.put_kept_raw(is_write, k)
+		return nil, err
+	}
+	x.schema = s
 	return x, nil
 }
 
@@ -162,32 +203,47 @@ pub fn (db *Database) begin_into(x *Txn, is_write bool) error {
 	}
 	x.schema = s
 	x.kept = db.take_kept(x.tx)
+	if x.kept.upper != nil {
+		x.tx.set_upper(x.kept.upper)
+		x.kept.upper = nil
+	}
 	return nil
 }
 
-fn (db *Database) take_kept(tx *storage.Tx) *Kept {
-	if tx.is_writable {
+@unsafe.no_escape()
+fn stack_addr(p *i64) u64 {
+	return unsafe.ref_addr(p)
+}
+
+fn (db *Database) take_kept_raw(is_write bool) *Kept {
+	if is_write {
 		if k := atomic.swap(&db.kept[lanes].kept, nil, atomic.acquire); k != nil {
+			k.lane = lanes
 			return k
 		}
-		return &Kept{}
+		return &Kept{lane: lanes}
 	}
-	start := tx.lane(lanes)
+	// Hash a stack-local address (distinct per 2 KiB task stack) to get a stable
+	// lane without a syscall, heap allocation, or populating all 64 lanes.
+	var probe i64
+	addr := stack_addr(&probe)
+	start := i64((addr >> 11) ^ (addr >> 17)) & (lanes - 1)
 	for i := range 4 {
 		slot := (start + i) & (lanes - 1)
 		if k := atomic.swap(&db.kept[slot].kept, nil, atomic.acquire); k != nil {
+			k.lane = slot
 			return k
 		}
 	}
-	return &Kept{}
+	return &Kept{lane: start}
 }
 
-fn (db *Database) put_kept(tx *storage.Tx, k *Kept) void {
-	if tx.is_writable {
+fn (db *Database) put_kept_raw(is_write bool, k *Kept) void {
+	if is_write {
 		atomic.store(&db.kept[lanes].kept, k, atomic.release)
 		return
 	}
-	start := tx.lane(lanes)
+	start := k.lane
 	for i := range 4 {
 		slot := (start + i) & (lanes - 1)
 		if atomic.compare_and_swap(&db.kept[slot].kept, nil, k, atomic.release, atomic.relaxed) {
@@ -197,20 +253,50 @@ fn (db *Database) put_kept(tx *storage.Tx, k *Kept) void {
 	atomic.store(&db.kept[start].kept, k, atomic.release)
 }
 
-pub fn (x *Txn) rollback() void {
-	x.leave_kept()
-	x.tx.rollback()
+fn (db *Database) take_kept(tx *storage.Tx) *Kept {
+	if tx.is_writable {
+		if k := atomic.swap(&db.kept[lanes].kept, nil, atomic.acquire); k != nil {
+			k.lane = lanes
+			return k
+		}
+		return &Kept{lane: lanes}
+	}
+	start := tx.lane(lanes)
+	for i := range 4 {
+		slot := (start + i) & (lanes - 1)
+		if k := atomic.swap(&db.kept[slot].kept, nil, atomic.acquire); k != nil {
+			k.lane = slot
+			return k
+		}
+	}
+	return &Kept{lane: start}
 }
 
-// Leaves the memory of statements to later transactions. Plans for a schema that
-// this transaction changed are of no use to them, or even wrong.
-fn (x *Txn) leave_kept() void {
+pub fn (x *Txn) rollback() void {
+	k := x.detach_kept()
+	tx := x.tx
+	is_write := tx.is_writable
+	db := x.db
+	tx.rollback()
+	if k != nil {
+		db.put_kept_raw(is_write, k)
+	}
+}
+
+// Detaches the memory of statements for reuse by later transactions. Plans for a
+// schema that this transaction changed are of no use to them, or even wrong.
+fn (x *Txn) detach_kept() *Kept {
 	k := x.kept
 	x.kept = nil
 	if k == nil || x.is_schema_changed {
-		return
+		_ = x.tx.take_upper()
+		return nil
+	}
+	if u := x.tx.take_upper(); u != nil {
+		k.upper = u
 	}
 	if k.rows.has_query {
+		k.rows.query.close()
 		k.rows.query = SelectRun{}
 		k.rows.has_query = false
 	}
@@ -234,7 +320,7 @@ fn (x *Txn) leave_kept() void {
 			r.out_row[i] = .null
 		}
 	}
-	x.db.put_kept(x.tx, k)
+	return k
 }
 
 fn (r *Run) set_tx(tx *storage.Tx) void {
@@ -291,14 +377,24 @@ pub fn (x *Txn) short_rows() *Rows {
 pub fn (x *Txn) commit() error {
 	if x.tx.is_open() && len(x.deferred) > 0 {
 		x.check_deferred() catch err {
-			x.tx.rollback()
+			x.rollback()
 			return err
 		}
 	}
-	x.leave_kept()
-	try x.tx.commit()
-	if x.is_schema_changed {
-		x.db.publish(x.schema)
+	k := x.detach_kept()
+	is_write := x.tx.is_writable
+	schema_changed := x.is_schema_changed
+	schema := x.schema
+	db := x.db
+	err := x.tx.commit()
+	if k != nil {
+		db.put_kept_raw(is_write, k)
+	}
+	if err != nil {
+		return err
+	}
+	if schema_changed {
+		db.publish(schema)
 	}
 	return nil
 }
@@ -554,7 +650,7 @@ pub fn (r *Rows) close() void {
 	r.has_single = false
 	r.single = nil
 	if r.has_query {
-		r.query.sorter = nil
+		r.query.close()
 		r.query.seen = nil
 		r.query.sorted_row = nil
 	}
@@ -693,6 +789,9 @@ fn (x *Txn) execute_run(p *Prepared, run *Run, params []types.Value, out *Rows, 
 			x.give_back(run)
 			return nil
 		}
+		if out.has_query {
+			out.query.close()
+		}
 		out.query = SelectRun{}
 		out.has_query = true
 		try out.query.open(plan, run, nil)
@@ -703,8 +802,13 @@ fn (x *Txn) execute_run(p *Prepared, run *Run, params []types.Value, out *Rows, 
 			return nil
 		}
 		for {
-			row := try out.query.next()
+			row := out.query.next() catch err {
+				out.query.close()
+				x.give_back(run)
+				return err
+			}
 			if row == nil {
+				out.query.close()
 				x.give_back(run)
 				return nil
 			}

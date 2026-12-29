@@ -1040,6 +1040,7 @@ fn eval_scalar(q *SubQuery, f *Frame) (types.Value, error) {
 		return known.value, nil
 	}
 	x := try open_select(q.plan, f.run, f)
+	defer x.close()
 	r := &SubResult{}
 	row := try x.next()
 	if row != nil {
@@ -1056,6 +1057,7 @@ fn eval_exists(q *SubQuery, f *Frame) (types.Value, error) {
 		return known.value, nil
 	}
 	x := try open_select(q.plan, f.run, f)
+	defer x.close()
 	row := try x.next()
 	return q.keep(f, &SubResult{value: .boolean(row != nil)}).value, nil
 }
@@ -1067,6 +1069,7 @@ fn eval_in_query(q *SubQuery, f *Frame) (types.Value, error) {
 	if r == nil {
 		r = &SubResult{}
 		x := try open_select(q.plan, f.run, f)
+		defer x.close()
 		x.lends_rows = true
 		kind := v.type_of()
 		for {

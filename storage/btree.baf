@@ -551,8 +551,8 @@ fn find_leaf(tx *Tx, root u32, needle *Needle) ([]u8, error) {
 // Like tree_page, for a read transaction.
 fn (tx *Tx) read_tree_page(no u32) ([]u8, error) {
 	at := i64(no) & (max_upper - 1)
-	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && !tx.expired() {
-		return tx.upper[at].page, nil
+	if tx.upper != nil && no != 0 && tx.upper[at].no == no && !tx.is_done && !tx.expired() {
+		return unsafe.slice_from<u8>(unsafe.ref_addr(tx.upper[at].data), tx.pager.page_size), nil
 	}
 	page := try tx.get_read(no)
 	if page[8] != type_leaf && page[8] != type_interior {
@@ -562,7 +562,8 @@ fn (tx *Tx) read_tree_page(no u32) ([]u8, error) {
 		if tx.upper == nil {
 			tx.upper = make([]Upper, max_upper)
 		}
-		tx.upper[at] = Upper{no: no, page: page}
+		tx.upper[at] = Upper{no: no, data: unsafe.slice_ptr(page).ref()}
+		tx.upper_mask = tx.upper_mask | (u64(1) << u64(at))
 	}
 	return page, nil
 }
@@ -570,15 +571,16 @@ fn (tx *Tx) read_tree_page(no u32) ([]u8, error) {
 // Like node, but remembers interior pages.
 fn (tx *Tx) tree_page(no u32) ([]u8, error) {
 	at := i64(no) & (max_upper - 1)
-	if tx.upper != nil && tx.upper[at].no == no && !tx.is_done && (tx.is_writable || !tx.expired()) {
-		return tx.upper[at].page, nil
+	if tx.upper != nil && no != 0 && tx.upper[at].no == no && !tx.is_done && (tx.is_writable || !tx.expired()) {
+		return unsafe.slice_from<u8>(unsafe.ref_addr(tx.upper[at].data), tx.pager.page_size), nil
 	}
 	page := try tx.node(no)
 	if tx.lookups > 1 && page[8] == type_interior {
 		if tx.upper == nil {
 			tx.upper = make([]Upper, max_upper)
 		}
-		tx.upper[at] = Upper{no: no, page: page}
+		tx.upper[at] = Upper{no: no, data: unsafe.slice_ptr(page).ref()}
+		tx.upper_mask = tx.upper_mask | (u64(1) << u64(at))
 	}
 	return page, nil
 }

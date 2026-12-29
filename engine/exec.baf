@@ -459,6 +459,7 @@ fn (s *LevelState) each_row(f fn([]types.Value) error) error {
 		return nil
 	}
 	inner := try open_select(src.plan, s.x.run, s.x.frame.outer)
+	defer inner.close()
 	inner.lends_rows = true
 	for {
 		row := try inner.next()
@@ -1933,6 +1934,7 @@ fn (x *SelectRun) find_order() []SortKey {
 // Returns the next row, or nil after the last.
 fn (x *SelectRun) next() ([]types.Value, error) {
 	if x.left == 0 {
+		x.close()
 		return nil, nil
 	}
 	if len(x.order) == 0 && x.skip == 0 && x.distinct_to < 0 && len(x.plan.cores) == 1 && x.core != nil && x.core.reads_table && x.core.plan.grouping == nil && !x.core.plan.is_distinct && x.core.sorter == nil {
@@ -1982,6 +1984,7 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 			row = try x.next_unsorted()
 		}
 		if row == nil {
+			x.close()
 			return nil, nil
 		}
 		if x.skip > 0 {
@@ -1990,8 +1993,18 @@ fn (x *SelectRun) next() ([]types.Value, error) {
 		}
 		if x.left > 0 {
 			x.left--
+			if x.left == 0 && !x.lends_rows {
+				x.close()
+			}
 		}
 		return row, nil
+	}
+}
+
+fn (x *SelectRun) close() void {
+	if x.sorter != nil {
+		x.sorter.close()
+		x.sorter = nil
 	}
 }
 
@@ -2066,6 +2079,7 @@ type Sorter struct {
 	// With a limit, the rows so far. Without one, this is made when all rows are
 	// there and their number is known, as growing it would take twice the memory.
 	rows      []SortEntry
+	rows_map  MappedBuf
 	count     i64
 	// The expressions of the keys, if a row can be dropped before the rest of it is
 	// computed, or else nil.
@@ -2085,7 +2099,7 @@ type SortEntry struct {
 }
 
 fn new_sorter(order []SortKey, width i64, keep i64) *Sorter {
-	s := &Sorter{order: order, width: width, keep: keep}
+	s := &Sorter{order: order, width: width, keep: keep, data: Packed{use_map: keep < 0}}
 	size := width
 	for _, k := range order {
 		column := k.column
@@ -2218,7 +2232,17 @@ fn (s *Sorter) add() void {
 // indices in [want_low, want_high) need exact final ordering.
 fn (s *Sorter) finish(want_low i64, want_high i64) void {
 	if s.keep < 0 {
-		s.rows = make([]SortEntry, 0, s.count)
+		need := u64(s.count) * u64(unsafe.size_of<SortEntry>())
+		if need >= u64(os_map_min) {
+			m := map_bytes(need)
+			if m.addr != 0 {
+				s.rows_map = m
+				s.rows = unsafe.slice_from<SortEntry>(m.addr, s.count)[:0]
+			}
+		}
+		if s.rows == nil {
+			s.rows = make([]SortEntry, 0, s.count)
+		}
 		for n, block := range s.data.blocks {
 			at := 0
 			for at < len(block) {
@@ -2443,12 +2467,20 @@ fn (x *SelectRun) sort(order []SortKey) error {
 	s.set_first_keys(x.plan)
 	for {
 		x.target = s.next[:s.width]
-		if (try x.next_unsorted()) == nil {
+		row := x.next_unsorted() catch err {
+			x.close()
+			return err
+		}
+		if row == nil {
 			break
 		}
 		for i, k := range order {
 			if k.column < 0 {
-				s.next[s.at[i]] = try eval(k.node, x.core.frame)
+				v := eval(k.node, x.core.frame) catch err {
+					x.close()
+					return err
+				}
+				s.next[s.at[i]] = v
 			}
 		}
 		s.add()
@@ -2463,4 +2495,13 @@ fn (x *SelectRun) sort(order []SortKey) error {
 	}
 	s.finish(want_low, want_high)
 	return nil
+}
+
+fn (s *Sorter) close() void {
+	if s.rows_map.addr != 0 {
+		unmap_bytes(s.rows_map)
+		s.rows_map = {}
+	}
+	s.rows = nil
+	s.data.free()
 }

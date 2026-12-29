@@ -197,27 +197,74 @@ fn (c *Cache) drop(no u32, mark u32) void {
 	shard.mu.unlock()
 }
 
-fn (s *Shard) add_version(no u32, frame u32, data []u8) void {
+fn (s *Shard) add_version(no u32, frame u32, data []u8, drop_old bool) void {
 	slot := s.slot(no)
 	old := atomic.load(&slot.newest, atomic.relaxed)
 	page := &Cached{no: no, frame: frame, older: old}
-	if old != nil && data != nil && atomic.load(&slot.main, atomic.relaxed) != old {
-		pin := atomic.load(&s.cache.aside_target, atomic.relaxed)
-		if pin == 0 || old.frame > pin {
-			// Release the superseded WAL version's buffer and reuse its ring slot so hot
-			// pages do not fill the cache with dead versions; older readers read from WAL.
-			atomic.store(&old.data, nil, atomic.release)
-			if old.ring_slot > 0 {
-				idx := i64(old.ring_slot - 1)
-				old.ring_slot = 0
-				page.ring_slot = i32(idx + 1)
-				s.ring[idx] = page
+	if data != nil && drop_old {
+		if old != nil && atomic.load(&slot.main, atomic.relaxed) != old {
+			pin := atomic.load(&s.cache.aside_target, atomic.relaxed)
+			if pin == 0 || old.frame > pin {
+				// Release the superseded WAL version's buffer and reuse its ring slot so hot
+				// pages do not fill the cache with dead versions; older readers read from WAL.
+				atomic.store(&old.data, nil, atomic.release)
+				if old.ring_slot > 0 {
+					idx := i64(old.ring_slot - 1)
+					old.ring_slot = 0
+					page.ring_slot = i32(idx + 1)
+					s.ring[idx] = page
+				}
+			}
+		} else if old == nil {
+			// First WAL version since checkpoint: slot.main is now superseded for all new
+			// readers. Release its buffer and reuse its ring slot.
+			main := atomic.load(&slot.main, atomic.relaxed)
+			if main != nil {
+				atomic.store(&slot.main_data, nil, atomic.release)
+				atomic.store(&main.data, nil, atomic.release)
+				if main.ring_slot > 0 {
+					idx := i64(main.ring_slot - 1)
+					main.ring_slot = 0
+					page.ring_slot = i32(idx + 1)
+					s.ring[idx] = page
+				}
 			}
 		}
 	}
 	atomic.store(&slot.newest, page, atomic.release)
 	if data != nil {
 		s.admit(page, data)
+	}
+}
+
+// Releases superseded page buffers for pages whose newest version was just published
+// after a SyncMode.full datasync.
+fn (c *Cache) drop_superseded(pages []u32) void {
+	for _, no := range pages {
+		sh := c.shard(no)
+		sh.mu.lock()
+		if slot := c.slot(no); slot != nil {
+			newest := atomic.load(&slot.newest, atomic.relaxed)
+			if newest != nil {
+				main := atomic.load(&slot.main, atomic.relaxed)
+				if main != nil && main != newest && atomic.load(&main.data, atomic.relaxed) != nil {
+					atomic.store(&slot.main_data, nil, atomic.release)
+					atomic.store(&main.data, nil, atomic.release)
+					sh.remove_from_ring(main)
+				}
+				pin := atomic.load(&c.aside_target, atomic.relaxed)
+				for v := atomic.load(&newest.older, atomic.relaxed); v != nil; v = atomic.load(&v.older, atomic.relaxed) {
+					if v == main || atomic.load(&v.data, atomic.relaxed) == nil {
+						continue
+					}
+					if pin == 0 || v.frame > pin {
+						atomic.store(&v.data, nil, atomic.release)
+						sh.remove_from_ring(v)
+					}
+				}
+			}
+		}
+		sh.mu.unlock()
 	}
 }
 
@@ -292,6 +339,11 @@ fn (c *Cache) prune_versions(target u32) void {
 						shard.remove(s)
 					}
 					continue
+				}
+				if main != nil && main != v && atomic.load(&main.data, atomic.relaxed) != nil {
+					atomic.store(&s.main_data, nil, atomic.release)
+					atomic.store(&main.data, nil, atomic.release)
+					shard.remove_from_ring(main)
 				}
 				for {
 					older := atomic.load(&v.older, atomic.relaxed)
